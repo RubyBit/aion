@@ -395,6 +395,48 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&inst.step);
     }
 
+    // For hosts that link wgpu-native and call `aion_gpu_use_linked` (the Rust
+    // crate): the static library and the shared one, each in its own folder, so a
+    // linker asked for one cannot take the other (ld64 prefers a .dylib beside a
+    // .a). Every folder holds a file the linker finds as `wgpu_native`: on Windows
+    // the DLL's import library is installed as `dynamic/wgpu_native.lib`.
+    //   zig build wgpu-link -Dtarget=<triple> --prefix <out>
+    //   -> <out>/wgpu/static/{libwgpu_native.a | wgpu_native.lib}
+    //   -> <out>/wgpu/dynamic/{libwgpu_native.so | .dylib | wgpu_native.dll + wgpu_native.lib}
+    if (wgpu_dep) |wd| {
+        const step = b.step("wgpu-link", "Stage wgpu-native's static and shared libraries into the prefix (for hosts that link it)");
+        const files: []const [2][]const u8 = if (wd.os == .windows) &.{
+            .{ "wgpu_native.lib", "wgpu/static/wgpu_native.lib" },
+            .{ "wgpu_native.dll", "wgpu/dynamic/wgpu_native.dll" },
+            .{ "wgpu_native.dll.lib", "wgpu/dynamic/wgpu_native.lib" },
+        } else &.{
+            .{ "libwgpu_native.a", "wgpu/static/libwgpu_native.a" },
+            .{ wd.runtimeLibName(), b.fmt("wgpu/dynamic/{s}", .{wd.runtimeLibName()}) },
+        };
+        for (files) |f| step.dependOn(&b.addInstallFileWithDir(wd.dep.path(b.fmt("lib/{s}", .{f[0]})), .prefix, f[1]).step);
+    }
+
+    // The archive the Rust crate downloads: aion's static library with wgpu-native's
+    // merged in, one file per target. Only `aion_gpu_use_linked` reaches the wgpu
+    // objects, so a host that never calls it links none of them; it pays the
+    // download only. Dynamic wgpu needs the separate libraries of `wgpu-link`.
+    //   zig build bundle -Dtarget=<triple> --prefix <out>
+    //   -> <out>/bundle/{libaion.a | aion.lib}
+    if (wgpu_dep) |wd| if (linkage == .static) {
+        const merge = if (wd.os == .windows) b.addSystemCommand(&.{ b.graph.zig_exe, "lib" }) else b.addSystemCommand(&.{
+            b.graph.zig_exe,
+            "ar",
+            if (wd.os == .macos) "--format=darwin" else "--format=gnu",
+            "qcLs", // append the members of each input archive, then index them
+        });
+        const name = if (wd.os == .windows) "aion.lib" else "libaion.a";
+        const merged = if (wd.os == .windows) merge.addPrefixedOutputFileArg("/OUT:", name) else merge.addOutputFileArg(name);
+        merge.addArtifactArg(lib);
+        merge.addFileArg(wd.dep.path(if (wd.os == .windows) "lib/wgpu_native.lib" else "lib/libwgpu_native.a"));
+        const step = b.step("bundle", "Install aion's static library with wgpu-native's merged in (the Rust crate's download)");
+        step.dependOn(&b.addInstallFileWithDir(merged, .prefix, b.fmt("bundle/{s}", .{name})).step);
+    };
+
     // Unit tests.
     // On Windows the GPU run steps put wgpu-native's folder on PATH (see
     // `WgpuDep.prepareRun`), which copies the current process environment; that

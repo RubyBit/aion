@@ -1,7 +1,9 @@
-# Correctness across platforms: Zig test suite + Python bindings build + pytest.
+# Correctness across platforms: Zig test suite, Rust crate, Python bindings.
 # The Zig suite builds the GPU backend and links its GPU tests against the
 # fetched wgpu-native (an ordinary shared library), so every platform's link path
-# is checked. Hosted runners have no GPU, so those tests skip there.
+# is checked. Hosted runners have no GPU, so those tests skip there; the macOS
+# runner's virtual GPU runs them. The Rust crate links aion the way an application
+# does, with wgpu-native absent, static, and dynamic.
 name: ci
 
 on:
@@ -35,6 +37,22 @@ jobs:
 
       - name: Zig test suite (GPU backend built; GPU tests skip without an adapter)
         run: zig build test --summary all
+
+      - name: Rust crate, CPU only
+        run: cargo test --test link
+
+      - name: Rust crate, wgpu-native linked statically
+        run: cargo test --test link --features gpu -- --nocapture
+
+      - name: Rust crate, wgpu-native linked dynamically
+        env:
+          AION_ENGINE_WGPU: dynamic
+        run: cargo test --test link --features gpu -- --nocapture
+
+      # One platform is enough, and Xcode always has the libclang bindgen needs.
+      - name: Rust bindings drift check (bindings.rs vs aion.h)
+        if: runner.os == 'macOS'
+        run: cargo test --test bindings
 
       - uses: astral-sh/setup-uv@v5
 

@@ -1,0 +1,50 @@
+# The Rust bindings. `aion-engine-sys` is declared here, at the repository root,
+# because its package carries the Zig sources it builds and Cargo packages only
+# files under the manifest's folder; its code lives in bindings/rust/aion-engine-sys.
+
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "aion-engine-sys"
+version = "0.0.5" # = build.zig.zon `.version`
+edition = "2024"
+rust-version = "1.85"
+description = "Raw FFI bindings to aion, a tensor and inference engine, built from its Zig sources"
+license = "EPL-2.0 OR GPL-2.0-or-later"
+repository = "https://github.com/RubyBit/aion"
+readme = "bindings/rust/aion-engine-sys/README.md"
+links = "aion"
+build = "bindings/rust/aion-engine-sys/build.rs"
+include = [
+    "/build.zig",
+    "/build.zig.zon",
+    "/src/**",
+    "/include/**",
+    "/LICENSE",
+    "/bindings/rust/aion-engine-sys/**",
+]
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+path = "bindings/rust/aion-engine-sys/src/lib.rs"
+
+[features]
+# The GPU backend (WebGPU through wgpu-native), linked as the application chooses:
+# see bindings/rust/aion-engine-sys/README.md.
+gpu = []
+
+[dev-dependencies]
+bindgen = { version = "0.73", features = ["prettyplease"] }
+
+[[test]]
+name = "bindings"
+path = "bindings/rust/aion-engine-sys/tests/bindings.rs"
+
+[[test]]
+name = "link"
+path = "bindings/rust/aion-engine-sys/tests/link.rs"

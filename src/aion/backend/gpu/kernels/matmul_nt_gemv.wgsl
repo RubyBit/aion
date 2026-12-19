@@ -139,7 +139,7 @@ fn gemv_f32(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
 //
 // K is split across `L_SLICES` slices of the workgroup; the slices' partials are
 // summed in shared memory. More slices for narrow N keep the GPU occupied: its
-// core count is not visible through WebGPU, so `gemv_q8_lanes32x16_wide` (32
+// core count is not visible through WebGPU, so `gemv_q8_lanes32x16_wide` (16
 // slices) is picked host-side when N alone yields few workgroups.
 @group(0) @binding(1) var<storage, read> b4: array<vec4<u32>>;
 
@@ -187,11 +187,18 @@ fn gemv_q8_lanes32x16(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invo
     if (slice == 0u && n < p.n) { store(n, total); }
 }
 
-@compute @workgroup_size(1024)
+// 512 threads, not 1024: Metal caps each pipeline's threadgroup by its register
+// use, and naga 29 does not tell the compiler the workgroup size, so a 1024 group
+// over that cap is silently skipped (zeros on the paravirtual GPU of the macOS CI
+// runners). 512 measured level with 1024 on an M5 (N 64..1536, K 1k..8k). From
+// wgpu 30 naga emits [[max_total_threads_per_threadgroup]] (gfx-rs/wgpu#9327),
+// so 1024 / 32 slices can return:
+// @compute @workgroup_size(1024) ... lanesReduce(..., 32u, lanesRow(..., 32u))
+@compute @workgroup_size(512)
 fn gemv_q8_lanes32x16_wide(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lidx: u32) {
     let lane = lidx % L_W;
     let slice = lidx / L_W;
-    let total = lanesReduce(lidx, lane, slice, 32u, lanesRow(wid.x, lane, slice, 32u));
+    let total = lanesReduce(lidx, lane, slice, 16u, lanesRow(wid.x, lane, slice, 16u));
     let n = wid.x * L_W + lane;
     if (slice == 0u && n < p.n) { store(n, total); }
 }

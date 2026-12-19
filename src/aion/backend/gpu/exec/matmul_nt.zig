@@ -51,7 +51,7 @@ const Q8_BLOCK_BYTES: u32 = 34;
 const GEMV_RPW: u32 = 8;
 /// Rows per group of a `lanes32x16` weight — must match L_W in the WGSL.
 const LANES_W: u32 = 32;
-/// Below this many workgroups, a `lanes32x16` GEMV splits K 32 ways instead of 8,
+/// Below this many workgroups, a `lanes32x16` GEMV splits K 16 ways instead of 8,
 /// so a narrow projection still occupies the GPU (whose core count WebGPU does
 /// not expose).
 const LANES_WIDE_BELOW_GROUPS: u32 = 64;

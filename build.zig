@@ -575,7 +575,13 @@ const WgpuDep = struct {
         } else {
             m.addLibraryPath(lib_dir);
             m.linkSystemLibrary("wgpu_native", .{ .preferred_link_mode = .dynamic, .use_pkg_config = .no });
-            m.addRPath(lib_dir);
+            // Absolute: the package path is relative to the build root, and a
+            // relative rpath resolves against wherever the binary is started.
+            const db = self.dep.builder;
+            const rel = db.root.joinString(db.allocator, "lib") catch @panic("OOM");
+            const abs = std.Io.Dir.cwd().realPathFileAlloc(db.graph.io, rel, db.allocator) catch
+                @panic("wgpu-native: cannot resolve the package's lib directory");
+            m.addRPath(db.graph.cwdRelativePath(abs));
         }
     }
 

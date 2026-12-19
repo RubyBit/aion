@@ -9,6 +9,16 @@ const codegen = @import("codegen.zig");
 const MatmulConfig = codegen.MatmulConfig;
 const matrix = MatmulConfig.matrixTiles;
 
+// TODO: prune these menus to the configs that win somewhere. Every config costs
+// a pipeline compile and a timed trial per new shape class at first use. On an
+// M5, matrix tiles won all 64 f32 NT shapes swept (M 32..2048, N/K 512..4096),
+// so most thread-tiled configs only matter on devices without f32 matrix tiles
+// (NVIDIA, Vulkan/D3D12 generally). Decide from AION_GPU_TRACE "chose" counts
+// on the M5 and an RTX 4080, over real model shapes, small streaming models
+// (Nemotron) and large ones (Gemma decode and prefill) alike, keeping one
+// scalar config and whatever each device picks. The 512-thread 256x128 configs
+// go first: they also risk Metal's per-pipeline threadgroup cap until wgpu 30.
+
 /// Config menu — thread-tiled register-blocked GEMM only (the one kernel family
 /// measured competitive on this hardware). Always keep a scalar (non-vec4) config
 /// so every shape has an eligible fallback when vec4 stride alignment fails.
@@ -60,7 +70,12 @@ pub const rows_configs = [_]MatmulConfig{
     .{ .bm = 64, .bn = 64, .bk = 32, .tm = 4, .tn = 4, .vec4_load = true, .double_buffer = true, .b_rows = true },
     .{ .bm = 128, .bn = 64, .bk = 16, .tm = 8, .tn = 4, .vec4_load = true, .double_buffer = true, .b_rows = true },
     .{ .bm = 64, .bn = 128, .bk = 16, .tm = 4, .tn = 8, .vec4_load = true, .b_rows = true },
-    .{ .bm = 256, .bn = 128, .bk = 16, .tm = 16, .tn = 4, .vec4_load = true, .double_buffer = true, .b_rows = true },
+    // Out until wgpu 30: at 512 threads and 64 accumulators a thread, it exceeds
+    // the Metal pipeline's threadgroup cap on the macOS CI runners' paravirtual
+    // GPU, which then skips it silently (and so times it fastest). naga 29 does not
+    // pass the workgroup size to the Metal compiler; wgpu 30 does
+    // (gfx-rs/wgpu#9327). It won no shape on an M5 (64 swept, matrix tiles win).
+    // .{ .bm = 256, .bn = 128, .bk = 16, .tm = 16, .tn = 4, .vec4_load = true, .double_buffer = true, .b_rows = true },
 
     matrix(32, 32, .{ .b_rows = true }),
     matrix(32, 64, .{ .b_rows = true }),

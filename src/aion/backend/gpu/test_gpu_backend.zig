@@ -32,11 +32,25 @@ fn testGpu() !wgpu.Gpu {
     return wgpu.Gpu.init(.{ .power = .high }) catch error.SkipZigTest;
 }
 
+// Not a check: puts the GPU each run used, and the limits aion reads, in the log,
+// so a failure on a machine we can't touch (a CI runner) says what it ran on.
+test "gpu device report" {
+    try wgpu.useLinked();
+    var descs: [wgpu.max_adapters]wgpu.AdapterDesc = undefined;
+    const n = try wgpu.enumerateAdapters(&descs);
+    for (descs[0..@min(n, descs.len)], 0..) |d, i| {
+        std.debug.print("[gpu] adapter {d}: {s} ({s}, {s}) vendor=0x{x} supported={}\n", .{ i, d.nameSlice(), d.backendName(), d.kindName(), d.vendor_id, d.supported });
+    }
+    var device = try testGpu();
+    defer device.deinit();
+    const desc = device.describe();
+    std.debug.print("[gpu] tests run on: {s} ({s}) limits={any}\n", .{ desc.nameSlice(), desc.backendName(), device.limits });
+}
+
 test "gpu adapters: entry i is the device adapter_index i opens" {
     try wgpu.useLinked();
     var descs: [wgpu.max_adapters]wgpu.AdapterDesc = undefined;
     const n = try wgpu.enumerateAdapters(&descs);
-    if (n == 0) return error.SkipZigTest; // headless CI
     var opened: usize = 0;
     for (descs[0..n], 0..) |want, i| {
         if (!want.supported) continue;
@@ -47,7 +61,9 @@ test "gpu adapters: entry i is the device adapter_index i opens" {
         try std.testing.expectEqual(want.backend, got.backend);
         opened += 1;
     }
-    try std.testing.expect(opened > 0);
+    // None aion can run on (headless CI, or only software adapters without
+    // shader-f16, like the Windows runners' WARP): nothing was checked.
+    if (opened == 0) return error.SkipZigTest;
 }
 
 const matmul_q8_mx = gpu.matmul_q8_mx;

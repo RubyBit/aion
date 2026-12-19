@@ -182,10 +182,15 @@ pub fn build(b: *std.Build) void {
     // In a dependent package's build.zig:
     //   const aion_dep = b.dependency("aion", .{});
     //   exe.root_module.addImport("aion", aion_dep.module("aion"));
+    // Off Windows every piece of aion links libc (see `lib_mod` below for why);
+    // the module, its tier objects and the library must agree, or a program
+    // linking libc meets tier objects that expect Zig's own startup symbols
+    // (`__zig_elf_auxv`, `__zig_elf_static_tls`) and fails to link.
     const aion_mod = b.addModule("aion", .{
         .root_source_file = b.path("src/root.zig"),
         .target = main_target,
         .optimize = optimize,
+        .link_libc = if (main_target.result.os.tag != .windows) true else null,
         .imports = &.{},
     });
     const aion_build_options = b.addOptions();
@@ -244,6 +249,8 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = bld.path("src/tier_kernels_root.zig"),
                 .target = tier_target,
                 .optimize = opt,
+                // Like every piece of aion off Windows (see `aion_mod`).
+                .link_libc = if (tier_target.result.os.tag != .windows) true else null,
             });
             tier_mod.addOptions("tier_options", tier_opts);
 

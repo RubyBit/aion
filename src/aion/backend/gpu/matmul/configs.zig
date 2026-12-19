@@ -17,7 +17,7 @@ const matrix = MatmulConfig.matrixTiles;
 // on the M5 and an RTX 4080, over real model shapes, small streaming models
 // (Nemotron) and large ones (Gemma decode and prefill) alike, keeping one
 // scalar config and whatever each device picks. The 512-thread 256x128 configs
-// go first: they also risk Metal's per-pipeline threadgroup cap until wgpu 30.
+// (commented out below until wgpu 30) belong in that decision too.
 
 /// Config menu — thread-tiled register-blocked GEMM only (the one kernel family
 /// measured competitive on this hardware). Always keep a scalar (non-vec4) config
@@ -48,7 +48,9 @@ pub const configs = [_]MatmulConfig{
     .{ .bm = 128, .bn = 256, .bk = 8, .tm = 8, .tn = 16, .vec4_load = true, .double_buffer = true },
     .{ .bm = 256, .bn = 64, .bk = 8, .tm = 8, .tn = 8, .vec4_load = true, .double_buffer = true },
     .{ .bm = 64, .bn = 256, .bk = 8, .tm = 8, .tn = 8, .vec4_load = true, .double_buffer = true },
-    .{ .bm = 256, .bn = 128, .bk = 16, .tm = 16, .tn = 4, .vec4_load = true, .double_buffer = true },
+    // Out until wgpu 30, like its `rows_configs` twin below: 512 threads over
+    // Metal's per-pipeline threadgroup cap on the macOS CI runners' GPU.
+    // .{ .bm = 256, .bn = 128, .bk = 16, .tm = 16, .tn = 4, .vec4_load = true, .double_buffer = true },
 
     // Matrix tiles, on devices with the units. Last, so a menu's first configs
     // stay the ones every device and shape can run.

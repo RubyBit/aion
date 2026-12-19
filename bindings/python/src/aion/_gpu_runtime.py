@@ -5,11 +5,13 @@ The native library never links wgpu-native; it opens the one the companion
 ``aion-wgpu`` package ships (``pip install aion-engine[gpu]``) through
 ``aion_gpu_load``, the first time a context asks for a GPU.
 
-TODO: consider linking wgpu-native statically, as the Rust crate's download does
-(`zig build bundle`), and calling ``aion_gpu_use_linked`` instead. GPU would then
-need no extra package and no runtime loading, and ``aion-wgpu`` would retire. The
-cost: wgpu-native's code in every install, CPU-only ones included, about 6-8 MB
-installed (2-3 MB of download) per wheel.
+TODO: consider linking wgpu-native's static library (the prebuilt's
+``lib/libwgpu_native.a`` / ``wgpu_native.lib``) into the extension and calling
+``aion_gpu_use_linked`` instead; a C host can, unlike a Rust one, since that
+library carries its own Rust std. GPU would then need no extra package and no
+runtime loading, and ``aion-wgpu`` would retire. The cost: wgpu-native's code in
+every install, CPU-only ones included, about 6-8 MB installed (2-3 MB of
+download) per wheel.
 """
 from __future__ import annotations
 

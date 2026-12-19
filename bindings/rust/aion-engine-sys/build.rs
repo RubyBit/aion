@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //
-//! Builds aion from the Zig sources in this package and links it. With the `gpu`
-//! feature it also links wgpu-native, statically or as a shared library.
+//! Builds aion from the Zig sources in this package and links it statically. With
+//! the `gpu` feature it also links wgpu-native as an ordinary shared library, which
+//! the application ships beside its executable. (Not statically: wgpu-native's
+//! static library is a Rust staticlib with its own copy of std, which collides with
+//! the application's.)
 //!
 //! An application decides once, in its `.cargo/config.toml` `[env]` table:
 //!
-//!   AION_ENGINE_WGPU = "static" (default) | "dynamic"    how wgpu-native is linked (`gpu`)
 //!   AION_ENGINE_CPU  = "portable" (default) | "native"   CPU kernels: every CPU of the
 //!                                                        target, or only this machine's
 //!   AION_ENGINE_ZIG  = path to zig (default: `zig` on PATH)
@@ -26,7 +28,7 @@ fn main() {
     for path in ["src", "include", "build.zig", "build.zig.zon"] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
-    for var in ["AION_ENGINE_ZIG", "AION_ENGINE_CPU", "AION_ENGINE_WGPU", "MACOSX_DEPLOYMENT_TARGET"] {
+    for var in ["AION_ENGINE_ZIG", "AION_ENGINE_CPU", "MACOSX_DEPLOYMENT_TARGET"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
@@ -38,13 +40,12 @@ fn main() {
     if !portable && target != env::var("HOST").unwrap() {
         panic!("AION_ENGINE_CPU=native builds for the machine running the build, but the target is {target}");
     }
-    let wgpu = if gpu { Some(choice("AION_ENGINE_WGPU", &["static", "dynamic"])) } else { None };
 
     let prefix = out.join("aion");
     let mut cmd = Command::new(&zig);
     cmd.current_dir(&root)
         .args(["build", "install"])
-        .args(gpu.then_some("wgpu-link"))
+        .args(gpu.then_some("wgpu-runtime"))
         .arg("-Doptimize=ReleaseFast")
         .arg("-Dlinkage=static")
         .arg(format!("-Dtarget={zig_target}"))
@@ -61,22 +62,14 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
     println!("cargo:rustc-link-lib=static=aion");
-    // For an application's own build script (as DEP_AION_ROOT, DEP_AION_WGPU_DIR):
-    // where the headers and, with `gpu`, the wgpu-native libraries to ship are.
+    // For an application's own build script, as DEP_AION_ROOT: the folder holding,
+    // with `gpu`, the wgpu-native shared library to ship.
     println!("cargo:root={}", prefix.display());
 
-    if let Some(mode) = wgpu {
-        let dir = prefix.join("wgpu").join(mode);
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        println!("cargo:wgpu_dir={}", dir.display());
-        if mode == "static" {
-            println!("cargo:rustc-link-lib=static=wgpu_native");
-            for lib in wgpu_system_libs(&target) {
-                println!("cargo:rustc-link-lib={lib}");
-            }
-        } else {
-            println!("cargo:rustc-link-lib=dylib=wgpu_native");
-        }
+    if gpu {
+        // `cargo run` and `cargo test` put this folder on the library path.
+        println!("cargo:rustc-link-search=native={}", prefix.display());
+        println!("cargo:rustc-link-lib=dylib=wgpu_native");
     }
 }
 
@@ -129,42 +122,6 @@ fn zig_target(target: &str, gpu: bool) -> String {
         panic!("the `gpu` feature needs a wgpu-native build for {target}, and there is none: build without it");
     }
     zig
-}
-
-/// What a static wgpu-native needs from the system, beyond what Rust's std links.
-fn wgpu_system_libs(target: &str) -> &'static [&'static str] {
-    if target.contains("apple") {
-        &[
-            "framework=Metal",
-            "framework=QuartzCore",
-            "framework=CoreFoundation",
-            "framework=Foundation",
-            "framework=IOSurface",
-            "framework=CoreGraphics",
-            "dylib=objc",
-        ]
-    } else if target.contains("windows") {
-        &[
-            "dylib=d3d12",
-            "dylib=dxgi",
-            "dylib=d3dcompiler",
-            "dylib=opengl32",
-            "dylib=user32",
-            "dylib=gdi32",
-            "dylib=ole32",
-            "dylib=oleaut32",
-            "dylib=advapi32",
-            "dylib=ws2_32",
-            "dylib=userenv",
-            "dylib=bcrypt",
-            "dylib=ntdll",
-            "dylib=propsys",
-            "dylib=runtimeobject",
-        ]
-    } else {
-        // Vulkan and EGL are opened at runtime; dl, pthread and m come with std.
-        &[]
-    }
 }
 
 fn run(mut cmd: Command) {

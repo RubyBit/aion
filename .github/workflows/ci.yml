@@ -3,7 +3,7 @@
 # fetched wgpu-native (an ordinary shared library), so every platform's link path
 # is checked. Hosted runners have no GPU, so those tests skip there; the macOS
 # runner's virtual GPU runs them. The Rust crate links aion the way an application
-# does, with wgpu-native absent, static, and dynamic.
+# does, without and with wgpu-native (a shared library).
 name: ci
 
 on:
@@ -41,12 +41,7 @@ jobs:
       - name: Rust crate, CPU only
         run: cargo test --test link
 
-      - name: Rust crate, wgpu-native linked statically
-        run: cargo test --test link --features gpu -- --nocapture
-
-      - name: Rust crate, wgpu-native linked dynamically
-        env:
-          AION_ENGINE_WGPU: dynamic
+      - name: Rust crate, GPU (wgpu-native linked as a shared library)
         run: cargo test --test link --features gpu -- --nocapture
 
       # One platform is enough, and Xcode always has the libclang bindgen needs.

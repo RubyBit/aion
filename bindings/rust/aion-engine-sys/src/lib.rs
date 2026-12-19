@@ -7,8 +7,9 @@
 //! libclang; `tests/bindings.rs` fails when it no longer matches the header, and
 //! `AION_ENGINE_BLESS=1 cargo test --test bindings` regenerates it.
 //!
-//! With the `gpu` feature, the application's code calls [`aion_gpu_use_linked`]
-//! once before asking for a GPU: that call is what links wgpu-native in.
+//! With the `gpu` feature, wgpu-native is linked as a shared library, and code
+//! calls [`aion_gpu_use_linked`] once before asking for a GPU, which connects aion
+//! to it.
 #![no_std]
 #![allow(non_camel_case_types, non_upper_case_globals, non_snake_case, clippy::all)]
 

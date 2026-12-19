@@ -4,34 +4,31 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import cast
 
-from ._gpu_runtime import register_wgpu_runtime
-
-
-# Runs before any native GPU context can be created (import time).
-register_wgpu_runtime()
-
 from . import nn
 from .builder import Builder, DynamicAxes, TensorRef
 from .context import Context, get_default_context, reset_default_context
-from .device import DeviceLike, GpuOptions, _gpu_adapter_from_device
+from .device import DeviceLike, GpuAdapter, GpuOptions, _gpu_adapter_from_device
 from .dtype import float16, float32, int8, int32, normalize_dtype, q4_0, q8_0
 from .errors import AionError
 from .model import LoadedModel, TensorSpec
 from .tensor import Tensor, from_dlpack
 from .types import ArrayLike, AttentionWindow, DTypeLike, SupportsDLPack
 from ._trace import InputSpec, compile, export, spec
-from .enums import AionDeviceKind, AionDType, AionGpuBackend, AionGpuPower, AionStatus
+from .enums import AionDeviceKind, AionDType, AionGpuAdapterKind, AionGpuBackend, AionGpuPower, AionStatus
+from ._gpu_runtime import gpu_adapters
 
 __all__ = [
     "AttentionWindow",
     "AionDType",
     "AionDeviceKind",
     "AionError",
+    "AionGpuAdapterKind",
     "AionGpuBackend",
     "AionGpuPower",
     "AionStatus",
     "Builder",
     "Context",
+    "GpuAdapter",
     "GpuOptions",
     "InputSpec",
     "LoadedModel",
@@ -43,6 +40,7 @@ __all__ = [
     "export",
     "float16",
     "from_dlpack",
+    "gpu_adapters",
     "float32",
     "int8",
     "int32",

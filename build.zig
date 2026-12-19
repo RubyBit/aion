@@ -194,11 +194,12 @@ pub fn build(b: *std.Build) void {
     aion_mod.addImport("build_options", aion_build_options.createModule());
 
     // When the GPU feature is on, the `aion` module carries the translate-c'd
-    // `wgpu` bindings (types/enums/constants only — header-level, no link inputs).
-    // wgpu-native is NOT linked: its functions are resolved at runtime via dlopen
-    // (see `backend/gpu/wgpu.zig`), so consumers never carry a hard dependency on
-    // the shared library and load fine when it is absent. `-Dgpu=false` keeps
-    // consumers fully CPU-only (the `wgpu` import is never created).
+    // `wgpu` bindings. A consumer references wgpu-native symbols only if it calls
+    // `gpu.wgpu.useLinked()`, and then links wgpu-native itself (the in-tree GPU
+    // test and bench do, see `WgpuDep.linkInto`); one that calls
+    // `gpu.wgpu.load(path)` opens it at runtime instead (see
+    // `backend/gpu/wgpu.zig`). `-Dgpu=false` keeps consumers fully CPU-only (the
+    // `wgpu` import is never created).
     if (wgpu_dep) |wd| {
         const translate = b.addTranslateC(.{
             .root_source_file = wd.dep.path("include/webgpu/wgpu.h"),
@@ -298,11 +299,9 @@ pub fn build(b: *std.Build) void {
     {
         const bo = b.addOptions();
         bo.addOption(bool, "multiversion", want_multiversion);
-        // The C-ABI library follows the GPU feature flag so C/FFI consumers (the
-        // Python bindings) can create GPU devices when built with `-Dgpu`. Only
-        // the `wgpu` *import* (types/enums) is needed to compile — wgpu functions
-        // are resolved at runtime via dlopen (see backend/gpu/wgpu.zig), so the
-        // archive references NO wgpu symbols and consumers link nothing wgpu.
+        // The C-ABI library follows the GPU feature flag so C/FFI consumers can
+        // create GPU devices when built with `-Dgpu`. The core object references
+        // no wgpu symbols; see the `aion_wgpu_linked` member below.
         bo.addOption(bool, "enable_gpu", enable_gpu);
         lib_mod.addOptions("build_options", bo);
     }
@@ -313,7 +312,24 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         translate_lib.addIncludePath(wd.dep.path("include/webgpu"));
-        lib_mod.addImport("wgpu", translate_lib.createModule());
+        const wgpu_c = translate_lib.createModule();
+        lib_mod.addImport("wgpu", wgpu_c);
+
+        // The archive's only member that references wgpu-native symbols, holding
+        // `aion_gpu_use_linked` (see backend/gpu/wgpu_linked.zig). A linker pulls
+        // it in only for a host that calls that function, so CPU-only hosts and
+        // hosts that use `aion_gpu_load` link without wgpu-native.
+        const linked_obj = b.addObject(.{
+            .name = "aion_wgpu_linked",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/aion/backend/gpu/wgpu_linked.zig"),
+                .target = main_target,
+                .optimize = optimize,
+                .pic = if (pic) true else null,
+                .imports = &.{.{ .name = "wgpu", .module = wgpu_c }},
+            }),
+        });
+        lib_mod.addObject(linked_obj);
     }
 
     // Foreign hosts (a Python process, a C program) use this library without
@@ -360,11 +376,10 @@ pub fn build(b: *std.Build) void {
     const install_dlpack = b.addInstallFile(b.path("include/dlpack/dlpack.h"), "include/dlpack/dlpack.h");
     b.getInstallStep().dependOn(&install_dlpack.step);
 
-    // wgpu-native is resolved at runtime (dlopen), never linked, so nothing wgpu
-    // is bundled into the `aion` static library or its install prefix. The runtime
-    // library instead ships in the optional `aion-wgpu` Python package; this
-    // dedicated step stages just that dynamic library into the prefix so the
-    // packaging build can pick it up:
+    // Nothing wgpu is bundled into the `aion` static library or its install
+    // prefix. For hosts that open wgpu-native at runtime (`aion_gpu_load`; the
+    // Python package ships it in the optional `aion-wgpu` package), this step
+    // stages just that shared library into the prefix for packaging:
     //   zig build wgpu-runtime -Dtarget=<triple> --prefix <out>
     if (wgpu_dep) |wd| {
         const name = wd.runtimeLibName();
@@ -374,10 +389,11 @@ pub fn build(b: *std.Build) void {
     }
 
     // Unit tests.
-    // setEnvironmentVariable (the wgpu run steps below) copies the current
-    // process environment, which is not relocatable across CI runners when
-    // setup-zig restores the configuration cache. Regenerate the configuration
-    // each invocation; compiled artifacts remain cached.
+    // On Windows the GPU run steps put wgpu-native's folder on PATH (see
+    // `WgpuDep.prepareRun`), which copies the current process environment; that
+    // is not relocatable across CI runners when setup-zig restores the
+    // configuration cache. Regenerate the configuration each invocation;
+    // compiled artifacts remain cached.
     b.graph.poisonCache();
 
     const test_step = b.step("test", "Run tests");
@@ -428,7 +444,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const cpu_bench_run = addCpuBench(b, target, optimize, aion_mod, bench_kernels_mod, bench_models_mod, wgpu_dep);
+    const cpu_bench_run = addCpuBench(b, target, optimize, aion_mod, bench_kernels_mod, bench_models_mod);
     cpu_bench_run.addPassthruArgs();
     const bench_step = b.step("bench", "Build and run the CPU benchmark");
     bench_step.dependOn(&cpu_bench_run.step);
@@ -442,7 +458,7 @@ pub fn build(b: *std.Build) void {
     // ---------------------------------------------------------------------
     if (wgpu_dep) |wd| {
         const gpu_check = b.step("gpu-check", "Type-check the GPU backend (for zls)");
-        const gpu_test = addGpuTest(b, target, optimize, aion_mod, gpu_check);
+        const gpu_test = addGpuTest(b, target, optimize, aion_mod, wd, gpu_check);
 
         const gpu_test_step = b.step("gpu-test", "Build and run the GPU tests");
         gpu_test_step.dependOn(&addSerialRun(b, wd, gpu_test, null).step);
@@ -504,12 +520,10 @@ pub fn build(b: *std.Build) void {
                 .root_module = ex_mod,
             });
             const run_ex = b.addRunArtifact(ex_exe);
-            if (wgpu_dep) |wd| wd.prepareRun(b, run_ex);
             run_ex.addPassthruArgs();
             examples_step.dependOn(&run_ex.step);
 
             const run_ex_bench = b.addRunArtifact(ex_exe);
-            if (wgpu_dep) |wd| wd.prepareRun(b, run_ex_bench);
             run_ex_bench.addArgs(&.{ "--bench-iters", "10" });
             run_ex_bench.addPassthruArgs();
             bench_examples_step.dependOn(&run_ex_bench.step);
@@ -542,15 +556,29 @@ const WgpuDep = struct {
         };
     }
 
-    /// Point an in-tree GPU test/bench run at the fetched wgpu-native prebuilt.
-    /// The library is loaded at runtime (not linked), so its full path is handed
-    /// over via `AION_WGPU_LIB` — the same env var the Python `aion` package sets.
+    /// Link an in-tree GPU executable against the fetched wgpu-native as an
+    /// ordinary shared library; the program then calls `wgpu.useLinked()`.
+    /// The prebuilt's `lib/` also holds the static library, so on Windows (where
+    /// `wgpu_native.lib` IS the static one) the import library is named outright.
+    fn linkInto(self: WgpuDep, exe: *std.Build.Step.Compile) void {
+        const lib_dir = self.dep.path("lib");
+        const m = exe.root_module;
+        if (self.os == .windows) {
+            m.addObjectFile(self.dep.path("lib/wgpu_native.dll.lib"));
+        } else {
+            m.addLibraryPath(lib_dir);
+            m.linkSystemLibrary("wgpu_native", .{ .preferred_link_mode = .dynamic, .use_pkg_config = .no });
+            m.addRPath(lib_dir);
+        }
+    }
+
+    /// Windows has no rpath: the run finds `wgpu_native.dll` through PATH.
     fn prepareRun(self: WgpuDep, b: *std.Build, run: *std.Build.Step.Run) void {
-        const path = self.dep.builder.root.joinString(
-            b.allocator,
-            b.fmt("lib/{s}", .{self.runtimeLibName()}),
-        ) catch @panic("OOM");
-        run.setEnvironmentVariable("AION_WGPU_LIB", path);
+        if (self.os != .windows) return;
+        const dir = self.dep.builder.root.joinString(b.allocator, "lib") catch @panic("OOM");
+        const env = run.getEnvMap();
+        const path = if (env.get("PATH")) |old| b.fmt("{s};{s}", .{ dir, old }) else dir;
+        env.put("PATH", path) catch @panic("OOM");
     }
 };
 
@@ -585,9 +613,9 @@ fn wgpuDependency(b: *std.Build, target: std.Build.ResolvedTarget) ?WgpuDep {
 /// module that `cpu_backend.zig` imports directly.
 /// The GPU test artifact (`src/tests_gpu.zig`): the kernel-level CPU-vs-GPU suite
 /// and the public-API device tests. Its module imports the `aion` module (whose
-/// in-tree gpu backend already has the `wgpu` bindings and native link inputs, and
-/// is built with enable_gpu=true — the `test` runner's own `aion-test` is not, so
-/// the API's GPU paths would be comptime-pruned there).
+/// in-tree gpu backend has the `wgpu` bindings and is built with enable_gpu=true —
+/// the `test` runner's own `aion-test` is not, so the API's GPU paths would be
+/// comptime-pruned there). It links wgpu-native and calls `wgpu.useLinked()`.
 /// `check_step` gets a compile-only dependency for zls build-on-save; the returned
 /// artifact is run by `gpu-test` and the default test suite.
 fn addGpuTest(
@@ -595,6 +623,7 @@ fn addGpuTest(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     aion_mod: *std.Build.Module,
+    wd: WgpuDep,
     check_step: *std.Build.Step,
 ) *std.Build.Step.Compile {
     const test_mod = b.createModule(.{
@@ -606,6 +635,7 @@ fn addGpuTest(
     test_mod.addImport("aion", aion_mod);
 
     const gpu_test = b.addTest(.{ .name = "aion-gpu-test", .root_module = test_mod });
+    wd.linkInto(gpu_test);
     check_step.dependOn(&gpu_test.step); // compile-only, for zls build-on-save
     return gpu_test;
 }
@@ -623,7 +653,7 @@ fn addSerialRun(b: *std.Build, wd: WgpuDep, artifact: *std.Build.Step.Compile, a
 /// The CPU benchmark artifact, living beside the backend it measures
 /// (`backend/cpu/bench_cpu.zig`) exactly as `bench_gpu.zig` does, and sharing the op list
 /// and the model graphs with it through `src/bench/`. Same shape as `addGpuBench` so the
-/// two stay in parity; it takes the optional wgpu dep only because `aion_mod` may link it.
+/// two stay in parity.
 fn addCpuBench(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -631,7 +661,6 @@ fn addCpuBench(
     aion_mod: *std.Build.Module,
     bench_kernels_mod: *std.Build.Module,
     bench_models_mod: *std.Build.Module,
-    wgpu_dep: ?WgpuDep,
 ) *std.Build.Step.Run {
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("src/aion/backend/cpu/bench_cpu.zig"),
@@ -643,12 +672,10 @@ fn addCpuBench(
     bench_mod.addImport("bench_models", bench_models_mod);
 
     const bench = b.addExecutable(.{ .name = "aion-bench", .root_module = bench_mod });
-    const run = b.addRunArtifact(bench);
-    if (wgpu_dep) |wd| wd.prepareRun(b, run);
-    return run;
+    return b.addRunArtifact(bench);
 }
 
-/// `aion` and gets wgpu transitively from that module; kept separate from the main
+/// `aion` and links wgpu-native (`WgpuDep.linkInto`); kept separate from the main
 /// `bench` exe because it runs GPU-specific workloads.
 fn addGpuBench(
     b: *std.Build,
@@ -671,6 +698,7 @@ fn addGpuBench(
     bench_mod.addImport("bench_models", bench_models_mod);
 
     const bench = b.addExecutable(.{ .name = "aion-gpu-bench", .root_module = bench_mod });
+    wd.linkInto(bench);
     const run = b.addRunArtifact(bench);
     wd.prepareRun(b, run);
 

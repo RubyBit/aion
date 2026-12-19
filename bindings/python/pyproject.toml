@@ -34,8 +34,8 @@ numpy = ["numpy>=2.1"]
 # GPU support: the published `aion-engine` wheels already contain the GPU backend
 # (the seam is compiled in), but link NO wgpu — it is loaded at runtime via dlopen.
 # `pip install aion-engine[gpu]` pulls the `aion-wgpu` companion, which ships just
-# the wgpu-native runtime library; `aion`'s package __init__ then points the loader
-# at it. A companion wheel is published for every platform the runtime wheels
+# the wgpu-native runtime library; `aion` opens it (`aion_gpu_load`) when a context
+# first asks for a GPU. A companion wheel is published for every platform the runtime wheels
 # target. `aion-wgpu` is versioned after the wgpu-native release it wraps.
 gpu = ["aion-wgpu>=29.0.4.post1,<30"]
 
@@ -65,7 +65,7 @@ dev = [
 
 # Persistent native-build switches for these bindings (read by tools/build_zig.py).
 # `gpu = true` compiles the wgpu-native GPU backend (the "seam") into the extension.
-# No wgpu is linked or bundled — it is loaded at runtime via dlopen — so this only
+# No wgpu is linked or bundled — it is opened at runtime (`aion_gpu_load`) — so this only
 # controls whether GPU code is present; the wgpu runtime itself comes from the
 # `aion-wgpu` package (`aion-engine[gpu]`). Under uv the build cache is env-blind, so this
 # pyproject switch — not just `AION_PY_GPU` — is what reliably (re)builds with the

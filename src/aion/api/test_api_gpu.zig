@@ -7,6 +7,16 @@ const std = @import("std");
 const aion = @import("aion");
 const api = aion.api;
 
+/// A context with one GPU (wgpu-native is linked into the test, see `addGpuTest`
+/// in build.zig). No adapter (headless CI) skips the test.
+fn gpuContext(alloc: std.mem.Allocator) !api.Context {
+    try aion.gpu.wgpu.useLinked();
+    return api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
+        error.BackendUnavailable => error.SkipZigTest,
+        else => e,
+    };
+}
+
 /// Build a small model `out = mean(relu(a @ b))` on `ctx` targeting `dev`, run it,
 /// and return the scalar output.
 fn runSmallModel(
@@ -34,10 +44,7 @@ fn runSmallModel(
 test "api: gpu model output matches cpu model (compileOn)" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest, // no adapter / headless
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     const m: usize = 4;
@@ -84,10 +91,7 @@ fn runBatchedMatmul(
 test "api: gpu batched matmul broadcasts rank-2 weight (matches cpu)" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var a_vals: [2 * 3 * 8]f32 = undefined;
@@ -155,10 +159,7 @@ fn runKvCacheSteps(ctx: *api.Context, dev: api.DeviceSelector) ![8]f32 {
 test "api: gpu kv-cache decode carries device-resident state (matches cpu)" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     const cpu = try runKvCacheSteps(&ctx, .cpu);
@@ -205,10 +206,7 @@ fn runNonInPlaceStateSteps(ctx: *api.Context, dev: api.DeviceSelector) ![4]f32 {
 test "api: non-in-place recurrent state carries on gpu without host-only copy" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     const cpu = try runNonInPlaceStateSteps(&ctx, .cpu);
@@ -266,10 +264,7 @@ fn runGrowableDecode(ctx: *api.Context, dev: api.DeviceSelector) ![8]f32 {
 test "api: growable state grows device-resident on gpu (matches cpu)" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     const cpu = try runGrowableDecode(&ctx, .cpu);
@@ -288,10 +283,7 @@ test "api: device growth is frame-safe with an in-frame cache read" {
     // Running clean across the two growth steps (pos 2 and pos 4) exercises that path.
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var bld = api.Builder.init(&ctx);
@@ -336,10 +328,7 @@ test "api: device growth is frame-safe with an in-frame cache read" {
 test "api: tensor.to round-trips cpu -> gpu -> cpu (move semantics)" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     const n: usize = 64;
@@ -411,10 +400,7 @@ test "api: a rolling kv cache decodes identically on gpu and cpu" {
 
 fn expectRollingCacheMatches(head_dim: usize) !void {
     const alloc = std.testing.allocator;
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -511,10 +497,7 @@ fn runTopK(ctx: *api.Context, dev: api.DeviceSelector, vals: []const f32, k: usi
 test "api: topk matches between gpu and cpu, values and indices" {
     const alloc = std.testing.allocator;
 
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     // Wider than the split path's 4096-column segment, so this exercises
@@ -558,10 +541,7 @@ fn runBranchModel(ctx: *api.Context, file: std.Io.File, dev: api.DeviceSelector,
 // the device while the host is what reads it; the quantized weight stays on the device.
 test "api: a loaded weight read by the host as a predicate matches cpu on gpu" {
     const alloc = std.testing.allocator;
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -603,10 +583,7 @@ test "api: a loaded weight read by the host as a predicate matches cpu on gpu" {
 // re-laid copy there is its only copy.
 test "api: a gpu load uploads each weight once, as its kernel reads it" {
     const alloc = std.testing.allocator;
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -682,10 +659,7 @@ fn runTiedModel(ctx: *api.Context, file: std.Io.File, dev: api.DeviceSelector, i
 // the lookup too, so each backend's lookup reads its own grouped order.
 test "api: a tied q8 table looks up the same rows on gpu and cpu" {
     const alloc = std.testing.allocator;
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});
@@ -733,10 +707,7 @@ test "api: a tied q8 table looks up the same rows on gpu and cpu" {
 // index a table the device contracts, so both sides read them.
 test "api: a table only looked up by an input stays on the host on gpu" {
     const alloc = std.testing.allocator;
-    var ctx = api.Context.init(alloc, .{ .gpus = &.{.{ .power = .high }} }) catch |e| switch (e) {
-        error.BackendUnavailable => return error.SkipZigTest,
-        else => return e,
-    };
+    var ctx = try gpuContext(alloc);
     defer ctx.deinit();
 
     var tmp = std.testing.tmpDir(.{});

@@ -15,27 +15,21 @@ def test_context_create_destroy():
         pass
 
 
-def test_gpu_context_adds_missing_runtime_hint(monkeypatch):
-    native_error = aion.AionError(
-        aion.AionStatus.AION_UNSUPPORTED,
-        "aion_context_create: AION_UNSUPPORTED",
-    )
+def test_gpu_context_without_runtime_package_says_what_to_install(monkeypatch):
+    import aion._gpu_runtime as gpu_runtime
 
-    def fail_create(_thread_count, _gpus):
-        raise native_error
+    real_import = gpu_runtime.importlib.import_module
 
-    monkeypatch.setattr(context_module, "create_context", fail_create)
-    monkeypatch.setattr(
-        context_module,
-        "missing_wgpu_runtime_hint",
-        lambda: "The optional wgpu-native runtime is not installed. Run `uv sync`.",
-    )
+    def no_aion_wgpu(name, *args, **kwargs):
+        if name == "aion_wgpu":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
 
-    with pytest.raises(
-        aion.AionError,
-        match=r"wgpu-native runtime is not installed.*uv sync",
-    ):
+    monkeypatch.setattr(gpu_runtime.importlib, "import_module", no_aion_wgpu)
+
+    with pytest.raises(aion.AionError, match=r"install `aion-engine\[gpu\]`") as info:
         aion.Context.gpu(thread_count=1)
+    assert info.value.status == aion.AionStatus.AION_UNSUPPORTED
 
 
 def test_context_close_auto_closes_live_children():

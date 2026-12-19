@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
-from .enums import AionDeviceKind, AionGpuBackend, AionGpuPower
+from .enums import AionDeviceKind, AionGpuAdapterKind, AionGpuBackend, AionGpuPower
 
 
 # A device may be spelled as None (cpu), a string, a (kind,) / (kind, index)
@@ -32,6 +32,23 @@ class GpuOptions:
     power: Union[AionGpuPower, str] = AionGpuPower.AION_GPU_POWER_DEFAULT
     backend: Union[AionGpuBackend, str] = AionGpuBackend.AION_GPU_BACKEND_ANY
     adapter_index: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class GpuAdapter:
+    """One GPU this machine offers, as `aion.gpu_adapters()` lists it.
+
+    `index` is what `GpuOptions.adapter_index` takes. The same GPU can appear
+    once per backend (e.g. Vulkan and OpenGL). `supported` is False when aion
+    cannot run on it (it needs shader-f16).
+    """
+
+    index: int
+    name: str
+    vendor_id: int
+    backend: AionGpuBackend
+    kind: AionGpuAdapterKind
+    supported: bool
 
 
 _POWER_ALIASES = {

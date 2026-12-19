@@ -1,41 +1,65 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Discovery and diagnostics for the optional wgpu-native runtime."""
+"""The wgpu-native runtime behind the optional GPU backend.
+
+The native library never links wgpu-native; it opens the one the companion
+``aion-wgpu`` package ships (``pip install aion-engine[gpu]``) through
+``aion_gpu_load``, the first time a context asks for a GPU.
+"""
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import os
 
+from .device import GpuAdapter
+from .enums import AionGpuAdapterKind, AionGpuBackend, AionStatus
+from .errors import AionError
+from ._ffi._raw import ffi, lib
+from ._ffi.status import raise_for_status
 
-def register_wgpu_runtime() -> None:
-    """Point the native loader at the companion package's runtime, if present."""
-    if os.environ.get("AION_WGPU_LIB"):
-        return
+_INSTALL_HINT = "GPU support needs the wgpu-native runtime: install `aion-engine[gpu]`."
+
+
+def ensure_gpu_runtime() -> None:
+    """Open the ``aion-wgpu`` package's wgpu-native library (once per process)."""
     try:
-        path = importlib.import_module("aion_wgpu").library_path()
-    except Exception:
-        return
-    if path:
-        os.environ["AION_WGPU_LIB"] = str(path)
-
-
-def missing_wgpu_runtime_hint() -> str | None:
-    """Return an actionable hint when no explicit/packaged runtime is available."""
-    if os.environ.get("AION_WGPU_LIB"):
-        return None
-    try:
-        companion_installed = importlib.util.find_spec("aion_wgpu") is not None
-    except (ImportError, AttributeError, ValueError):
-        companion_installed = False
-    if companion_installed:
-        return (
-            "The installed aion-wgpu package did not provide a wgpu-native "
-            "library; reinstall it with `uv sync --reinstall-package aion-wgpu`."
+        aion_wgpu = importlib.import_module("aion_wgpu")
+    except ImportError:
+        raise AionError(AionStatus.AION_UNSUPPORTED, _INSTALL_HINT) from None
+    path = aion_wgpu.library_path()
+    if path is None:
+        raise AionError(
+            AionStatus.AION_UNSUPPORTED,
+            "The installed aion-wgpu package has no wgpu-native library; reinstall "
+            "it (`uv sync --reinstall-package aion-wgpu` in a checkout).",
         )
-    return (
-        "The optional wgpu-native runtime is not installed. Run `uv sync` in "
-        "bindings/python (development checkout) or install `aion-engine[gpu]`."
-    )
+    raise_for_status(lib.aion_gpu_load(os.fsencode(path)), what=f"aion_gpu_load({path})")
 
 
-__all__ = ["missing_wgpu_runtime_hint", "register_wgpu_runtime"]
+def gpu_adapters() -> list[GpuAdapter]:
+    """The GPUs this machine offers; empty when it has none.
+
+    Opens the GPU runtime first, like a context asking for a GPU does, so it
+    raises `AionError` (`AION_UNSUPPORTED`) without `aion-engine[gpu]`.
+    """
+    ensure_gpu_runtime()
+    count = ffi.new("size_t*")
+    raise_for_status(lib.aion_gpu_adapters(ffi.NULL, 0, count), what="aion_gpu_adapters")
+    n = int(count[0])
+    if n == 0:
+        return []
+    infos = ffi.new("AionGpuAdapterInfo[]", n)
+    raise_for_status(lib.aion_gpu_adapters(infos, n, count), what="aion_gpu_adapters")
+    return [
+        GpuAdapter(
+            index=i,
+            name=ffi.string(info.name).decode("utf-8", errors="replace"),
+            vendor_id=int(info.vendor_id),
+            backend=AionGpuBackend(int(info.backend)),
+            kind=AionGpuAdapterKind(int(info.kind)),
+            supported=bool(info.supported),
+        )
+        for i, info in enumerate(infos[0 : min(n, int(count[0]))])
+    ]
+
+
+__all__ = ["ensure_gpu_runtime", "gpu_adapters"]

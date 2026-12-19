@@ -59,8 +59,9 @@ _artifacts = _build_zig.build_aion()
 include_dirs = [str(_artifacts.include_dir)]
 extra_objects = [str(_artifacts.link_lib_path)]
 
-# GPU builds add nothing to the link: the `aion` archive references zero wgpu
-# symbols and loads wgpu-native at runtime via dlopen (shipped by the optional
+# GPU builds add nothing to the link: the extension never calls
+# `aion_gpu_use_linked` (the one archive member that references wgpu-native), and
+# opens wgpu-native at runtime with `aion_gpu_load` (shipped by the optional
 # `aion-wgpu` package). So the extension is identical whether or not GPU is on,
 # apart from the seam code compiled into the static archive.
 

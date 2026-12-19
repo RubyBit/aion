@@ -11,6 +11,8 @@ const pkg_types = @import("storage/aion_file/types.zig");
 /// process-wide, thread-safe allocator built for this.
 const library_allocator: std.mem.Allocator = std.heap.smp_allocator;
 const diagnostic = @import("diagnostic.zig");
+const enable_gpu = @import("build_options").enable_gpu;
+const wgpu = if (enable_gpu) @import("backend/gpu/wgpu.zig") else struct {};
 
 pub const AionStatus = enum(c_int) {
     AION_OK = 0,
@@ -55,6 +57,22 @@ pub const AionParamOptions = extern struct {
 
 /// Per-GPU creation options mirrored from `api.GpuOptions`.
 /// `adapter_index < 0` means "auto" (no explicit adapter).
+pub const AionGpuAdapterKind = enum(c_int) {
+    AION_GPU_ADAPTER_UNKNOWN = 0,
+    AION_GPU_ADAPTER_DISCRETE = 1,
+    AION_GPU_ADAPTER_INTEGRATED = 2,
+    AION_GPU_ADAPTER_CPU = 3,
+};
+
+pub const AionGpuAdapterInfo = extern struct {
+    name: [128]u8,
+    vendor_id: u32,
+    backend: AionGpuBackend,
+    kind: AionGpuAdapterKind,
+    supported: u8,
+    _pad: [3]u8 = @splat(0),
+};
+
 pub const AionGpuOptions = extern struct {
     power: AionGpuPower = .AION_GPU_POWER_DEFAULT,
     backend: AionGpuBackend = .AION_GPU_BACKEND_ANY,
@@ -419,6 +437,77 @@ pub export fn aion_context_create_cpu(thread_count: usize, out_ctx: ?*?*AionCont
     };
 
     out_ctx.?.* = ctx_ptr;
+    return .AION_OK;
+}
+
+// -----------------------------------------------------------------------------
+// GPU runtime (see "GPU runtime" in include/aion.h)
+// -----------------------------------------------------------------------------
+
+fn gpuRuntimeStatus(err: anyerror) AionStatus {
+    return switch (err) {
+        error.RuntimeConflict => .AION_INVALID_ARGUMENT,
+        error.LoadFailed => .AION_UNSUPPORTED,
+        else => .AION_INTERNAL_ERROR,
+    };
+}
+
+pub export fn aion_gpu_load(path: ?[*:0]const u8) callconv(.c) AionStatus {
+    if (!enable_gpu) return .AION_UNSUPPORTED;
+    const p = path orelse return .AION_INVALID_ARGUMENT;
+    const slice = std.mem.span(p);
+    if (slice.len == 0) return .AION_INVALID_ARGUMENT;
+    wgpu.load(slice) catch |e| return gpuRuntimeStatus(e);
+    return .AION_OK;
+}
+
+pub export fn aion_gpu_adapters(out: [*c]AionGpuAdapterInfo, cap: usize, out_count: ?*usize) callconv(.c) AionStatus {
+    const count = out_count orelse return .AION_INVALID_ARGUMENT;
+    count.* = 0;
+    if (cap != 0 and out == null) return .AION_INVALID_ARGUMENT;
+    if (!enable_gpu) return .AION_UNSUPPORTED;
+    var descs: [wgpu.max_adapters]wgpu.AdapterDesc = undefined;
+    const n = wgpu.enumerateAdapters(&descs) catch |e| return switch (e) {
+        error.NoRuntime => .AION_UNSUPPORTED,
+        else => .AION_INTERNAL_ERROR,
+    };
+    for (descs[0..@min(n, cap)], 0..) |d, i| out[i] = adapterInfoToC(&d);
+    count.* = n;
+    return .AION_OK;
+}
+
+fn adapterInfoToC(d: *const wgpu.AdapterDesc) AionGpuAdapterInfo {
+    const c = wgpu.c;
+    var info: AionGpuAdapterInfo = .{
+        .name = @splat(0),
+        .vendor_id = d.vendor_id,
+        .backend = switch (d.backend) {
+            c.WGPUBackendType_Vulkan => .AION_GPU_BACKEND_VULKAN,
+            c.WGPUBackendType_D3D12 => .AION_GPU_BACKEND_D3D12,
+            c.WGPUBackendType_Metal => .AION_GPU_BACKEND_METAL,
+            c.WGPUBackendType_OpenGL, c.WGPUBackendType_OpenGLES => .AION_GPU_BACKEND_GL,
+            else => .AION_GPU_BACKEND_ANY,
+        },
+        .kind = switch (d.kind) {
+            c.WGPUAdapterType_DiscreteGPU => .AION_GPU_ADAPTER_DISCRETE,
+            c.WGPUAdapterType_IntegratedGPU => .AION_GPU_ADAPTER_INTEGRATED,
+            c.WGPUAdapterType_CPU => .AION_GPU_ADAPTER_CPU,
+            else => .AION_GPU_ADAPTER_UNKNOWN,
+        },
+        .supported = @intFromBool(d.supported),
+    };
+    const name = d.nameSlice();
+    const len = @min(name.len, info.name.len - 1);
+    @memcpy(info.name[0..len], name[0..len]);
+    return info;
+}
+
+/// Not in aion.h: the entry the archive's `aion_wgpu_linked` object calls from
+/// `aion_gpu_use_linked` (see backend/gpu/wgpu_linked.zig) to hand over its table.
+pub export fn aion_gpu_install_linked(table: ?*const anyopaque) callconv(.c) AionStatus {
+    if (!enable_gpu) return .AION_UNSUPPORTED;
+    const t: *const wgpu.Procs = @ptrCast(@alignCast(table orelse return .AION_INVALID_ARGUMENT));
+    wgpu.installLinked(t) catch |e| return gpuRuntimeStatus(e);
     return .AION_OK;
 }
 

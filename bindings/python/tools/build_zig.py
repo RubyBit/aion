@@ -21,10 +21,9 @@ class ZigBuildArtifacts:
     `link_lib_path` is the static archive fed to the extension's linker.
 
     GPU builds (`AION_PY_GPU=1`) add nothing here: wgpu-native is neither linked
-    nor bundled — the archive resolves it at runtime via dlopen (see
-    `src/aion/backend/gpu/wgpu.zig`). The wgpu runtime ships in the separate
-    `aion-wgpu` package, which `aion-engine[gpu]` pulls in; the loader finds it via the
-    `AION_WGPU_LIB` path that `aion`'s package `__init__` sets from it.
+    nor bundled. The wgpu runtime ships in the separate `aion-wgpu` package, which
+    `aion-engine[gpu]` pulls in; `aion` opens it with `aion_gpu_load` when a context
+    first asks for a GPU (see `src/aion/_gpu_runtime.py`).
     """
 
     repo_root: Path
@@ -245,8 +244,9 @@ def build_aion(prefix: Path | None = None) -> ZigBuildArtifacts:
     if not link_lib_path.is_file():
         raise RuntimeError(f"Expected installed static library not found: {link_lib_path}")
 
-    # GPU builds add no link inputs and no bundled runtime: the archive references
-    # zero wgpu symbols (resolved at runtime via dlopen). `enable_gpu` only decided
+    # GPU builds add no link inputs and no bundled runtime: the extension never
+    # calls `aion_gpu_use_linked`, so the archive member that references wgpu-native
+    # is never linked, and wgpu-native is opened at runtime (`aion_gpu_load`). `enable_gpu` only decided
     # whether the seam was compiled in, via `-Dgpu` above.
     artifacts = ZigBuildArtifacts(
         repo_root=repo_root,

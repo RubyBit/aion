@@ -168,6 +168,28 @@ AionStatus aion_context_create(
     AionContext** out_ctx);
 void aion_context_destroy(AionContext* ctx);
 
+/* aion_gpu_use_linked is deliberately absent: it references wgpu-native, which
+   this extension never links (tools/check_ffi_header.py skips it). */
+AionStatus aion_gpu_load(const char* path);
+
+typedef enum AionGpuAdapterKind {
+    AION_GPU_ADAPTER_UNKNOWN = 0,
+    AION_GPU_ADAPTER_DISCRETE = 1,
+    AION_GPU_ADAPTER_INTEGRATED = 2,
+    AION_GPU_ADAPTER_CPU = 3,
+} AionGpuAdapterKind;
+
+typedef struct AionGpuAdapterInfo {
+    char name[128];
+    uint32_t vendor_id;
+    AionGpuBackend backend;
+    AionGpuAdapterKind kind;
+    uint8_t supported;
+    uint8_t _pad[3];
+} AionGpuAdapterInfo;
+
+AionStatus aion_gpu_adapters(AionGpuAdapterInfo* out, size_t cap, size_t* out_count);
+
 AionStatus aion_tensor_create(
     AionContext* ctx,
     AionDType dtype,

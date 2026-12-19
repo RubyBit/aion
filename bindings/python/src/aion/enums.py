@@ -40,6 +40,13 @@ class AionGpuBackend(IntEnum):
     AION_GPU_BACKEND_GL = 4
 
 
+class AionGpuAdapterKind(IntEnum):
+    AION_GPU_ADAPTER_UNKNOWN = 0
+    AION_GPU_ADAPTER_DISCRETE = 1
+    AION_GPU_ADAPTER_INTEGRATED = 2
+    AION_GPU_ADAPTER_CPU = 3
+
+
 # --- Model authoring (Builder) enums -----------------------------------------
 
 

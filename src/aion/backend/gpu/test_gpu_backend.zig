@@ -24,6 +24,32 @@ const gpu = aion.gpu; // feature-gated GPU backend (root.zig exposes it when -Dg
 /// placement decides where each step runs and which reads cross back to the host.
 /// The CPU reference run replays the same program — a transfer is just a copy there.
 const wgpu = gpu.wgpu; // the wgpu helper, re-exported by the backend
+
+/// The device a test runs on (wgpu-native is linked into the test, see
+/// `addGpuTest` in build.zig). No adapter (headless CI) skips the test.
+fn testGpu() !wgpu.Gpu {
+    try wgpu.useLinked();
+    return wgpu.Gpu.init(.{ .power = .high }) catch error.SkipZigTest;
+}
+
+test "gpu adapters: entry i is the device adapter_index i opens" {
+    try wgpu.useLinked();
+    var descs: [wgpu.max_adapters]wgpu.AdapterDesc = undefined;
+    const n = try wgpu.enumerateAdapters(&descs);
+    if (n == 0) return error.SkipZigTest; // headless CI
+    var opened: usize = 0;
+    for (descs[0..n], 0..) |want, i| {
+        if (!want.supported) continue;
+        var device = try wgpu.Gpu.init(.{ .adapter_index = i });
+        defer device.deinit();
+        const got = device.describe();
+        try std.testing.expectEqualStrings(want.nameSlice(), got.nameSlice());
+        try std.testing.expectEqual(want.backend, got.backend);
+        opened += 1;
+    }
+    try std.testing.expect(opened > 0);
+}
+
 const matmul_q8_mx = gpu.matmul_q8_mx;
 const matmul_q8_mx16 = gpu.matmul_q8_mx16;
 
@@ -96,7 +122,7 @@ test "gpu backend: silu(a+b) matches CPU reference" {
     const alloc = std.testing.allocator;
 
     // No adapter available (e.g. headless CI) → skip rather than fail.
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
 
     var gb = gpu.GpuBackend.init(alloc, &device);
@@ -170,7 +196,7 @@ fn buildMatMulProgram(alloc: std.mem.Allocator, mgr: *StorageManager) !struct { 
 test "gpu backend: matmul matches CPU reference" {
     const alloc = std.testing.allocator;
 
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
 
     var gb = gpu.GpuBackend.init(alloc, &device);
@@ -213,7 +239,7 @@ test "gpu backend: matmul matches CPU reference" {
 // autotuner choose which shader receives regression coverage.
 fn checkMatmulSharedRows(entry: []const u8, m: usize, k: usize, n: usize) !void {
     const alloc = std.testing.allocator;
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     if (std.mem.endsWith(u8, entry, "_mx") and !device.limits.matrix_f32) return error.SkipZigTest;
     var gb = gpu.GpuBackend.init(alloc, &device);
@@ -317,7 +343,7 @@ fn checkMatmulOn(gb: *gpu.GpuBackend, m: usize, k: usize, n: usize) !void {
 // so every length here has the same candidates.
 test "gpu backend: matmul lengths in one size class share one tuning" {
     const alloc = std.testing.allocator;
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     var gb = gpu.GpuBackend.init(alloc, &device);
     defer gb.deinit();
@@ -429,7 +455,7 @@ fn runOnBothBackendsWith(
 ) !void {
     const alloc = std.testing.allocator;
 
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     if (opts.binding_limit) |limit| device.limits.max_storage_binding_bytes = limit;
     switch (opts.f16_tiles) {
@@ -560,7 +586,7 @@ fn expectGpuMatchesCpuNmseWith(
 fn expectGpuMatchesCpuI32(comptime buildFn: fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg, out_len: usize) !void {
     const alloc = std.testing.allocator;
 
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     var gb = gpu.GpuBackend.init(alloc, &device);
     defer gb.deinit();
@@ -1302,7 +1328,7 @@ fn expectQ8KMajorGemvShape(
     batched_activation: bool,
     tol: f32,
 ) !void {
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     var gb = gpu.GpuBackend.init(alloc, &device);
     defer gb.deinit();
@@ -2444,7 +2470,7 @@ fn buildTransposeF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg 
 // `enable f16;` with 2-byte `array<f16>` addressing must compile: device creation
 // requires the feature, and the f16 view kernels are written against it.
 test "gpu backend: shader-f16 storage compiles" {
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     var gb = gpu.GpuBackend.init(std.testing.allocator, &device);
     defer gb.deinit();
@@ -2758,7 +2784,7 @@ test "gpu backend: loop (i32 counter + lt predicate on gpu) matches CPU" {
 test "gpu backend: placed storage persists across session.execute calls" {
     const alloc = std.testing.allocator;
 
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
 
     var gb = gpu.GpuBackend.init(alloc, &device);
@@ -2990,7 +3016,7 @@ test "gpu backend: early-exit loop (device predicate) matches CPU" {
 // module-scope rule, every f16 kernel in the backend stops compiling at once —
 // so assert the pattern directly rather than discovering it through them.
 test "gpu backend: f32/f16 storage may share a binding across entry points" {
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     var gb = gpu.GpuBackend.init(std.testing.allocator, &device);
     defer gb.deinit();
@@ -3457,7 +3483,7 @@ test "gpu backend: copy (f16, odd element count) matches CPU" {
 
 test "gpu backend: max pool preserves NaNs, f32 and f16" {
     const alloc = std.testing.allocator;
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     inline for (.{ f32, f16 }) |T| {
         const dtype: aion.types.DType = if (T == f32) .f32 else .f16;
@@ -3564,7 +3590,7 @@ test "gpu backend: general gather (ONNX negative indices) matches CPU" {
 // odd tails included, and the pooled staging buffer stays within the budget.
 test "gpu backend: batched readback splits regions past the staging budget" {
     const alloc = std.testing.allocator;
-    var device = wgpu.Gpu.init(.{ .power = .high }) catch return error.SkipZigTest;
+    var device = try testGpu();
     defer device.deinit();
     var gb = gpu.GpuBackend.init(alloc, &device);
     defer gb.deinit();

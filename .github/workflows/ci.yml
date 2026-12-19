@@ -1,6 +1,7 @@
-# CPU correctness across platforms: Zig test suite + Python bindings build + pytest.
-# GPU stays out of CI for now (no adapters on hosted runners) — GPU tests
-# self-skip locally via BackendUnavailable.
+# Correctness across platforms: Zig test suite + Python bindings build + pytest.
+# The Zig suite builds the GPU backend and links its GPU tests against the
+# fetched wgpu-native (an ordinary shared library), so every platform's link path
+# is checked. Hosted runners have no GPU, so those tests skip there.
 name: ci
 
 on:
@@ -32,8 +33,8 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Zig test suite (CPU-only)
-        run: zig build test -Dgpu=false
+      - name: Zig test suite (GPU backend built; GPU tests skip without an adapter)
+        run: zig build test --summary all
 
       - uses: astral-sh/setup-uv@v5
 

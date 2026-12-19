@@ -2,8 +2,8 @@
 """The prebuilt wgpu-native runtime for `aion`'s optional GPU backend.
 
 This package ships a single native library and exposes its path. `aion` imports
-this lazily and hands the path to its native loader (via ``AION_WGPU_LIB``); you
-normally never call this yourself. Install it with ``pip install aion-engine[gpu]``.
+this when a context first asks for a GPU and opens the library through
+``aion_gpu_load``; you normally never call this yourself. Install it with ``pip install aion-engine[gpu]``.
 """
 from __future__ import annotations
 

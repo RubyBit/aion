@@ -99,6 +99,13 @@ def _declarations(text: str, filename: str = "<header>") -> dict[tuple[str, str]
     return declarations
 
 
+# Functions of aion.h this binding must not declare. `aion_gpu_use_linked` lives in
+# the archive member that references wgpu-native: declaring it would make CFFI's
+# generated module call it, pulling that member (and an unresolved wgpu-native)
+# into the extension. The binding opens wgpu-native with `aion_gpu_load` instead.
+_NOT_BOUND = {("function", "aion_gpu_use_linked")}
+
+
 def _is_dlpack(key: tuple[str, str]) -> bool:
     return key[1].startswith("DL")
 
@@ -114,6 +121,10 @@ def _compare(real: str, ffi: str, dlpack: str) -> list[str]:
         kind, name = key
         if _is_dlpack(key) and key not in mirror:
             continue  # the binding mirrors only the DLPack types it uses
+        if key in _NOT_BOUND:
+            if key in mirror:
+                differences.append(f"MUST NOT be in aion_ffi.h ({kind}): {name}")
+            continue
         if key not in mirror:
             differences.append(f"MISSING in aion_ffi.h ({kind}): {name}")
         elif key not in actual:

@@ -8,9 +8,7 @@ import weakref
 from typing import TYPE_CHECKING, Optional, Sequence
 
 from .device import GpuOptions
-from .enums import AionStatus
-from .errors import AionError
-from ._gpu_runtime import missing_wgpu_runtime_hint
+from ._gpu_runtime import ensure_gpu_runtime
 from ._ffi.handles import ContextHandle
 from ._ffi.runtime import create_context, destroy_context
 
@@ -71,8 +69,10 @@ class Context:
 
         Registering GPUs via `gpus` makes them selectable as `.gpu = i`
         (in Python: ``"gpu:i"``) for `tensor.to(...)` and `LoadedModel.load(device=)`.
-        `gpus[i]` becomes device index `i`. On a runtime built without GPU support
-        (`-Dgpu`), a non-empty `gpus` raises `AionError` (`AION_UNSUPPORTED`).
+        `gpus[i]` becomes device index `i`. A non-empty `gpus` first opens the
+        wgpu-native runtime of the `aion-wgpu` package (`aion-engine[gpu]`); without
+        it, or on a runtime built without GPU support (`-Dgpu`), it raises
+        `AionError` (`AION_UNSUPPORTED`).
         """
 
         if thread_count is None:
@@ -83,14 +83,9 @@ class Context:
 
         gpu_list = list(gpus) if gpus else []
 
-        try:
-            self._ctx: ContextHandle | None = create_context(thread_count, gpu_list)
-        except AionError as error:
-            if gpu_list and error.status == AionStatus.AION_UNSUPPORTED:
-                hint = missing_wgpu_runtime_hint()
-                if hint is not None:
-                    raise AionError(error.status, f"{error.message}. {hint}") from error
-            raise
+        if gpu_list:
+            ensure_gpu_runtime()
+        self._ctx: ContextHandle | None = create_context(thread_count, gpu_list)
         self._closed = False
         self._children: weakref.WeakSet[object] = weakref.WeakSet()
         # Graph owner for values built without an explicit Builder (see

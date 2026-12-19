@@ -110,3 +110,19 @@ def test_model_load_on_gpu_matches_cpu_introspection(tiny_model_path):
         with aion.LoadedModel.load(ctx, str(model_path), device="gpu") as m_gpu:
             assert m_gpu.input_names() == cpu_ins
             assert m_gpu.output_names() == cpu_outs
+
+
+def test_gpu_adapters_index_opens_that_adapter():
+    try:
+        adapters = aion.gpu_adapters()
+    except aion.AionError as e:
+        pytest.skip(f"no GPU runtime: {e}")
+    usable = [a for a in adapters if a.supported]
+    if not usable:
+        pytest.skip("no adapter aion can run on")
+    for a in adapters:
+        assert isinstance(a.backend, aion.AionGpuBackend)
+        assert isinstance(a.kind, aion.AionGpuAdapterKind)
+        assert a.name
+    ctx = aion.Context(thread_count=1, gpus=[aion.GpuOptions(adapter_index=usable[0].index)])
+    ctx.close()

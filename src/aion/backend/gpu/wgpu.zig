@@ -8,13 +8,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const env_util = @import("../../env.zig");
 const profile = @import("../../profile.zig");
 
 /// The translate-c'd wgpu.h: **types, enums and constants only** (`c.WGPU…`).
 /// These are header-level declarations, so referencing them creates no link
-/// dependency. wgpu *functions* are never called through `c` — they are resolved
-/// at runtime and dispatched through `w` (see the loader below).
+/// dependency. wgpu *functions* are never called through `c` here: they go
+/// through the table `fns` (see "How the backend reaches wgpu-native" below).
 pub const c = @import("wgpu");
 
 pub const Error = error{
@@ -29,135 +28,111 @@ pub const Error = error{
     BadAdapterIndex,
     /// The adapter lacks `shader-f16`; f16 tensors are stored and addressed natively.
     NoShaderF16,
-    /// wgpu-native could not be loaded (no `aion-wgpu` package / system library).
-    Unavailable,
+    /// No wgpu runtime is installed yet (`useLinked` / `load` was never called).
+    NoRuntime,
+    /// A different wgpu runtime is already installed.
+    RuntimeConflict,
+    /// The library passed to `load` could not be opened, or lacks a function.
+    LoadFailed,
 };
 
-// ── wgpu-native is loaded at runtime, never linked ──────────────────────────
-// wgpu-native ships as a standalone dynamic library (~a few MiB). Linking it
-// would make the whole Python extension fail to load whenever it is absent, so
-// instead the static `aion` archive references ZERO wgpu symbols: every function
-// the backend calls is looked up by name on first use and dispatched through the
-// table `w`. A CPU-only deployment (no `aion-wgpu` package, no system wgpu) never
-// loads it, and GPU device creation fails cleanly with `error.Unavailable`
-// (surfaced to the C ABI as `AION_UNSUPPORTED`).
+// ── How the backend reaches wgpu-native ─────────────────────────────────────
+// The core references ZERO wgpu symbols: every wgpu function goes through the
+// table `fns`, and the host says once, explicitly, where the table comes from:
 //
-// The library path comes from `AION_WGPU_LIB` when set — the Python `aion`
-// package points it at the bundled `aion-wgpu` library; the in-tree Zig GPU
-// test/bench run steps point it at the fetched wgpu-native prebuilt — otherwise
-// the platform's default search is used (a system install or a copy beside the
-// process).
+// - `useLinked()` (C: `aion_gpu_use_linked`): from wgpu-native linked into the
+//   program, as a static library or an ordinary shared library. Only the code that
+//   fills this table references wgpu (see `wgpu_procs.linked`), so a program that
+//   never asks for it links without wgpu-native.
+// - `load(path)` (C: `aion_gpu_load`): from the shared library at `path`, opened
+//   at runtime. The Python package does this with the library its optional
+//   `aion-wgpu` package ships, so a CPU-only install needs no wgpu at all.
+//
+// Until one of them runs, creating a GPU device fails with `error.NoRuntime`;
+// nothing is searched for. Asking again for the same source is a no-op, and
+// asking for a different one is `error.RuntimeConflict`.
 
-/// Runtime dispatch table over every wgpu-native function the backend calls: one
-/// field per function, typed straight from the translate-c'd signature so call
-/// sites stay fully type-checked. This declaration is the single source of truth
-/// — `ensureLoaded` resolves exactly these fields by name, and calling a wgpu
-/// function that is not a field here is a COMPILE error, which keeps the set
-/// exhaustive by construction. Call through it as `fns.wgpuXxx(args)`.
-/// Handrolled because std.DynLib is @compileError on win
-const Procs = struct {
-    wgpuAdapterGetCooperativeMatrixProperties: *const @TypeOf(c.wgpuAdapterGetCooperativeMatrixProperties),
-    wgpuAdapterGetInfo: *const @TypeOf(c.wgpuAdapterGetInfo),
-    wgpuAdapterGetLimits: *const @TypeOf(c.wgpuAdapterGetLimits),
-    wgpuAdapterHasFeature: *const @TypeOf(c.wgpuAdapterHasFeature),
-    wgpuAdapterInfoFreeMembers: *const @TypeOf(c.wgpuAdapterInfoFreeMembers),
-    wgpuAdapterRelease: *const @TypeOf(c.wgpuAdapterRelease),
-    wgpuAdapterRequestDevice: *const @TypeOf(c.wgpuAdapterRequestDevice),
-    wgpuBindGroupLayoutRelease: *const @TypeOf(c.wgpuBindGroupLayoutRelease),
-    wgpuBindGroupRelease: *const @TypeOf(c.wgpuBindGroupRelease),
-    wgpuBufferGetConstMappedRange: *const @TypeOf(c.wgpuBufferGetConstMappedRange),
-    wgpuBufferMapAsync: *const @TypeOf(c.wgpuBufferMapAsync),
-    wgpuBufferRelease: *const @TypeOf(c.wgpuBufferRelease),
-    wgpuBufferUnmap: *const @TypeOf(c.wgpuBufferUnmap),
-    wgpuCommandBufferRelease: *const @TypeOf(c.wgpuCommandBufferRelease),
-    wgpuCommandEncoderBeginComputePass: *const @TypeOf(c.wgpuCommandEncoderBeginComputePass),
-    wgpuCommandEncoderCopyBufferToBuffer: *const @TypeOf(c.wgpuCommandEncoderCopyBufferToBuffer),
-    wgpuCommandEncoderFinish: *const @TypeOf(c.wgpuCommandEncoderFinish),
-    wgpuCommandEncoderRelease: *const @TypeOf(c.wgpuCommandEncoderRelease),
-    wgpuCommandEncoderResolveQuerySet: *const @TypeOf(c.wgpuCommandEncoderResolveQuerySet),
-    wgpuComputePassEncoderDispatchWorkgroups: *const @TypeOf(c.wgpuComputePassEncoderDispatchWorkgroups),
-    wgpuComputePassEncoderEnd: *const @TypeOf(c.wgpuComputePassEncoderEnd),
-    wgpuComputePassEncoderRelease: *const @TypeOf(c.wgpuComputePassEncoderRelease),
-    wgpuComputePassEncoderSetBindGroup: *const @TypeOf(c.wgpuComputePassEncoderSetBindGroup),
-    wgpuComputePassEncoderSetPipeline: *const @TypeOf(c.wgpuComputePassEncoderSetPipeline),
-    wgpuComputePipelineGetBindGroupLayout: *const @TypeOf(c.wgpuComputePipelineGetBindGroupLayout),
-    wgpuComputePipelineRelease: *const @TypeOf(c.wgpuComputePipelineRelease),
-    wgpuCreateInstance: *const @TypeOf(c.wgpuCreateInstance),
-    wgpuDeviceCreateBindGroup: *const @TypeOf(c.wgpuDeviceCreateBindGroup),
-    wgpuDeviceCreateBuffer: *const @TypeOf(c.wgpuDeviceCreateBuffer),
-    wgpuDeviceCreateCommandEncoder: *const @TypeOf(c.wgpuDeviceCreateCommandEncoder),
-    wgpuDeviceCreateComputePipeline: *const @TypeOf(c.wgpuDeviceCreateComputePipeline),
-    wgpuDeviceCreateQuerySet: *const @TypeOf(c.wgpuDeviceCreateQuerySet),
-    wgpuDeviceCreateShaderModuleTrusted: *const @TypeOf(c.wgpuDeviceCreateShaderModuleTrusted),
-    wgpuDeviceGetLimits: *const @TypeOf(c.wgpuDeviceGetLimits),
-    wgpuDeviceGetQueue: *const @TypeOf(c.wgpuDeviceGetQueue),
-    wgpuDevicePoll: *const @TypeOf(c.wgpuDevicePoll),
-    wgpuDeviceRelease: *const @TypeOf(c.wgpuDeviceRelease),
-    wgpuInstanceEnumerateAdapters: *const @TypeOf(c.wgpuInstanceEnumerateAdapters),
-    wgpuInstanceProcessEvents: *const @TypeOf(c.wgpuInstanceProcessEvents),
-    wgpuInstanceRelease: *const @TypeOf(c.wgpuInstanceRelease),
-    wgpuInstanceRequestAdapter: *const @TypeOf(c.wgpuInstanceRequestAdapter),
-    wgpuQuerySetRelease: *const @TypeOf(c.wgpuQuerySetRelease),
-    wgpuQueueGetTimestampPeriod: *const @TypeOf(c.wgpuQueueGetTimestampPeriod),
-    wgpuQueueOnSubmittedWorkDone: *const @TypeOf(c.wgpuQueueOnSubmittedWorkDone),
-    wgpuQueueRelease: *const @TypeOf(c.wgpuQueueRelease),
-    wgpuQueueSubmit: *const @TypeOf(c.wgpuQueueSubmit),
-    wgpuQueueWriteBuffer: *const @TypeOf(c.wgpuQueueWriteBuffer),
-    wgpuSetLogCallback: *const @TypeOf(c.wgpuSetLogCallback),
-    wgpuSetLogLevel: *const @TypeOf(c.wgpuSetLogLevel),
-    wgpuShaderModuleRelease: *const @TypeOf(c.wgpuShaderModuleRelease),
-};
+const procs_mod = @import("wgpu_procs.zig");
+pub const Procs = procs_mod.Procs;
 
 var procs: Procs = undefined;
 
-/// The wgpu dispatch table. Valid only after a successful `ensureLoaded()`, which
-/// every code path guarantees by loading before its first wgpu call.
+/// The wgpu dispatch table. Valid once a runtime is installed: every path that
+/// calls wgpu starts at `Gpu.init`, which checks `installed()` first.
 pub const fns = &procs;
 
-var load_state: enum { unattempted, ok, failed } = .unattempted;
+const Source = union(enum) {
+    none,
+    linked,
+    /// The path `load` opened (`loaded_path_buf[0..len]`).
+    loaded: usize,
+};
 
-/// Load wgpu-native and populate `fns` (idempotent). Must run before the first
-/// wgpu call on any path — instance creation and the log setters. Returns
-/// `error.Unavailable` if the library, or any expected symbol, is missing.
-pub fn ensureLoaded() Error!void {
-    switch (load_state) {
-        .ok => return,
-        .failed => return Error.Unavailable,
-        .unattempted => {},
+var source: Source = .none;
+var loaded_path_buf: [4096]u8 = undefined;
+var ready: std.atomic.Value(bool) = .init(false);
+var install_lock: std.atomic.Mutex = .unlocked;
+
+fn lockInstall() void {
+    while (!install_lock.tryLock()) std.atomic.spinLoopHint();
+}
+
+/// Whether a runtime is installed, i.e. whether `fns` may be called.
+pub fn installed() bool {
+    return ready.load(.acquire);
+}
+
+/// Use wgpu-native linked into this program. The caller links it.
+pub fn useLinked() Error!void {
+    return installLinked(&procs_mod.linked());
+}
+
+/// Install a table built from linked symbols (`useLinked`, or the archive's
+/// `aion_wgpu_linked` object through the C ABI).
+pub fn installLinked(table: *const Procs) Error!void {
+    lockInstall();
+    defer install_lock.unlock();
+    switch (source) {
+        .none => {},
+        .linked => return,
+        .loaded => return Error.RuntimeConflict,
     }
-    load_state = .failed; // until fully wired, so a partial load never looks OK
-    const handle = openLibrary() orelse return Error.Unavailable;
+    procs = table.*;
+    source = .linked;
+    ready.store(true, .release);
+}
+
+/// Open the wgpu-native shared library at `path` and use it.
+pub fn load(path: []const u8) Error!void {
+    lockInstall();
+    defer install_lock.unlock();
+    switch (source) {
+        .none => {},
+        .linked => return Error.RuntimeConflict,
+        .loaded => |len| {
+            if (std.mem.eql(u8, loaded_path_buf[0..len], path)) return;
+            return Error.RuntimeConflict;
+        },
+    }
+    if (path.len == 0 or path.len >= loaded_path_buf.len) return Error.LoadFailed;
+    const handle = loader.open(path) orelse return Error.LoadFailed;
+    var table: Procs = undefined;
     inline for (@typeInfo(Procs).@"struct".field_names) |field_name| {
-        const sym = dlSymbol(handle, field_name) orelse {
-            dlClose(handle);
-            return Error.Unavailable;
+        const sym = loader.symbol(handle, field_name) orelse {
+            loader.close(handle);
+            return Error.LoadFailed;
         };
         // dlsym/GetProcAddress hand back an align-1 opaque pointer; function
         // pointers require higher alignment on some targets (e.g. 4 on aarch64).
         // The address is a real code symbol, so the alignment cast is sound.
-        @field(procs, field_name) = @ptrCast(@alignCast(sym));
+        @field(table, field_name) = @ptrCast(@alignCast(sym));
     }
-    load_state = .ok;
-}
-
-const default_names: []const [:0]const u8 = switch (builtin.os.tag) {
-    .windows => &.{"wgpu_native.dll"},
-    .macos => &.{"libwgpu_native.dylib"},
-    else => &.{"libwgpu_native.so"},
-};
-
-fn openLibrary() ?LibHandle {
-    const override = env_util.getOwned(std.heap.page_allocator, "AION_WGPU_LIB");
-    defer if (override) |path| std.heap.page_allocator.free(path);
-    if (override) |path| {
-        if (path.len != 0) {
-            if (dlOpen(path)) |h| return h;
-        }
-    }
-    inline for (default_names) |name| {
-        if (dlOpen(name)) |h| return h;
-    }
-    return null;
+    // The library stays open for the life of the process: device handles and
+    // callbacks point into it.
+    procs = table;
+    @memcpy(loaded_path_buf[0..path.len], path);
+    source = .{ .loaded = path.len };
+    ready.store(true, .release);
 }
 
 // Minimal cross-platform dynamic loader. std.DynLib is `@compileError` on Windows
@@ -166,7 +141,6 @@ fn openLibrary() ?LibHandle {
 // platform's block is analyzed, so the Win32 externs never reach a POSIX build.
 const is_windows = builtin.os.tag == .windows;
 const LibHandle = if (is_windows) std.os.windows.HMODULE else *anyopaque;
-
 const loader = if (is_windows) struct {
     extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?std.os.windows.HMODULE;
     extern "kernel32" fn GetProcAddress(module: std.os.windows.HMODULE, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
@@ -201,23 +175,13 @@ const loader = if (is_windows) struct {
     }
 };
 
-fn dlOpen(path: []const u8) ?LibHandle {
-    return loader.open(path);
-}
-fn dlSymbol(handle: LibHandle, name: [:0]const u8) ?*const anyopaque {
-    return loader.symbol(handle, name);
-}
-fn dlClose(handle: LibHandle) void {
-    loader.close(handle);
-}
-
 /// Which GPU to prefer when several are present (e.g. iGPU + discrete).
 pub const Power = enum { default, low, high };
 
 /// Force a particular graphics backend, or let wgpu choose.
 pub const Backend = enum { any, vulkan, d3d12, metal, gl };
 
-/// GPU selection. `adapter_index` (from `listAdapters`) overrides power/backend.
+/// GPU selection. `adapter_index` (an index into `enumerateAdapters`) overrides power/backend.
 pub const Options = struct {
     power: Power = .default,
     backend: Backend = .any,
@@ -320,6 +284,8 @@ pub const AdapterDesc = struct {
     backend: c.WGPUBackendType = 0,
     kind: c.WGPUAdapterType = 0,
     vendor_id: u32 = 0,
+    /// Whether aion can run on it: `Gpu.init` requires `shader-f16`.
+    supported: bool = false,
 
     pub fn nameSlice(self: *const AdapterDesc) []const u8 {
         return self.name[0..self.name_len];
@@ -355,7 +321,28 @@ pub fn describeAdapter(adapter: c.WGPUAdapter) AdapterDesc {
         d.vendor_id = info.vendorID;
         fns.wgpuAdapterInfoFreeMembers(info);
     }
+    d.supported = fns.wgpuAdapterHasFeature(adapter, c.WGPUFeatureName_ShaderF16) != 0;
     return d;
+}
+
+/// How many adapters `Options.adapter_index` can name.
+pub const max_adapters = 16;
+
+/// Describe every adapter wgpu-native reports (at most `max_adapters`), in the
+/// order `Options.adapter_index` counts them: entry i is adapter_index i. The same
+/// GPU can appear once per backend (e.g. Vulkan and OpenGL). Fills `out` and
+/// returns how many there are, which may exceed `out.len`.
+pub fn enumerateAdapters(out: []AdapterDesc) Error!usize {
+    if (!installed()) return Error.NoRuntime;
+    const instance = fns.wgpuCreateInstance(null) orelse return Error.NoInstance;
+    defer fns.wgpuInstanceRelease(instance);
+    var bufs: [max_adapters]c.WGPUAdapter = undefined;
+    const n = listAdapters(instance, &bufs);
+    for (bufs[0..n], 0..) |a, i| {
+        if (i < out.len) out[i] = describeAdapter(a);
+        fns.wgpuAdapterRelease(a);
+    }
+    return n;
 }
 
 /// Enumerate all adapters into `buf`; returns how many were written. Adapters
@@ -414,7 +401,7 @@ pub const Gpu = struct {
     timestamp_query: bool = false,
 
     pub fn init(opts: Options) Error!Gpu {
-        try ensureLoaded();
+        if (!installed()) return Error.NoRuntime;
         const instance = fns.wgpuCreateInstance(null) orelse return Error.NoInstance;
         errdefer fns.wgpuInstanceRelease(instance);
 
@@ -548,7 +535,7 @@ pub const Gpu = struct {
     fn pickAdapter(instance: c.WGPUInstance, opts: Options) Error!c.WGPUAdapter {
         // Explicit index: enumerate and select, releasing the rest.
         if (opts.adapter_index) |want| {
-            var bufs: [16]c.WGPUAdapter = undefined;
+            var bufs: [max_adapters]c.WGPUAdapter = undefined;
             const n = listAdapters(instance, &bufs);
             if (want >= n) {
                 for (bufs[0..n]) |a| fns.wgpuAdapterRelease(a);

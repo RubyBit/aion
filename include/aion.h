@@ -161,6 +161,53 @@ AION_API AionStatus aion_context_create(
 AION_API void aion_context_destroy(AionContext* ctx);
 
 // -----------------------------------------------------------------------------
+// GPU runtime
+//
+// The GPU backend runs on wgpu-native, which aion never links on its own. Before
+// creating a context with GPUs, the host says once where wgpu-native comes from,
+// with exactly one of the two calls below. Until then a GPU context fails with
+// AION_UNSUPPORTED; nothing is searched for. Repeating the same call is a no-op;
+// asking for the other source afterwards fails with AION_INVALID_ARGUMENT. On a
+// CPU-only build (compiled without `-Dgpu`) both return AION_UNSUPPORTED.
+// -----------------------------------------------------------------------------
+
+// Use wgpu-native linked into the program, as a static library or an ordinary
+// shared library: how it is linked is the program's choice. This function lives
+// in its own member of the static archive, and only it references wgpu-native, so
+// a program that never calls it links without wgpu-native. (Linking the archive
+// whole, e.g. with --whole-archive, pulls it in regardless.)
+AION_API AionStatus aion_gpu_use_linked(void);
+
+// Use the wgpu-native shared library at `path`, opened at runtime (for a program
+// whose GPU support is optional). AION_UNSUPPORTED if it cannot be opened or lacks
+// a function aion calls; the library stays loaded for the life of the process.
+AION_API AionStatus aion_gpu_load(const char* path);
+
+typedef enum AionGpuAdapterKind {
+    AION_GPU_ADAPTER_UNKNOWN = 0,
+    AION_GPU_ADAPTER_DISCRETE = 1,
+    AION_GPU_ADAPTER_INTEGRATED = 2,
+    AION_GPU_ADAPTER_CPU = 3,  // a software rasterizer
+} AionGpuAdapterKind;
+
+typedef struct AionGpuAdapterInfo {
+    char name[128];             // NUL-terminated (truncated if longer)
+    uint32_t vendor_id;         // PCI vendor id, 0 when unknown
+    AionGpuBackend backend;     // AION_GPU_BACKEND_ANY when not one aion names
+    AionGpuAdapterKind kind;
+    uint8_t supported;          // 1 when aion can run on it (it needs shader-f16)
+    uint8_t _pad[3];
+} AionGpuAdapterInfo;
+
+// The GPUs this machine offers, in the order AionGpuOptions.adapter_index counts
+// them: entry i is adapter_index i. The same GPU can appear once per backend (e.g.
+// Vulkan and OpenGL). Writes up to `cap` entries to `out` (may be NULL when
+// `cap == 0`) and the number of adapters to `*out_count`, which may exceed `cap`;
+// zero adapters is not an error. Needs a GPU runtime (above): without one,
+// AION_UNSUPPORTED.
+AION_API AionStatus aion_gpu_adapters(AionGpuAdapterInfo* out, size_t cap, size_t* out_count);
+
+// -----------------------------------------------------------------------------
 // Tensors
 // -----------------------------------------------------------------------------
 

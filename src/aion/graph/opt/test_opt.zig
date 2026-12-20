@@ -260,7 +260,7 @@ test "add_norm: residual + rmsnorm is one step on every target" {
             } else {
                 norms += 1;
             },
-            .ElemwiseBinary => adds += 1,
+            .Map => adds += 1,
             else => {},
         };
 
@@ -300,14 +300,15 @@ test "gate: unary + mul becomes one gate step on every target" {
             var muls: usize = 0;
             var gates: usize = 0;
             for (prog.steps) |step| switch (step.op) {
-                .Unary => unaries += 1,
-                .ElemwiseBinary => |s| if (s.op == .gate) {
-                    gates += 1;
+                .Map => |s| switch (s.op) {
+                    .unary => unaries += 1,
                     // The activation has to survive, or every gate would be a GEGLU
                     // regardless of what the graph asked for.
-                    try std.testing.expectEqual(act, s.act);
-                } else {
-                    muls += 1;
+                    .gate => |gated| {
+                        gates += 1;
+                        try std.testing.expectEqual(act, gated);
+                    },
+                    else => muls += 1,
                 },
                 else => {},
             };
@@ -345,10 +346,13 @@ test "gate: a rank-3 gated FFN fuses" {
     var unaries: usize = 0;
     var gates: usize = 0;
     for (prog.steps) |step| switch (step.op) {
-        .Unary => unaries += 1,
-        .ElemwiseBinary => |s| if (s.op == .gate) {
-            gates += 1;
-            try std.testing.expectEqual(types.UnaryOp.silu, s.act);
+        .Map => |s| switch (s.op) {
+            .unary => unaries += 1,
+            .gate => |gated| {
+                gates += 1;
+                try std.testing.expectEqual(types.UnaryOp.silu, gated);
+            },
+            else => {},
         },
         else => {},
     };
@@ -382,11 +386,13 @@ test "gate: an f16 gate compiles and runs as an unfused pair" {
     var muls: usize = 0;
     var gates: usize = 0;
     for (prog.steps) |step| switch (step.op) {
-        .Unary => unaries += 1,
-        .ElemwiseBinary => |s| if (s.op == .gate) {
-            gates += 1;
-        } else if (s.op == .mul) {
-            muls += 1;
+        .Map => |s| switch (s.op) {
+            .unary => unaries += 1,
+            .gate => gates += 1,
+            .binary => |op| if (op == .mul) {
+                muls += 1;
+            },
+            .where, .cast => {},
         },
         else => {},
     };
@@ -515,7 +521,7 @@ test "add_norm + gate: fuse inside a control-flow body" {
             .RMSNorm => |st| if (st.residual != null) {
                 fused_norms += 1;
             },
-            .ElemwiseBinary => |st| if (st.op == .gate) {
+            .Map => |st| if (st.op == .gate) {
                 gates += 1;
             },
             else => {},
@@ -524,7 +530,14 @@ test "add_norm + gate: fuse inside a control-flow body" {
     try std.testing.expectEqual(@as(usize, 1), fused_norms);
     try std.testing.expectEqual(@as(usize, 1), gates);
     // The gate consumed the gelu; the leading relu is nobody's producer here and stays.
-    try std.testing.expectEqual(@as(usize, 1), countBlockStep(&prog, .Unary));
+    var unaries: usize = 0;
+    for (prog.blocks) |block| for (block.steps) |step| switch (step.op) {
+        .Map => |st| if (st.op == .unary) {
+            unaries += 1;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), unaries);
     try std.testing.expectEqual(@as(usize, 0), countBlockStep(&prog, .RMSNorm) - fused_norms);
     try expectPlacementsBacked(&sm, &prog);
 }
@@ -781,13 +794,13 @@ test "matmul_rows: a matmul over a transposed weight contracts against its rows"
                 try g.bindExternal(a, @intCast(a_tid));
                 const b = try g.addInput(dtype, &[_]usize{ n, k });
                 try g.bindExternal(b, @intCast(w));
-                try g.setOutputs(&[_]ValueId{try g.addMatMul(a, try g.addViewTranspose2D(b), 0.5, 0.0)});
+                try g.setOutputs(&[_]ValueId{try g.addMatMul(a, try g.addViewPermute(b, &.{ 1, 0 }), 0.5, 0.0)});
 
                 var prog = try program.compileGraph(allocator, &g, &sm, if (i == 1) cpu_target else cpu_target.withPasses(.empty));
                 defer prog.deinit();
                 try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .MatMulNT));
                 try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .MatMul));
-                try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .Transpose2DScalar));
+                try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .View));
                 try cpu.backend().executeProgram(&prog, sm.tensorStore());
                 try sm.readToPackedScalar(prog.outputs[0], std.mem.sliceAsBytes(out[i * m * n ..][0 .. m * n]));
             }
@@ -829,13 +842,13 @@ test "matmul_rows: a transpose with another reader is kept" {
     try g.bindExternal(a, @intCast(a_tid));
     const b = try g.addInput(.f32, &[_]usize{ n, k });
     try g.bindExternal(b, @intCast(w));
-    const t = try g.addViewTranspose2D(b);
+    const t = try g.addViewPermute(b, &.{ 1, 0 });
     try g.setOutputs(&[_]ValueId{ try g.addMatMul(a, t, 1.0, 0.0), t });
 
     var prog = try program.compileGraph(allocator, &g, &sm, cpu_target.withPasses(.empty));
     defer prog.deinit();
     try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .MatMulNT));
-    try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .Transpose2DScalar));
+    try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .View));
 }
 
 test "weight_layout: a quantized matmul weight is re-laid and contracted row-wise" {
@@ -862,7 +875,7 @@ test "weight_layout: a quantized matmul weight is re-laid and contracted row-wis
     defer prog.deinit();
 
     // Read through a transpose of the re-laid copy, which lowers to the NT step.
-    try std.testing.expectEqual(@as(usize, 1), countOp(&g, .ViewTranspose2D));
+    try std.testing.expectEqual(@as(usize, 1), countOp(&g, .ViewPermute));
     try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .MatMulNT));
     try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .MatMul));
 
@@ -1078,7 +1091,7 @@ test "weight_layout: a lookup of a re-laid table reads the re-laid copy" {
             try g.bindExternal(idx, @intCast(idx_tid));
             const a = try g.addInput(.f32, &.{ m, k });
             try g.bindExternal(a, @intCast(a_tid));
-            try g.setOutputs(&.{ try g.addGather(t, idx, 0, 0), try g.addMatMul(a, try g.addViewTranspose2D(t), 1.0, 0.0) });
+            try g.setOutputs(&.{ try g.addGather(t, idx, 0, 0), try g.addMatMul(a, try g.addViewPermute(t, &.{ 1, 0 }), 1.0, 0.0) });
 
             var prog = try program.compileGraph(allocator, &g, &sm, program.Target.init(.{}, order).withPasses(policy));
             defer prog.deinit();

@@ -7,6 +7,7 @@ const std = @import("std");
 
 const api = @import("api.zig");
 const types = @import("../backend/types.zig");
+const package_file = @import("../storage/aion_file/types.zig");
 
 const nn = api.nn;
 const TensorRef = api.TensorRef;
@@ -1200,12 +1201,12 @@ test "api.nn: pooling format roundtrip and strict u16 node headers" {
         .pad_right = 1,
         .ceil_mode = true,
     }, parsed.nodes[0].op.MaxPool2D);
-    try std.testing.expectEqual(@as(u32, 16), std.mem.readInt(u32, bytes[4..8], .little));
-    for ([_]u32{ 15, 17 }) |version| {
+    try std.testing.expectEqual(package_file.current_version, std.mem.readInt(u32, bytes[4..8], .little));
+    for ([_]u32{ package_file.current_version - 1, package_file.current_version + 1 }) |version| {
         std.mem.writeInt(u32, bytes[4..8], version, .little);
         try std.testing.expectError(error.UnsupportedVersion, package.parse(allocator, bytes));
     }
-    std.mem.writeInt(u32, bytes[4..8], 16, .little);
+    std.mem.writeInt(u32, bytes[4..8], package_file.current_version, .little);
     const sections = std.mem.readInt(u32, bytes[8..12], .little);
     const directory: usize = @intCast(std.mem.readInt(u64, bytes[16..24], .little));
     var node_offset: ?usize = null;

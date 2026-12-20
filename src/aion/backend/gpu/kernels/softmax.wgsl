@@ -62,7 +62,7 @@ fn wg_reduce_sum(lidx: u32, v: f32) -> f32 {
 
 // Match the CPU's fast exp approximation (fast_math.expApproxF32) so GPU results
 // track the CPU reference bit-closely — the exact vs approx gap is small per-op
-// but biases downstream argmax/greedy decode (e.g. RNNT). See lstm.wgsl.
+// but biases downstream argmax/greedy decode (e.g. RNNT). See unary.wgsl.
 fn expApprox(x_in: f32) -> f32 {
     let x = clamp(x_in, -80.0, 80.0);
     let y = x * 1.4426950408889634;

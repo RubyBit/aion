@@ -15,7 +15,7 @@
 //! `--suite ops` sweeps the bandwidth-bound elementwise/row-wise kernels at
 //! [--m, --n] reporting kernel GB/s, e2e ms, and a CPU correctness/speedup
 //! column. `--suite kernels` sweeps every remaining kernel (attention, conv,
-//! LSTM, FFT/STFT, gather/rope/kv, views, i32 ops, casts) at fixed
+//! FFT/STFT, gather/rope/kv, views, i32 ops, casts) at fixed
 //! model-representative shapes.
 
 const std = @import("std");
@@ -355,7 +355,7 @@ fn buildNt(alloc: std.mem.Allocator, mgr: *StorageManager, target: aion.program.
         try g.bindExternal(bv, b_id);
     }
 
-    const cv = try g.addMatMul(av, try g.addViewTranspose2D(bv), 1.0, 0.0);
+    const cv = try g.addMatMul(av, try g.addViewPermute(bv, &.{ 1, 0 }), 1.0, 0.0);
     try g.setOutputs(&[_]aion.graph.ValueId{cv});
     const prog = try aion.program.compileGraph(alloc, &g, mgr, target);
     return .{ .prog = prog, .out = prog.outputs[0] };

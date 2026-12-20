@@ -106,7 +106,7 @@ pub fn build(b: *std.Build) void {
 
     // Portable-distribution floor for the main module. Only the registry kernels
     // (matmul/conv/quant) are dispatched to the tier objects; every non-registry
-    // kernel (elementwise, activations, softmax, norms, RoPE, LSTM, the
+    // kernel (elementwise, activations, softmax, norms, RoPE, the
     // simd.lanesF32 family) runs at the main module's ISA. The x86 multiversion
     // main module is therefore ALWAYS floored to x86_64_v3 (AVX2 + FMA): the
     // shipped artifact is a reproducible AVX2-class binary regardless of the build

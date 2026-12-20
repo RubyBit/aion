@@ -391,16 +391,17 @@ def _ingraph_decode(loader: _Loader, b: Builder, enc: TensorRef, t_out: int, max
     dp = "decoder.prediction"
     embed = q8_embed(b, loader.get(f"{dp}.embed.weight"))
 
-    def lstm_w(li):
-        return (
-            b.param(loader.get(f"{dp}.dec_rnn.lstm.weight_ih_l{li}").T),
-            b.param(loader.get(f"{dp}.dec_rnn.lstm.weight_hh_l{li}").T),
-            b.param(loader.get(f"{dp}.dec_rnn.lstm.bias_ih_l{li}")),
-            b.param(loader.get(f"{dp}.dec_rnn.lstm.bias_hh_l{li}")),
+    def lstm(li):
+        return nn.LSTMCell(
+            loader.get(f"{dp}.dec_rnn.lstm.weight_ih_l{li}").T,
+            loader.get(f"{dp}.dec_rnn.lstm.weight_hh_l{li}").T,
+            loader.get(f"{dp}.dec_rnn.lstm.bias_ih_l{li}"),
+            loader.get(f"{dp}.dec_rnn.lstm.bias_hh_l{li}"),
+            name=f"{dp}.dec_rnn.lstm.l{li}",
         )
 
-    w0 = lstm_w(0)
-    w1 = lstm_w(1)
+    lstm0 = lstm(0)
+    lstm1 = lstm(1)
     enc_w = q8_linear(b, loader.get("joint.enc.weight"))
     enc_b = b.param(loader.get("joint.enc.bias"))
     pred_w = q8_linear(b, loader.get("joint.pred.weight"))
@@ -437,12 +438,8 @@ def _ingraph_decode(loader: _Loader, b: Builder, enc: TensorRef, t_out: int, max
     enc_frame = b.gather(enc2d, b.reshape(frame_in, (1, 1)), axis=0)    # [1,1,1024]
     emb = b.reshape(b.gather(embed, b.reshape(last_in, (1, 1)), axis=0), (1, H))  # [1,640]
 
-    st0 = b.lstm_cell(emb, h0_in, c0_in, *w0)
-    h0o = b.slice(st0, (0, 0), (1, H))
-    c0o = b.slice(st0, (0, H), (1, H))
-    st1 = b.lstm_cell(h0o, h1_in, c1_in, *w1)
-    h1o = b.slice(st1, (0, 0), (1, H))
-    c1o = b.slice(st1, (0, H), (1, H))
+    h0o, c0o = lstm0(emb, h0_in, c0_in)
+    h1o, c1o = lstm1(h0o, h1_in, c1_in)
 
     fproj = b.add(enc_frame @ enc_w.T, enc_b)    # [1,1,640]
     gproj = b.add(b.reshape(h1o, (1, 1, H)) @ pred_w.T, pred_b)

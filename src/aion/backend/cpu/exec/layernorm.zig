@@ -9,7 +9,7 @@ const executable = @import("../../../runtime/executable.zig");
 
 const exec_utils = @import("utils.zig");
 const layernorm_kernels = @import("../kernels/layernorm.zig");
-const elemwise = @import("../kernels/elemwise.zig");
+const pointwise = @import("../kernels/pointwise.zig");
 
 const BackendError = types.BackendError;
 const ExecuteProgramError = backend_mod.ExecuteProgramError;
@@ -135,7 +135,11 @@ fn normWhole(
                     inv[r] = 1.0 / std.math.sqrt(d);
                 }
                 layernorm_kernels.applyNorm(c.mode, mean[0..n], inv[0..n], ov, xv, gv, bv);
-                if (c.residual) |res| try elemwise.elemwiseBinaryF32(.add, span, span, res[r0 * row_bytes ..][0 .. n * row_bytes], n * c.cols);
+                if (c.residual) |res| {
+                    const o: [*]align(1) f32 = @ptrCast(span.ptr);
+                    const r: [*]align(1) const f32 = @ptrCast(res[r0 * row_bytes ..].ptr);
+                    pointwise.row(.{ .binary = .add }, f32, f32, o, .{ .{ .ptr = o, .step = 1 }, .{ .ptr = r, .step = 1 }, undefined }, undefined, n * c.cols);
+                }
             }
         }
     };

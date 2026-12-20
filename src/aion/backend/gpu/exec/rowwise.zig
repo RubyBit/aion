@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //
-//! Row-wise reduction ops for the GPU backend: softmax, LayerNorm/RMSNorm, and
-//! sum/mean reductions. Each is one dispatch of one 256-thread workgroup PER ROW,
-//! with shared-memory tree reductions inside the workgroup (kernels/softmax.wgsl,
-//! norm.wgsl, reduce.wgsl). The reduced axis is the last dimension; rows past the
-//! per-dimension group cap spill into grid y.
+//! Row-wise ops for the GPU backend: softmax, LayerNorm/RMSNorm, argmax and top-k.
+//! Each is one dispatch of one 256-thread workgroup PER ROW, with shared-memory
+//! tree reductions inside the workgroup (kernels/softmax.wgsl, norm.wgsl, ...).
+//! The reduced axis is the last dimension; rows past the per-dimension group cap
+//! spill into grid y.
 
 const std = @import("std");
 const wgpu = @import("../wgpu.zig");
@@ -25,14 +25,11 @@ const TensorMeta = tensor_store.TensorMeta;
 const softmax_kernel: KernelDesc = .{ .name = "softmax", .wgsl = @embedFile("../kernels/softmax.wgsl") };
 const norm_kernel: KernelDesc = .{ .name = "norm", .wgsl = @embedFile("../kernels/norm.wgsl") };
 const add_norm_kernel: KernelDesc = .{ .name = "add_norm", .wgsl = @embedFile("../kernels/add_norm.wgsl") };
-const reduce_kernel: KernelDesc = .{ .name = "reduce", .wgsl = @embedFile("../kernels/reduce.wgsl") };
-const reduce_i32_kernel: KernelDesc = .{ .name = "reduce_i32", .wgsl = @embedFile("../kernels/reduce_i32.wgsl") };
 const argmax_kernel: KernelDesc = .{ .name = "argmax", .wgsl = @embedFile("../kernels/argmax.wgsl") };
 const topk_kernel: KernelDesc = .{ .name = "topk", .wgsl = @embedFile("../kernels/topk.wgsl") };
 const topk_split_kernel: KernelDesc = .{ .name = "topk_split", .wgsl = @embedFile("../kernels/topk_split.wgsl") };
 
-/// Uniform params shared by softmax (`rows/cols/x_row/o_row`) and, prefix-wise,
-/// reduce (`rows/cols/x_row`). Field order matches the WGSL structs.
+/// Uniform params for softmax. Field order matches the WGSL struct.
 const RowParams = extern struct { rows: u32, cols: u32, x_row: u32, o_row: u32 = 0 };
 /// Field order matches `Params` in topk.wgsl.
 const TopKParams = extern struct { rows: u32, cols: u32, k: u32, largest: u32, x_row: u32, o_row: u32, groups_x: u32 = 0, seg: u32 = 0 };
@@ -44,7 +41,8 @@ const AddNormParams = extern struct { rows: u32, cols: u32, x_row: u32, o_row: u
 
 pub const NormMode = enum { rmsnorm, layernorm };
 
-fn rowGrid(rows: u32) ExecuteProgramError![3]u32 {
+/// One workgroup per row, spilling into grid y past the per-dimension limit.
+pub fn rowGrid(rows: u32) ExecuteProgramError![3]u32 {
     if (rows == 0) return error.Unsupported;
     const x = @min(rows, context.MAX_GROUPS_PER_DIM);
     const y = std.math.divCeil(u32, rows, x) catch return error.Unsupported;
@@ -224,86 +222,6 @@ pub fn execAddNorm(ctx: Ctx, frame: *Frame, s: executable.StepRMSNorm) ExecutePr
     try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), try rowGrid(rv.rows));
 }
 
-/// Entry point for a single-dispatch row reduce: data in, result out, same dtype.
-fn reduceEntry(op: types.ReduceOp, dtype: types.DType) [:0]const u8 {
-    const f16_data = dtype == .f16;
-    return switch (op) {
-        .sum => if (f16_data) "reduce_sum_row_h2h" else "reduce_sum_row",
-        .mean => if (f16_data) "reduce_mean_row_h2h" else "reduce_mean_row",
-    };
-}
-
-/// Whole-tensor reduce to a [1] scalar. Small tensors run the single-workgroup
-/// row kernel; anything past a few workgroups' worth goes TWO-STAGE — many
-/// workgroups write per-workgroup partial sums into the shared scratch pool,
-/// then one workgroup folds the partials (a single WG striding megabytes runs
-/// at ~1% of DRAM bandwidth).
-pub fn execReduceAll(ctx: Ctx, frame: *Frame, s: executable.StepReduceAll) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const meta = hs.meta(s.a) catch return error.ExecutionFailed;
-    try requireScalarFloat(meta.dtype);
-    const out_meta = hs.meta(s.out) catch return error.ExecutionFailed;
-    if (out_meta.dtype != meta.dtype) return error.Unsupported;
-    // Staged reductions keep their partials in f32 whatever the data dtype, so
-    // stage 1 is data->f32 (`_h2f`) and the fold is f32->data (`_f2h`).
-    const f16_data = meta.dtype == .f16;
-    try requireWhole(.{ meta, out_meta });
-    var elems: usize = 1;
-    for (meta.shape) |d| elems *= d;
-    const n = std.math.cast(u32, elems) orelse return error.Unsupported;
-
-    const dx = ctx.store.acquireConst(s.a) catch return error.ExecutionFailed;
-    const dout = ctx.store.acquireMut(s.out) catch return error.ExecutionFailed;
-    defer {
-        hs.releaseConst(dx.token);
-        hs.releaseMut(dout.token);
-    }
-    if (!context.storageBindingFits(ctx, dx.len)) return error.Unsupported;
-
-    const x_buf = ctx.devmem.bufferFor(dx.handle).?;
-    const o_buf = ctx.devmem.bufferFor(dout.handle).?;
-    const sizes_xo = [_]u64{ dx.len, dout.len };
-
-    // Each stage-1 thread should sum a few dozen elements; below ~2 workgroups
-    // of work the single-stage kernel wins on dispatch overhead.
-    const WG: u32 = 256;
-    const PER_THREAD: u32 = 32;
-    const groups: u32 = @min(context.ceilDiv(n, WG * PER_THREAD), 1024);
-    if (groups <= 2) {
-        const built = try ctx.pipes.get(reduce_kernel, reduceEntry(s.op, meta.dtype));
-        const bufs = [_]c.WGPUBuffer{ x_buf, o_buf };
-        const params: RowParams = .{ .rows = 1, .cols = n, .x_row = 0 };
-        try frame.recordCompute(built, &bufs, &sizes_xo, std.mem.asBytes(&params), .{ 1, 1, 1 });
-        return;
-    }
-
-    const scratch = try ctx.scratch.ensure(ctx.gpu, @as(u64, groups) * @sizeOf(f32));
-
-    // Stage 1: partial sums, one f32 per workgroup.
-    {
-        const built = try ctx.pipes.get(reduce_kernel, if (f16_data) "reduce_all_partial_h2f" else "reduce_all_partial");
-        const bufs = [_]c.WGPUBuffer{ x_buf, scratch };
-        const sizes = [_]u64{ dx.len, @as(u64, groups) * @sizeOf(f32) };
-        const params: RowParams = .{ .rows = 1, .cols = n, .x_row = 0 };
-        try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ groups, 1, 1 });
-    }
-    // Stage 2: fold the partials; mean divides by the ORIGINAL n (in x_row).
-    {
-        const entry: [:0]const u8 = if (f16_data) switch (s.op) {
-            .sum => "reduce_sum_row_f2h",
-            .mean => "reduce_mean_finish_f2h",
-        } else switch (s.op) {
-            .sum => "reduce_sum_row",
-            .mean => "reduce_mean_finish",
-        };
-        const built = try ctx.pipes.get(reduce_kernel, entry);
-        const bufs = [_]c.WGPUBuffer{ scratch, o_buf };
-        const sizes = [_]u64{ @as(u64, groups) * @sizeOf(f32), dout.len };
-        const params: RowParams = .{ .rows = 1, .cols = groups, .x_row = n };
-        try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ 1, 1, 1 });
-    }
-}
-
 /// ArgMax over the last axis: o[row] (i32) = index of the row max, lowest index
 /// on ties.
 pub fn execArgMax(ctx: Ctx, frame: *Frame, s: executable.StepArgMax) ExecuteProgramError!void {
@@ -463,47 +381,4 @@ pub fn execTopK(ctx: Ctx, frame: *Frame, s: executable.StepTopK) ExecuteProgramE
     const bufs = [_]c.WGPUBuffer{ x_buf, val_buf, idx_buf };
     const sizes = [_]u64{ dx.len, dval.len, didx.len };
     try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), grid);
-}
-
-/// Reduce over the last axis: o[row] = sum/mean of that row.
-pub fn execReduceAxis(ctx: Ctx, frame: *Frame, s: executable.StepReduceAxis) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const meta = hs.meta(s.a) catch return error.ExecutionFailed;
-    const out_meta = hs.meta(s.out) catch return error.ExecutionFailed;
-    if (meta.dtype != out_meta.dtype) return error.Unsupported;
-    switch (meta.dtype) {
-        .f32, .f16 => {},
-        .i32 => if (s.op != .sum) return error.Unsupported,
-        else => return error.Unsupported,
-    }
-
-    const rank: usize = @as(usize, meta.rank);
-    if (rank >= 2 and s.axis != rank - 1) return error.Unsupported; // last axis only
-    try requireWhole(.{ meta, out_meta });
-    const xv = try rowsOf(meta);
-    var out_n: usize = 1;
-    for (out_meta.shape) |d| out_n *= d;
-    if (out_n != xv.rows) return error.Unsupported;
-    if (xv.rows == 0) return;
-
-    const built = if (meta.dtype == .i32)
-        try ctx.pipes.get(reduce_i32_kernel, "reduce_sum_row")
-    else
-        try ctx.pipes.get(reduce_kernel, reduceEntry(s.op, meta.dtype));
-
-    const dx = ctx.store.acquireConst(s.a) catch return error.ExecutionFailed;
-    const dout = ctx.store.acquireMut(s.out) catch return error.ExecutionFailed;
-    defer {
-        hs.releaseConst(dx.token);
-        hs.releaseMut(dout.token);
-    }
-    if (!context.storageBindingFits(ctx, dx.len)) return error.Unsupported;
-
-    const bufs = [_]c.WGPUBuffer{
-        ctx.devmem.bufferFor(dx.handle).?,
-        ctx.devmem.bufferFor(dout.handle).?,
-    };
-    const sizes = [_]u64{ dx.len, dout.len };
-    const params: RowParams = .{ .rows = xv.rows, .cols = xv.cols, .x_row = xv.cols };
-    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), try rowGrid(xv.rows));
 }

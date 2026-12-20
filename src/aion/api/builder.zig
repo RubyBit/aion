@@ -584,7 +584,7 @@ pub const Builder = struct {
         const nodes = self.graph.currentNodes();
         const seen = if (self.graph.active_region) &self.readers_seen.region else &self.readers_seen.root;
         for (nodes[seen.*..]) |node| {
-            if (node.op == .ViewTranspose2D and self.quantized.contains(node.inputs[0])) {
+            if (node.op.isTranspose2D() and self.quantized.contains(node.inputs[0])) {
                 self.quantized_transposes.put(self.allocator, node.output, node.inputs[0]) catch return Error.OutOfMemory;
                 continue;
             }
@@ -1083,34 +1083,6 @@ pub const Builder = struct {
         return .{ .value = out };
     }
 
-    /// Fused single-timestep LSTM cell.
-    ///
-    /// Output is a packed state tensor of shape `[batch, 2*hidden]` where:
-    /// - state[:, 0:hidden]   == h_t
-    /// - state[:, hidden:2*h] == c_t
-    pub fn lstmCell(
-        self: *Self,
-        x: TensorRef,
-        h_prev: TensorRef,
-        c_prev: TensorRef,
-        w_ih: TensorRef,
-        w_hh: TensorRef,
-        b_ih: ?TensorRef,
-        b_hh: ?TensorRef,
-    ) Error!TensorRef {
-        const out: ValueId = try self.graph.addLSTMCell(
-            x.value,
-            h_prev.value,
-            c_prev.value,
-            w_ih.value,
-            w_hh.value,
-            if (b_ih) |t| t.value else null,
-            if (b_hh) |t| t.value else null,
-        );
-        try self.autoNameIfUnnamed(out, "lstm_cell");
-        return .{ .value = out };
-    }
-
     /// Real FFT over the last (power-of-two) dimension.
     ///
     /// Input `x[.., n_fft]` (f32) → output `[.., n_fft+2]` packed complex:
@@ -1235,9 +1207,35 @@ pub const Builder = struct {
         return .{ .value = out };
     }
 
-    pub fn transpose2d(self: *Self, a: TensorRef) Error!TensorRef {
-        const out: ValueId = try self.graph.addViewTranspose2D(a.value);
-        try self.autoNameIfUnnamed(out, "transpose2d");
+    /// Output axis `i` is `a`'s axis `perm[i]`.
+    pub fn permute(self: *Self, a: TensorRef, perm: []const usize) Error!TensorRef {
+        const out: ValueId = try self.graph.addViewPermute(a.value, perm);
+        try self.autoNameIfUnnamed(out, "permute");
+        return .{ .value = out };
+    }
+
+    /// `a` with axes `dim0` and `dim1` swapped (negative counts from the end): the
+    /// `permute` that does it.
+    pub fn transpose(self: *Self, a: TensorRef, dim0: i32, dim1: i32) Error!TensorRef {
+        const rank = (self.knownShape(a) orelse return Error.InvalidArgument).len;
+        const d0 = axisIndex(dim0, rank) orelse return Error.InvalidArgument;
+        const d1 = axisIndex(dim1, rank) orelse return Error.InvalidArgument;
+        var perm: [graph_mod.Graph.MAX_RANK]usize = undefined;
+        for (perm[0..rank], 0..) |*p, i| p.* = i;
+        std.mem.swap(usize, &perm[d0], &perm[d1]);
+        return self.permute(a, perm[0..rank]);
+    }
+
+    fn axisIndex(axis: i32, rank: usize) ?usize {
+        const r: i32 = @intCast(rank);
+        const a = if (axis < 0) axis + r else axis;
+        return if (a >= 0 and a < r) @intCast(a) else null;
+    }
+
+    /// `a` grown by `before[i]` and `after[i]` elements along axis `i`.
+    pub fn pad(self: *Self, a: TensorRef, before: []const usize, after: []const usize, mode: types.PadMode) Error!TensorRef {
+        const out: ValueId = try self.graph.addPad(a.value, before, after, mode);
+        try self.autoNameIfUnnamed(out, "pad");
         return .{ .value = out };
     }
 
@@ -1288,11 +1286,18 @@ pub const Builder = struct {
         return self.slice(a, &[_]usize{ start0, start1 }, &[_]usize{ len0, len1 });
     }
 
-    /// Generic elementwise binary op with standard right-aligned broadcasting
-    /// (`add`/`sub`/`mul`/`div` and `eq`/`ne`/`lt`/`gt`/`le`/`ge`).
+    /// An elementwise binary op with standard right-aligned broadcasting. A
+    /// comparison (`eq`/`ne`/`lt`/`gt`/`le`/`ge`) writes i32 1 or 0.
     pub fn elemwiseBinary(self: *Self, op: types.ElemwiseBinaryOp, a: TensorRef, b: TensorRef) Error!TensorRef {
         const out: ValueId = try self.graph.addElemwiseBinary(op, a.value, b.value);
         try self.autoNameIfUnnamed(out, @tagName(op));
+        return .{ .value = out };
+    }
+
+    /// `a` where `cond` (i32) is nonzero, else `b`; all three broadcast together.
+    pub fn where(self: *Self, cond: TensorRef, a: TensorRef, b: TensorRef) Error!TensorRef {
+        const out: ValueId = try self.graph.addWhere(cond.value, a.value, b.value);
+        try self.autoNameIfUnnamed(out, "where");
         return .{ .value = out };
     }
 

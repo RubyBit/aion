@@ -7,7 +7,7 @@
 
 use super::{Layer, named, scoped};
 use crate::Error;
-use crate::graph::{self, Dim, Value, Weight};
+use crate::graph::{self, Value, Weight};
 
 /// `y = alpha * x @ wᵀ (+ bias)`, with `w` as `[out, in]`: the layout torch and
 /// GGUF store, so a checkpoint's weight binds as it is. The transposed read is
@@ -52,7 +52,7 @@ impl Layer for Linear {
         let b = x.builder();
         scoped(b, self.name(), || {
             let w = b.param("weight", self.weight.clone());
-            let y = x.matmul_scaled(w.transpose2d(), self.alpha);
+            let y = x.matmul_scaled(w.permute(&[1, 0]), self.alpha);
             match &self.bias {
                 Some(bias) => y + b.param("bias", bias.clone()),
                 None => y,
@@ -286,8 +286,9 @@ impl Layer for MaxPool2d {
     }
 }
 
-/// One LSTM step. Weights are aion's layout: `weight_ih` `[input, 4h]`,
-/// `weight_hh` `[h, 4h]`, biases `[4h]`.
+/// One LSTM step, PyTorch's gates (input, forget, cell, output). Weights are
+/// aion's layout: `weight_ih` `[input, 4h]`, `weight_hh` `[h, 4h]`, biases
+/// `[4h]`. Built from matmuls and elementwise ops: there is no LSTM op.
 #[derive(Debug, Clone)]
 pub struct LstmCell {
     pub weight_ih: Weight,
@@ -335,14 +336,16 @@ impl LstmCell {
             let w_hh = b.param("weight_hh", self.weight_hh.clone());
             let bias =
                 self.bias.as_ref().map(|(ih, hh)| (b.param("bias_ih", ih.clone()), b.param("bias_hh", hh.clone())));
-            let packed = b.lstm_cell(x, h, c, w_ih, w_hh, bias);
-            // As authored, so a free batch axis stays free across the split.
-            let Ok(dims) = packed.dims() else { return (b.dead(), b.dead()) };
-            let batch = dims.first().cloned().unwrap_or(Dim::Fixed(1));
-            (
-                packed.slice(&[0, 0], [batch.clone(), Dim::Fixed(hidden)]),
-                packed.slice(&[0, hidden], [batch, Dim::Fixed(hidden)]),
-            )
+            let mut gates = x.matmul(w_ih) + h.matmul(w_hh);
+            if let Some((b_ih, b_hh)) = bias {
+                gates = gates + b_ih + b_hh;
+            }
+            let i = gates.slice_last(0, hidden).sigmoid();
+            let f = gates.slice_last(hidden, hidden).sigmoid();
+            let g = gates.slice_last(2 * hidden, hidden).tanh();
+            let o = gates.slice_last(3 * hidden, hidden).sigmoid();
+            let c_t = f * c + i * g;
+            (o * c_t.tanh(), c_t)
         })
     }
 }

@@ -224,6 +224,29 @@ def test_lstm_cell_returns_h_and_c(b):
     assert h.shape == (1, h_size) and c.shape == (1, h_size)
 
 
+def test_lstm_cell_matches_pytorchs_gates(b):
+    rng = np.random.default_rng(3)
+    batch, inp, hid = 2, 3, 4
+    w_ih, w_hh = rng.standard_normal((inp, 4 * hid), np.float32), rng.standard_normal((hid, 4 * hid), np.float32)
+    b_ih, b_hh = rng.standard_normal(4 * hid, np.float32), rng.standard_normal(4 * hid, np.float32)
+    x, h, c = (rng.standard_normal((batch, n), np.float32) for n in (inp, hid, hid))
+
+    cell = nn.LSTMCell(w_ih, w_hh, b_ih, b_hh, name="lstm")
+    xi, hi, ci = (b.input(v.shape).rename(n) for v, n in ((x, "x"), (h, "h"), (c, "c")))
+    h_t, c_t = cell(xi, hi, ci)
+    model = b.compile({"h": h_t, "c": c_t})
+    try:
+        got = model.session().run({"x": x, "h": h, "c": c})
+    finally:
+        model.close()
+
+    sig = lambda v: 1.0 / (1.0 + np.exp(-v))
+    i, f, g, o = np.split(x @ w_ih + h @ w_hh + b_ih + b_hh, 4, axis=1)
+    want_c = sig(f) * c + sig(i) * np.tanh(g)
+    np.testing.assert_allclose(got["c"], want_c, atol=1e-5)
+    np.testing.assert_allclose(got["h"], sig(o) * np.tanh(want_c), atol=1e-5)
+
+
 def test_lstm_cell_rejects_a_lone_bias():
     with pytest.raises(ValueError, match="pair"):
         nn.LSTMCell(

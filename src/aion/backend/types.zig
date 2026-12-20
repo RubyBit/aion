@@ -89,24 +89,24 @@ pub const BufferViewMut = struct {
     layout: Layout,
 };
 
+/// A binary elementwise op. The ids are stored in packages, so they are explicit.
 pub const ElemwiseBinaryOp = enum(u8) {
-    add,
-    sub,
-    mul,
-    div,
-    // Comparisons (appended for on-disk stability). Produce i32 {0,1}; inputs and
-    // output are i32. Used to build If/Loop conditions for in-graph decode.
-    eq,
-    ne,
-    lt,
-    gt,
-    le,
-    ge,
-    /// Gated activation: `gate(a, b) = act(a) * b`, where `act` is the `UnaryOp`
-    /// carried alongside the op. GEGLU (`gelu`), SwiGLU (`silu`), GLU (`sigmoid`) and
-    /// ReGLU (`relu`) are all this one op — gating is a parameter, not ten op tags.
-    /// Same shapes on both sides, f32 only, no broadcast. Appended for on-disk stability.
-    gate,
+    add = 0,
+    sub = 1,
+    mul = 2,
+    /// Integer division truncates, and dividing by zero gives zero.
+    div = 3,
+    /// Comparisons take two operands of one dtype and write i32 1 or 0.
+    eq = 4,
+    ne = 5,
+    lt = 6,
+    gt = 7,
+    le = 8,
+    ge = 9,
+    // 10 was `gate`, an activation fused into a multiply. That is a step the
+    // compiler forms (`executable.MapOp.gate`), never something a graph says.
+    max = 11,
+    min = 12,
 
     pub fn isComparison(self: ElemwiseBinaryOp) bool {
         return switch (self) {
@@ -116,20 +116,32 @@ pub const ElemwiseBinaryOp = enum(u8) {
     }
 };
 
+/// A unary elementwise op, over f32 or f16. The ids are stored in packages.
+///
+/// The activations (gelu, silu, sigmoid, tanh) use aion's fast approximations,
+/// identical on every backend; the math functions use each platform's own.
 pub const UnaryOp = enum(u8) {
-    relu,
-    gelu,
-    silu,
-    sigmoid,
-    tanh,
-    sqrt,
-    /// Natural logarithm (in-graph log-mel front-end). Appended to keep enum ids stable.
-    log,
+    relu = 0,
+    gelu = 1,
+    silu = 2,
+    sigmoid = 3,
+    tanh = 4,
+    sqrt = 5,
+    /// Natural logarithm.
+    log = 6,
+    exp = 7,
+    abs = 8,
+    sin = 9,
+    cos = 10,
 };
 
+/// A reduction. `mean` takes floats only; `max` and `min` of floats follow the
+/// platform's handling of NaN.
 pub const ReduceOp = enum(u8) {
-    sum,
-    mean,
+    sum = 0,
+    mean = 1,
+    max = 2,
+    min = 3,
 };
 
 pub const PadMode = enum(u8) {

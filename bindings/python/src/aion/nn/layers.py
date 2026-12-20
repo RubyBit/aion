@@ -325,11 +325,10 @@ class Conv2D(Module):
 
 
 class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
-    """Single-timestep LSTM cell.
+    """Single-timestep LSTM cell, PyTorch's gates (input, forget, cell, output).
 
     Weights are Aion-native: `w_ih [input, 4h]`, `w_hh [h, 4h]`, biases `[4h]`.
-    The fused op returns a packed `[batch, 2h]` state; `forward` splits it so
-    callers get `(h, c)` rather than re-deriving the offsets.
+    Built from matmuls and elementwise ops: there is no LSTM op.
     """
 
     def __init__(
@@ -365,20 +364,21 @@ class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
     def forward(self, x: TensorRef, h: TensorRef, c: TensorRef) -> tuple[TensorRef, TensorRef]:
         b = builder_of(x)
         with self._scoped(b):
-            packed = b.lstm_cell(
-                x, h, c,
-                self.weight_ih.value(b, "weight_ih"),
-                self.weight_hh.value(b, "weight_hh"),
-                self.bias_ih.value(b, "bias_ih") if self.bias_ih is not None else None,
-                self.bias_hh.value(b, "bias_hh") if self.bias_hh is not None else None,
-            )
-            # As authored, so a free batch axis stays free across the split.
-            batch = packed.dims[0]
+            w_ih = self.weight_ih.value(b, "weight_ih")
+            w_hh = self.weight_hh.value(b, "weight_hh")
+            biases = None
+            if self.bias_ih is not None and self.bias_hh is not None:
+                biases = (self.bias_ih.value(b, "bias_ih"), self.bias_hh.value(b, "bias_hh"))
+            gates = b.matmul(x, w_ih) + b.matmul(h, w_hh)
+            if biases is not None:
+                gates = gates + biases[0] + biases[1]
             hh = self.hidden_size
-            return (
-                b.slice(packed, (0, 0), (batch, hh)),
-                b.slice(packed, (0, hh), (batch, hh)),
-            )
+            i = b.slice_last_dim(gates, 0, hh).sigmoid()
+            f = b.slice_last_dim(gates, hh, hh).sigmoid()
+            g = b.slice_last_dim(gates, 2 * hh, hh).tanh()
+            o = b.slice_last_dim(gates, 3 * hh, hh).sigmoid()
+            c_t = f * c + i * g
+            return o * c_t.tanh(), c_t
 
 
 class Activation(Module):

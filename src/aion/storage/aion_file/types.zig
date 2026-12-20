@@ -17,10 +17,12 @@ pub const magic_bytes: [4]u8 = .{ 'A', 'I', 'O', 'N' };
 /// v14: node operation tags occupy u16, followed by a zero u16 reserved field.
 /// v15: the tensors section and every payload in it start on a `payload_alignment`
 /// boundary, so a mapped file's payload is usable as a tensor's bytes in place.
-/// v16: no `MatMulNT` op (a matmul against B's rows is `MatMul` over
-/// `ViewTranspose2D`), and node operation tags renumbered without gaps.
+/// v16: no `MatMulNT` op (a matmul against B's rows is `MatMul` over a transpose).
+/// v17: no `LSTMCell` or `ViewTranspose2D` op (an LSTM is matmuls and elementwise
+/// ops, a transpose is `ViewPermute`), new `ViewPermute` and `Pad`, and node
+/// operation tags renumbered without gaps.
 /// Only this version is accepted.
-pub const current_version: u32 = 16;
+pub const current_version: u32 = 17;
 /// File offset every tensor payload starts at a multiple of (zero padding before it).
 /// A tensor's host bytes are 64-byte aligned, and a mapping starts on a page.
 pub const payload_alignment: usize = 64;
@@ -648,6 +650,8 @@ fn validateNode(pkg: *const Package, node: NodeRecord) PackageError!void {
             if (sl.starts.len == 0 or sl.starts.len != sl.lens.len or sl.starts.len > max_rank) return PackageError.InvalidFormat;
             try validateAttrFreeDims(pkg, sl.lens.len, sl.free_dims);
         },
+        .ViewPermute => |pm| if (pm.perm.len == 0 or pm.perm.len > max_rank) return PackageError.InvalidFormat,
+        .Pad => |pd| if (pd.before.len == 0 or pd.before.len != pd.after.len or pd.before.len > max_rank) return PackageError.InvalidFormat,
         else => {},
     }
 }
@@ -714,9 +718,14 @@ pub fn deinitNodeOp(allocator: std.mem.Allocator, op: NodeOp) void {
         allocator.free(attr.sizes);
         if (attr.free_dims.len != 0) allocator.free(@constCast(attr.free_dims));
     }
-    // `starts` is the one slice attribute that is never symbolic.
+    // Size arrays that are never symbolic.
     switch (op) {
         .ViewSliceND => |sl| allocator.free(sl.starts),
+        .ViewPermute => |pm| allocator.free(pm.perm),
+        .Pad => |pd| {
+            allocator.free(pd.before);
+            allocator.free(pd.after);
+        },
         else => {},
     }
 }

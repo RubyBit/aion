@@ -21,12 +21,11 @@
 //!   - WGSL kernels are cached via `Pipelines` (module per kernel, pipeline +
 //!     bind-group layout per entry point -- reflected once, not per dispatch).
 //!
-//! Kernel coverage: ElemwiseBinary, Unary,
-//! broadcast-aware elementwise binary, Copy (buffer-to-buffer, dtype-agnostic),
-//! MatMul (rank-2, autotuned register-blocked GEMM), MatMulNT
-//! (q8_0/f32 weights: GEMV for M==1, dequant + f32 GEMM for M>1), Softmax /
-//! RMSNorm / LayerNorm / ReduceAll / ReduceAxis (row-wise, last axis),
-//! GatherRows / RoPE1D / SequenceAppend / Cast (decode data
+//! Kernel coverage: Map (every elementwise op and cast, broadcasting),
+//! Copy (buffer-to-buffer, dtype-agnostic), MatMul (rank-2, autotuned
+//! register-blocked GEMM), MatMulNT (q8_0/f32 weights: GEMV for M==1, dequant +
+//! f32 GEMM for M>1), Softmax / RMSNorm / LayerNorm (row-wise, last axis),
+//! Reduce (any axis), GatherRows / RoPE1D / SequenceAppend / Cast (decode data
 //! movement), Attention (GQA over f32/f16 k/v, positions/end read
 //! on-device when present), Conv1D /
 //! Conv2D (direct kernel). Everything else returns `error.Unsupported`.
@@ -41,12 +40,13 @@ const wgpu_dm = @import("device_memory.zig");
 const pipelines_mod = @import("pipelines.zig");
 const context = @import("context.zig");
 const diagnostic = @import("../../diagnostic.zig");
-const simple_ops = @import("exec/simple_ops.zig");
+const copy_exec = @import("exec/copy.zig");
+const map_exec = @import("exec/map.zig");
+const reduce_exec = @import("exec/reduce.zig");
 const rowwise = @import("exec/rowwise.zig");
 const decode_ops = @import("exec/decode_ops.zig");
 const attention_exec = @import("exec/attention.zig");
 const conv_exec = @import("exec/conv.zig");
-const lstm_exec = @import("exec/lstm.zig");
 const fft_ops = @import("exec/fft_ops.zig");
 const view_ops = @import("exec/view_ops.zig");
 const autotune = @import("autotune.zig");
@@ -395,32 +395,27 @@ pub const GpuBackend = struct {
             if (idx >= r.prog.blocks.len) return error.ExecutionFailed;
             r.depth += 1;
             defer r.depth -= 1;
-            for (r.prog.blocks[idx].steps) |step| try r.runStep(step);
+            for (r.prog.blocks[idx].steps) |*step| try r.runStep(step);
         }
 
-        fn runStep(r: *Runner, placed: executable.PlacedStep) ExecuteProgramError!void {
-            const step = placed.op;
+        fn runStep(r: *Runner, placed: *const executable.PlacedStep) ExecuteProgramError!void {
+            const step = &placed.op;
             const previous_op = r.frame.profile_op;
-            r.frame.profile_op = @tagName(std.meta.activeTag(step));
+            r.frame.profile_op = @tagName(std.meta.activeTag(step.*));
             defer r.frame.profile_op = previous_op;
             const generic_profile = r.profiler != null and r.depth == 0;
             const t0: u64 = if (generic_profile) profile_mod.nowNs() else 0;
-            const on_host = placed.placement.kind == .cpu and step != .Transfer;
+            const on_host = placed.placement.kind == .cpu and step.* != .Transfer;
             (if (on_host) r.runHostStep(step) else r.dispatchStep(step)) catch |e| {
-                diagnostic.current().recordStep("gpu", placed, e);
+                diagnostic.current().recordStep("gpu", placed.*, e);
                 if (env_util.flagEnabled("AION_GPU_TRACE")) {
-                    std.debug.print("[gpu] step {s} failed: {s}\n", .{ @tagName(std.meta.activeTag(step)), @errorName(e) });
-                    switch (step) {
-                        .ReduceAxis => |s| {
+                    std.debug.print("[gpu] step {s} failed: {s}\n", .{ @tagName(std.meta.activeTag(step.*)), @errorName(e) });
+                    switch (step.*) {
+                        .Reduce => |s| {
                             const input = r.op_ctx.store.meta(s.a) catch null;
-                            const output = r.op_ctx.store.meta(s.out) catch null;
                             if (input) |m| std.debug.print(
-                                "[gpu]   input id={} dtype={s} shape={any}\n",
-                                .{ s.a, @tagName(m.dtype), m.shape },
-                            );
-                            if (output) |m| std.debug.print(
-                                "[gpu]   output id={} dtype={s} shape={any} axis={} op={s}\n",
-                                .{ s.out, @tagName(m.dtype), m.shape, s.axis, @tagName(s.op) },
+                                "[gpu]   input id={} dtype={s} shape={any}, {s} over [{}, {}, {}]\n",
+                                .{ s.a, @tagName(m.dtype), m.shape, @tagName(s.op), s.outer, s.len, s.inner },
                             );
                         },
                         .LayerNorm => |s| {
@@ -445,7 +440,7 @@ pub const GpuBackend = struct {
                 return e;
             };
             if (generic_profile) {
-                if (r.cpu_track) |track| r.profiler.?.recordSpan(track, .operation, @tagName(step), t0, profile_mod.nowNs());
+                if (r.cpu_track) |track| r.profiler.?.recordSpan(track, .operation, @tagName(step.*), t0, profile_mod.nowNs());
             }
         }
 
@@ -453,9 +448,9 @@ pub const GpuBackend = struct {
         /// table and indices live there, so the CPU kernel reads them in place and
         /// the `Transfer` that follows carries the rows over. It touches no device
         /// state, so it is not an ordering point.
-        fn runHostStep(r: *Runner, step: executable.Step) ExecuteProgramError!void {
+        fn runHostStep(r: *Runner, step: *const executable.Step) ExecuteProgramError!void {
             const host = r.op_ctx.control.host;
-            switch (step) {
+            switch (step.*) {
                 .GatherRows => |s| try host_gather.execGatherRows(null, 1, s, host),
                 .Gather => |s| try host_gather.execGather(s, host),
                 .GatherND => |s| try host_gather.execGatherND(s, host),
@@ -506,14 +501,12 @@ pub const GpuBackend = struct {
             }
         }
 
-        fn dispatchStep(r: *Runner, step: executable.Step) ExecuteProgramError!void {
+        fn dispatchStep(r: *Runner, step: *const executable.Step) ExecuteProgramError!void {
             const op_ctx = r.op_ctx;
             const frame = &r.frame;
-            switch (step) {
-                .ElemwiseBinary => |s| try simple_ops.execElemwiseBinary(op_ctx, frame, s),
-                .Unary => |s| try simple_ops.execUnary(op_ctx, frame, s),
-                .Copy => |s| try simple_ops.execCopy(op_ctx, frame, s),
-                .Cast => |s| try simple_ops.execCast(op_ctx, frame, s),
+            switch (step.*) {
+                .Map => |*s| try map_exec.exec(op_ctx, frame, s),
+                .Copy => |s| try copy_exec.execCopy(op_ctx, frame, s),
                 .MatMul => |s| try r.gb.matmul.exec(op_ctx, frame, s),
                 .MatMulNT => |s| try r.gb.nt.exec(op_ctx, frame, s, &r.gb.matmul),
                 .Softmax => |s| try rowwise.execSoftmax(op_ctx, frame, s),
@@ -525,8 +518,7 @@ pub const GpuBackend = struct {
                 else
                     try rowwise.execNorm(op_ctx, frame, .rmsnorm, s),
                 .LayerNorm => |s| try rowwise.execNorm(op_ctx, frame, .layernorm, s),
-                .ReduceAll => |s| try rowwise.execReduceAll(op_ctx, frame, s),
-                .ReduceAxis => |s| try rowwise.execReduceAxis(op_ctx, frame, s),
+                .Reduce => |*s| try reduce_exec.exec(op_ctx, frame, s),
                 .GatherRows => |s| try decode_ops.execGatherRows(op_ctx, frame, s),
                 .GatherND => |s| try decode_ops.execGatherND(op_ctx, frame, s),
                 .Gather => |s| try decode_ops.execGather(op_ctx, frame, s),
@@ -537,7 +529,6 @@ pub const GpuBackend = struct {
                 .Conv1D => |s| try conv_exec.execConv1D(op_ctx, frame, s, &r.gb.matmul),
                 .Conv2D => |s| try conv_exec.execConv2D(op_ctx, frame, s, &r.gb.matmul),
                 .MaxPool2D => |s| try @import("exec/pool.zig").exec(op_ctx, frame, s),
-                .LSTMCellFused => |s| try lstm_exec.execLSTMCell(op_ctx, frame, s, &r.gb.matmul),
                 .RFFT => |s| try fft_ops.execRFFT(op_ctx, frame, s),
                 .STFT => |s| try fft_ops.execSTFT(op_ctx, frame, s),
                 .ArgMax => |s| try rowwise.execArgMax(op_ctx, frame, s),
@@ -545,8 +536,7 @@ pub const GpuBackend = struct {
                 .ScatterRow => |s| try decode_ops.execScatterRow(op_ctx, frame, s),
                 .ConcatScalar => |s| try view_ops.execConcat(op_ctx, frame, s),
                 .ReshapeScalar => |s| try view_ops.execPackedCopy(op_ctx, frame, s.dst, s.src),
-                .Transpose2DScalar => |s| try view_ops.execTranspose2D(op_ctx, frame, s),
-                .SliceNDScalar => |s| try view_ops.execSliceND(op_ctx, frame, s),
+                .View => |*s| try view_ops.execView(op_ctx, frame, s),
                 .Transfer => |s| try r.runTransfer(s),
 
                 .If => |s| {
@@ -671,7 +661,7 @@ pub const GpuBackend = struct {
         // control flow the inner submitPending calls already split frames; this
         // just adds periodic flushes.
         var since_submit: usize = 0;
-        for (prog.steps) |placed| {
+        for (prog.steps) |*placed| {
             try runner.runStep(placed);
             since_submit += 1;
             if (since_submit >= self.submit_chunk) {

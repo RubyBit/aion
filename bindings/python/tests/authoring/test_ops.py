@@ -3,7 +3,7 @@
 
 Each test authors a tiny graph via the C-ABI Builder, compiles it, runs it, and
 checks against a numpy reference. Ops needing large real-model shapes/oracles
-(conv2d, stft/rfft, lstm_cell, attention/relpos, sequence_append,
+(conv2d, stft/rfft, attention/relpos, sequence_append,
 scatter_row) are covered by the converter parity harnesses in Stage 4.
 """
 from __future__ import annotations
@@ -178,6 +178,132 @@ def test_reversed_scalar_i32_broadcast(ctx):
         expected = np.array([[5, 0, -5], [2, -2, 10]], dtype=np.int32)
         assert np.array_equal(got["quotient"], expected)
         assert np.array_equal(got["less"], (10 < vv).astype(np.int32))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_float_compare_maximum_minimum_where(ctx, dtype):
+    with Builder(ctx) as b:
+        a = b.input((2, 3), dtype=dtype).rename("a")
+        c = b.input((3,), dtype=dtype).rename("c")
+        less = b.compare("lt", a, c)
+        outputs = {
+            "less": less.rename("less"),
+            "max": b.maximum(a, c).rename("max"),
+            "min": b.minimum(a, c).rename("min"),
+            "where": b.where(less, a, c).rename("where"),
+        }
+        m = b.compile(outputs)
+        s = m.session()
+        av = np.array([[-1.5, 2.0, 3.0], [4.0, -5.0, 0.5]], dtype)
+        cv = np.array([0.0, 2.0, -3.0], dtype)
+        got = s.run({"a": av, "c": cv})
+        assert np.array_equal(got["less"], (av < cv).astype(np.int32))
+        assert np.array_equal(got["max"], np.maximum(av, cv))
+        assert np.array_equal(got["min"], np.minimum(av, cv))
+        assert np.array_equal(got["where"], np.where(av < cv, av, cv))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int32])
+@pytest.mark.parametrize("op,fn", [("sum", np.sum), ("max", np.max), ("min", np.min), ("mean", np.mean)])
+def test_reduce_every_axis(ctx, op, fn, dtype):
+    if op == "mean" and dtype == np.int32:
+        pytest.skip("mean takes floats only")
+    with Builder(ctx) as b:
+        x = b.input((3, 4, 5), dtype=dtype).rename("x")
+        outputs = {f"axis{a}": b.reduce(op, x, axis=a).rename(f"axis{a}") for a in (0, 1, 2)}
+        outputs["all"] = b.reduce(op, x).rename("all")
+        got = b.compile(outputs).session().run(
+            {"x": (np.arange(60) % 17 - 8).reshape(3, 4, 5).astype(dtype)})
+    xv = (np.arange(60) % 17 - 8).reshape(3, 4, 5).astype(np.float64)
+    for a in (0, 1, 2):
+        assert np.allclose(got[f"axis{a}"], fn(xv, axis=a), rtol=1e-3)
+    assert np.allclose(got["all"], fn(xv), rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int32, np.int8])
+@pytest.mark.parametrize("perm", [(1, 0, 2), (0, 2, 1), (2, 0, 1), (2, 1, 0)])
+def test_permute(ctx, perm, dtype):
+    with Builder(ctx) as b:
+        x = b.input((3, 34, 35), dtype=dtype).rename("x")
+        got = b.compile({"y": b.permute(x, perm).rename("y")}).session().run(
+            {"x": (np.arange(3 * 34 * 35) % 101).reshape(3, 34, 35).astype(dtype)})
+    xv = (np.arange(3 * 34 * 35) % 101).reshape(3, 34, 35).astype(dtype)
+    assert np.array_equal(got["y"], np.transpose(xv, perm))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int32, np.int8])
+@pytest.mark.parametrize("mode,numpy_mode", [("zero", "constant"), ("reflect", "reflect")])
+@pytest.mark.parametrize("before,after", [((1, 0, 2), (0, 2, 3)), ((0, 3, 0), (0, 0, 0)), ((2, 1, 1), (1, 2, 0))])
+def test_pad(ctx, before, after, mode, numpy_mode, dtype):
+    with Builder(ctx) as b:
+        x = b.input((3, 5, 4), dtype=dtype).rename("x")
+        got = b.compile({"y": b.pad(x, before, after, mode).rename("y")}).session().run(
+            {"x": np.arange(60).reshape(3, 5, 4).astype(dtype)})
+    xv = np.arange(60).reshape(3, 5, 4).astype(dtype)
+    assert np.array_equal(got["y"], np.pad(xv, list(zip(before, after)), mode=numpy_mode))
+
+
+@pytest.mark.parametrize("dims", [(0, 1), (-1, -2), (2, 0), (1, 1)])
+def test_transpose_swaps_two_axes_as_numpy_swapaxes(ctx, dims):
+    xv = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
+    with Builder(ctx) as b:
+        x = b.input((2, 3, 4)).rename("x")
+        got = b.compile({"y": x.transpose(*dims).rename("y")}).session().run({"x": xv})
+    assert np.array_equal(got["y"], np.swapaxes(xv, *dims))
+
+
+def test_transpose_rejects_an_axis_out_of_range(ctx):
+    with Builder(ctx) as b:
+        x = b.input((2, 3)).rename("x")
+        with pytest.raises(ValueError):
+            x.transpose(0, 2)
+
+
+def test_reflect_pad_must_stay_inside_the_axis(ctx):
+    with Builder(ctx) as b:
+        x = b.input((3, 4)).rename("x")
+        with pytest.raises(aion.AionError):
+            b.pad(x, (0, 4), (0, 0), "reflect")
+
+
+def test_reduce_rejects_an_unknown_op(ctx):
+    with Builder(ctx) as b:
+        x = b.input((3,)).rename("x")
+        with pytest.raises(ValueError, match="reduce op must be one of"):
+            b.reduce("prod", x)
+
+
+@pytest.mark.parametrize("op,fn", [
+    ("exp", np.exp), ("abs", np.abs), ("sin", np.sin), ("cos", np.cos),
+])
+def test_math_unary(ctx, op, fn):
+    with Builder(ctx) as b:
+        x = b.input((7,)).rename("x")
+        y = getattr(x, op)().rename("y")
+        m = b.compile({"y": y})
+        s = m.session()
+        xv = np.array([-3.0, -1.0, -0.25, 0.0, 0.5, 2.0, 9.0], np.float32)
+        assert np.allclose(s.run({"x": xv})["y"], fn(xv), rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("src,dst", [
+    (np.float32, np.int32), (np.int32, np.float16), (np.float16, np.int32),
+    (np.float32, np.float32),
+])
+def test_cast_between_any_scalar_dtypes(ctx, src, dst):
+    with Builder(ctx) as b:
+        x = b.input((6,), dtype=src).rename("x")
+        y = b.cast(x, dst).rename("y")
+        m = b.compile({"y": y})
+        s = m.session()
+        xv = np.array([2.5, -2.5, 1.25, -0.5, 7.0, 0.0]).astype(src)
+        got = s.run({"x": xv})["y"]
+        if np.issubdtype(dst, np.integer) and not np.issubdtype(src, np.integer):
+            # Half away from zero.
+            want = (np.sign(xv) * np.floor(np.abs(xv) + 0.5)).astype(dst)
+        else:
+            want = xv.astype(dst)
+        assert got.dtype == dst and np.array_equal(got, want)
 
 
 def test_copy(ctx):

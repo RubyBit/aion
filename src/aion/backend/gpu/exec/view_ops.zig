@@ -7,9 +7,8 @@
 //!   - ConcatScalar: contiguous [axis-block * inner] runs land at strided
 //!     offsets in the output — one `strided_copy_u32` dispatch per input
 //!     (encoder copies when there are only a few runs).
-//!   - Transpose2DScalar / SliceNDScalar: the `gather_nd_u32` kernel
-//!     (kernels/view.wgsl) pulls each dst element from a strided src offset;
-//!     transpose is just the rank-2 parameterization with swapped strides.
+//!   - View (slices, permutations, padding): a generated kernel pulls each dst
+//!     element from its strided src offset (`execView`).
 //! Copy-like paths address 4-byte words. Narrow scalar layouts use a word view
 //! of the innermost axis when logical extents and view offsets preserve word
 //! alignment; the bits themselves are never converted.
@@ -22,6 +21,7 @@ const backend_mod = @import("../../backend.zig");
 const types = @import("../../types.zig");
 const executable = @import("../../../runtime/executable.zig");
 const device_store = @import("../../../runtime/device_store.zig");
+const Wgsl = @import("../wgsl.zig").Wgsl;
 
 const c = wgpu.c;
 const Ctx = context.Ctx;
@@ -34,7 +34,7 @@ const view_kernel: KernelDesc = .{ .name = "view", .wgsl = @embedFile("../kernel
 const view_f16_kernel: KernelDesc = .{ .name = "view_f16", .wgsl = @embedFile("../kernels/view_f16.wgsl") };
 
 /// Must match @workgroup_size in the view shaders. Stays at 64: unlike the tiny
-/// pointwise ops (see WORKGROUP_1D in exec/simple_ops.zig) a view copy moves real
+/// pointwise ops (see exec/map.zig) a view copy moves real
 /// bytes -- a fused-projection slice is ~48 KiB -- so it wants MORE workgroups, not
 /// fewer. Measured: widening these to 256 cost 0.7 ms/token.
 const WG_1D: u32 = 64;
@@ -250,135 +250,124 @@ pub fn execConcat(ctx: Ctx, frame: *Frame, s: executable.StepConcatScalar) Execu
     if (prefix != out_axis) return error.ExecutionFailed;
 }
 
-// ---- Transpose2D / SliceND -------------------------------------------------------
+// ---- View: slices, permutations, padding ------------------------------------------
 
-fn recordGather(ctx: Ctx, frame: *Frame, src: Packed, dst: Packed, params: GatherParams, kernel: KernelDesc, entry: [:0]const u8) ExecuteProgramError!void {
-    const built = try ctx.pipes.get(kernel, entry);
-    const bufs = [_]c.WGPUBuffer{
-        ctx.devmem.bufferFor(src.buf.handle).?,
-        ctx.devmem.bufferFor(dst.buf.handle).?,
+/// Field order matches the generated `Params`; arrays are vec4-packed.
+const ViewParams = extern struct {
+    total: u32,
+    rank: u32,
+    base: u32,
+    _pad: u32 = 0,
+    dims: [8]u32,
+    stride: [8]u32,
+    before: [8]u32,
+    extent: [8]u32,
+};
+
+/// Each dst element pulls from its strided src offset (padding reads zero or a
+/// reflected coordinate). A narrower scalar moves as 4-byte words when the
+/// innermost axis is read whole, in place and word-aligned; an f16 that is not
+/// moves per element, which `shader-f16` addresses.
+pub fn execView(ctx: Ctx, frame: *Frame, s: *const executable.StepView) ExecuteProgramError!void {
+    const hs = ctx.store;
+    const meta = hs.meta(s.src) catch return error.ExecutionFailed;
+    const per_word = elementsPerWord(meta.dtype) orelse return error.Unsupported;
+    const total = s.elems();
+    if (total == 0) return;
+
+    const r: usize = s.rank;
+    var params: ViewParams = .{ .total = @intCast(total), .rank = s.rank, .base = s.base, .dims = s.dims, .stride = s.stride, .before = s.before, .extent = s.extent };
+    var kernel: ViewKernel = .{ .elem = .word, .pad = .none };
+    for (0..r) |d| if (s.padded(d)) {
+        kernel.pad = if (s.pad == .zero) .zero else .reflect;
     };
-    const sizes = [_]u64{ src.buf.len, dst.buf.len };
+    if (per_word > 1) {
+        const l = r - 1;
+        var words = s.stride[l] == 1 and !s.padded(l) and s.dims[l] % per_word == 0 and s.base % per_word == 0;
+        for (s.stride[0..l]) |st| words = words and st % per_word == 0;
+        if (words) {
+            params.total /= @intCast(per_word);
+            params.base /= @intCast(per_word);
+            params.dims[l] /= @intCast(per_word);
+            params.extent[l] /= @intCast(per_word);
+            for (params.stride[0..l]) |*st| st.* /= @intCast(per_word);
+        } else if (meta.dtype == .f16) {
+            kernel.elem = .f16;
+        } else return error.Unsupported;
+    }
+
+    const dsrc = try acquirePacked(ctx, s.src, false);
+    defer hs.releaseConst(dsrc.buf.token);
+    const ddst = try acquirePacked(ctx, s.dst, true);
+    defer hs.releaseMut(ddst.buf.token);
+    if (ddst.elems < total) return error.ExecutionFailed;
+
+    var name_buf: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "view_{t}_{t}", .{ kernel.elem, kernel.pad }) catch return error.ExecutionFailed;
+    const built = try ctx.pipes.getGenerated(name, "main", kernel);
+    const bufs = [_]c.WGPUBuffer{ ctx.devmem.bufferFor(dsrc.buf.handle).?, ctx.devmem.bufferFor(ddst.buf.handle).? };
+    const sizes = [_]u64{ dsrc.buf.len, ddst.buf.len };
     try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ groups1D(params.total), 1, 1 });
 }
 
-pub fn execTranspose2D(ctx: Ctx, frame: *Frame, s: executable.StepTranspose2DScalar) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const src_meta = hs.meta(s.src) catch return error.ExecutionFailed;
-    const dst_meta = hs.meta(s.dst) catch return error.ExecutionFailed;
-    if (src_meta.dtype != dst_meta.dtype) return error.Unsupported;
-    const elem = scalarBytes(src_meta.dtype) orelse return error.Unsupported;
-    if (elem != 4 and elem != 2) return error.Unsupported;
-    if (src_meta.rank != 2 or dst_meta.rank != 2) return error.Unsupported;
+/// One generated view kernel: what an element is, and how padding reads.
+const ViewKernel = struct {
+    elem: enum { word, f16 },
+    pad: enum { none, zero, reflect },
 
-    const m = src_meta.shape[0];
-    const n = src_meta.shape[1];
-    if (dst_meta.shape[0] != n or dst_meta.shape[1] != m) return error.Unsupported;
-
-    const dsrc = try acquirePacked(ctx, s.src, false);
-    defer hs.releaseConst(dsrc.buf.token);
-    const ddst = try acquirePacked(ctx, s.dst, true);
-    defer hs.releaseMut(ddst.buf.token);
-    if (dsrc.elems < m * n or ddst.elems < m * n) return error.ExecutionFailed;
-
-    // A word view cannot express this: transpose permutes at ELEMENT granularity,
-    // so the two halves of a source word land in different destination words. Both
-    // dtypes take the strided gather, f16 addressing elements.
-    var params: GatherParams = .{
-        .total = std.math.cast(u32, m * n) orelse return error.Unsupported,
-        .rank = 2,
-        .base = 0,
-        .dshape = @splat(1),
-        .sstride = @splat(0),
-    };
-    // dst[j, i] = src[i, j]: dst dim0 = j (stride 1 in src), dim1 = i (stride n).
-    params.dshape[0] = @intCast(n);
-    params.dshape[1] = @intCast(m);
-    params.sstride[0] = 1;
-    params.sstride[1] = @intCast(n);
-    if (elem == 2)
-        try recordGather(ctx, frame, dsrc, ddst, params, view_f16_kernel, "gather_nd_f16")
-    else
-        try recordGather(ctx, frame, dsrc, ddst, params, view_kernel, "gather_nd_u32");
-}
-
-pub fn execSliceND(ctx: Ctx, frame: *Frame, s: executable.StepSliceNDScalar) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const src_meta = hs.meta(s.src) catch return error.ExecutionFailed;
-    const dst_meta = hs.meta(s.dst) catch return error.ExecutionFailed;
-    if (src_meta.dtype != dst_meta.dtype) return error.Unsupported;
-    // The gather kernel addresses 4-byte words. A narrower scalar is handled by
-    // viewing the innermost axis in words when both extents AND the slice start
-    // divide evenly there; f16 that doesn't takes the element-addressed gather.
-    const per_word = elementsPerWord(src_meta.dtype) orelse return error.Unsupported;
-
-    const rank: usize = @as(usize, s.rank);
-    if (rank == 0 or rank > MAX_RANK) return error.Unsupported;
-    if (@as(usize, src_meta.rank) != rank or @as(usize, dst_meta.rank) != rank) return error.Unsupported;
-
-    // An f16 whose innermost axis is odd in any of src extent / dst extent / start
-    // has no word view; it takes the element-addressed gather instead.
-    const last = rank - 1;
-    const half_word_f16 = per_word == 2 and
-        (src_meta.shape[last] % 2 != 0 or dst_meta.shape[last] % 2 != 0 or s.starts[last] % 2 != 0);
-    const lanes: usize = if (half_word_f16) 1 else per_word;
-
-    const dsrc = try acquirePacked(ctx, s.src, false);
-    defer hs.releaseConst(dsrc.buf.token);
-    const ddst = try acquirePacked(ctx, s.dst, true);
-    defer hs.releaseMut(ddst.buf.token);
-
-    // Word view of the innermost axis; identity when the scalar is 4 bytes.
-    var src_w: [MAX_RANK]usize = undefined;
-    var dst_w: [MAX_RANK]usize = undefined;
-    var start_w: [MAX_RANK]usize = undefined;
-    var total_elems: usize = 1;
-    for (0..rank) |i| {
-        if (s.starts[i] + dst_meta.shape[i] > src_meta.shape[i]) return error.ExecutionFailed;
-        src_w[i] = src_meta.shape[i];
-        dst_w[i] = dst_meta.shape[i];
-        start_w[i] = s.starts[i];
-        total_elems = std.math.mul(usize, total_elems, dst_meta.shape[i]) catch return error.Unsupported;
+    pub fn render(self: ViewKernel, allocator: std.mem.Allocator) ![]const u8 {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        var w = Wgsl.init(arena_state.allocator());
+        const T = if (self.elem == .f16) "f16" else "u32";
+        if (self.elem == .f16) w.lit("enable f16;");
+        w.lit(
+            \\struct Params {
+            \\  total: u32, rank: u32, base: u32, _p: u32,
+            \\  dims: array<vec4<u32>, 2>,
+            \\  stride: array<vec4<u32>, 2>,
+            \\  before: array<vec4<u32>, 2>,
+            \\  extent: array<vec4<u32>, 2>,
+            \\};
+        );
+        w.line("@group(0) @binding(0) var<storage, read> x: array<{s}>;", .{T});
+        w.line("@group(0) @binding(1) var<storage, read_write> o: array<{s}>;", .{T});
+        w.lit("@group(0) @binding(2) var<uniform> p: Params;");
+        w.lit("@compute @workgroup_size(64)");
+        w.open("fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>)", .{});
+        w.open("for (var i = g.x; i < p.total; i += nwg.x * 64u)", .{});
+        w.lit("var rem = i;");
+        w.lit("var at = p.base;");
+        if (self.pad == .zero) w.lit("var inside = true;");
+        w.lit("// Innermost axis first.");
+        w.open("for (var d = p.rank; d > 0u; d--)", .{});
+        w.lit("let q = (d - 1u) / 4u;");
+        w.lit("let l = (d - 1u) % 4u;");
+        w.lit("let dim = p.dims[q][l];");
+        switch (self.pad) {
+            .none => w.lit("at += (rem % dim) * p.stride[q][l];"),
+            .zero, .reflect => {
+                w.lit("var c = i32(rem % dim) - i32(p.before[q][l]);");
+                w.lit("let e = i32(p.extent[q][l]);");
+                if (self.pad == .zero) {
+                    w.lit("inside = inside && c >= 0 && c < e;");
+                } else {
+                    w.lit("// Mirrored at the edge without repeating it.");
+                    w.lit("c = abs(c);");
+                    w.lit("if (c >= e) { c = 2 * (e - 1) - c; }");
+                }
+                w.lit("at += u32(c) * p.stride[q][l];");
+            },
+        }
+        w.lit("rem /= dim;");
+        w.close();
+        if (self.pad == .zero) {
+            w.line("if (inside) {{ o[i] = x[at]; }} else {{ o[i] = {s}(0); }}", .{T});
+        } else {
+            w.lit("o[i] = x[at];");
+        }
+        w.close();
+        w.close();
+        return allocator.dupe(u8, w.finish());
     }
-    // The guard for narrower scalars (i8) whose innermost axis is not whole words.
-    if (lanes != 1) {
-        if (src_w[last] % lanes != 0 or dst_w[last] % lanes != 0 or start_w[last] % lanes != 0) return error.Unsupported;
-        src_w[last] /= lanes;
-        dst_w[last] /= lanes;
-        start_w[last] /= lanes;
-    }
-    if (ddst.elems < total_elems) return error.ExecutionFailed;
-
-    // Packed row-major src strides (words) and the flat word offset of `starts`.
-    var strides: [MAX_RANK]usize = undefined;
-    var stride: usize = 1;
-    var d: usize = rank;
-    while (d > 0) : (d -= 1) {
-        strides[d - 1] = stride;
-        stride = std.math.mul(usize, stride, src_w[d - 1]) catch return error.Unsupported;
-    }
-    var base: usize = 0;
-    var total: usize = 1;
-    d = 0;
-    while (d < rank) : (d += 1) {
-        base += start_w[d] * strides[d];
-        total = std.math.mul(usize, total, dst_w[d]) catch return error.Unsupported;
-    }
-
-    var params: GatherParams = .{
-        .total = std.math.cast(u32, total) orelse return error.Unsupported,
-        .rank = @intCast(rank),
-        .base = std.math.cast(u32, base) orelse return error.Unsupported,
-        .dshape = @splat(1),
-        .sstride = @splat(0),
-    };
-    d = 0;
-    while (d < rank) : (d += 1) {
-        params.dshape[d] = std.math.cast(u32, dst_w[d]) orelse return error.Unsupported;
-        params.sstride[d] = std.math.cast(u32, strides[d]) orelse return error.Unsupported;
-    }
-    if (half_word_f16)
-        try recordGather(ctx, frame, dsrc, ddst, params, view_f16_kernel, "gather_nd_f16")
-    else
-        try recordGather(ctx, frame, dsrc, ddst, params, view_kernel, "gather_nd_u32");
-}
+};

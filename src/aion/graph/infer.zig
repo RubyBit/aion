@@ -5,6 +5,7 @@ const graph_mod = @import("graph.zig");
 const types = @import("../backend/types.zig");
 const backend_utils = @import("../backend/utils.zig");
 const diagnostic = @import("../diagnostic.zig");
+const MAX_RANK = graph_mod.Graph.MAX_RANK;
 
 pub const Graph = graph_mod.Graph;
 pub const Node = graph_mod.Node;
@@ -68,8 +69,8 @@ pub const Symbols = union(enum) {
     /// to re-derive them and must not erase them.
     keep,
     /// Standard right-aligned elementwise broadcasting. An output axis may be
-    /// inherited from either operand.
-    broadcast: struct { a: ValueId, b: ValueId },
+    /// inherited from any operand.
+    broadcast: []const ValueId,
     /// Output axes spliced from two inputs, each with its own `mapped`-style map.
     /// An axis takes its symbol from whichever map names it; `a` wins a tie.
     /// Gather needs this: its output is `data[:axis] ++ indices[bd:] ++ data[axis+1:]`.
@@ -109,7 +110,7 @@ fn resolveSymbols(graph: *Graph, out_shape: []const usize, syms: Symbols) InferE
         .keep => return null,
         .like => |id| .{ id, null },
         .mapped => |m| .{ m.of, m.map },
-        .broadcast => |ids| return resolveBroadcastSymbols(graph, out_shape, ids.a, ids.b),
+        .broadcast => |ids| return resolveBroadcastSymbols(graph, out_shape, ids),
         .spliced => |sp| {
             const from_a = try resolveSymbols(graph, out_shape, .{ .mapped = .{ .of = sp.a, .map = sp.a_map } });
             const from_b = try resolveSymbols(graph, out_shape, .{ .mapped = .{ .of = sp.b, .map = sp.b_map } });
@@ -152,50 +153,39 @@ fn resolveSymbols(graph: *Graph, out_shape: []const usize, syms: Symbols) InferE
 fn resolveBroadcastSymbols(
     graph: *Graph,
     out_shape: []const usize,
-    a_id: ValueId,
-    b_id: ValueId,
+    ids: []const ValueId,
 ) InferError!?[]const ?[]const u8 {
-    const a = try getValue(graph, a_id);
-    const b = try getValue(graph, b_id);
-    if (out_shape.len != @max(a.shape.len, b.shape.len)) return InferError.InvalidGraph;
-
-    const a_off = out_shape.len - a.shape.len;
-    const b_off = out_shape.len - b.shape.len;
+    var operands: [3]graph_mod.Value = undefined;
+    std.debug.assert(ids.len <= operands.len);
+    for (ids, 0..) |id, k| operands[k] = try getValue(graph, id);
     var out: ?[]?[]const u8 = null;
 
-    for (out_shape, 0..) |_, out_axis| {
-        const a_axis: ?usize = if (out_axis >= a_off) out_axis - a_off else null;
-        const b_axis: ?usize = if (out_axis >= b_off) out_axis - b_off else null;
-        const ad = if (a_axis) |axis| a.shape[axis] else 1;
-        const bd = if (b_axis) |axis| b.shape[axis] else 1;
-        const a_sym: ?[]const u8 = if (a_axis) |axis|
-            if (a.dim_symbols.len == a.shape.len) a.dim_symbols[axis] else null
-        else
-            null;
-        const b_sym: ?[]const u8 = if (b_axis) |axis|
-            if (b.dim_symbols.len == b.shape.len) b.dim_symbols[axis] else null
-        else
-            null;
-
-        const name: ?[]const u8 = if (ad == bd) blk: {
-            if (ad == 1) {
-                if (a_sym != null and b_sym != null and !std.mem.eql(u8, a_sym.?, b_sym.?)) {
+    for (out_shape, 0..) |out_dim, out_axis| {
+        // The operands holding this axis at the output's size name it. At size 1
+        // every holder does, and they must agree. Above 1, a name carries only when
+        // every full-size holder has one: a fixed-size peer pins a symbolic one to
+        // that size on every valid specialization.
+        var name: ?[]const u8 = null;
+        var unnamed = false;
+        for (operands[0..ids.len]) |v| {
+            const off = out_shape.len - v.shape.len;
+            if (out_axis < off) continue;
+            const axis = out_axis - off;
+            const dim = v.shape[axis];
+            if (dim != out_dim) {
+                if (dim != 1) return InferError.ShapeMismatch;
+                continue;
+            }
+            const sym: ?[]const u8 = if (v.dim_symbols.len == v.shape.len) v.dim_symbols[axis] else null;
+            if (sym) |s| {
+                if (name) |n| {
                     // This result is max(a,b), which cannot be represented by
                     // the current one-symbol-per-axis authoring metadata.
-                    return InferError.Unsupported;
-                }
-                break :blk a_sym orelse b_sym;
-            }
-            if (a_sym != null and b_sym != null) break :blk a_sym;
-            // A fixed non-one peer constrains a symbolic peer to that fixed
-            // extent on every valid specialization.
-            break :blk null;
-        } else if (ad == 1)
-            b_sym
-        else if (bd == 1)
-            a_sym
-        else
-            return InferError.ShapeMismatch;
+                    if (out_dim == 1 and !std.mem.eql(u8, n, s)) return InferError.Unsupported;
+                } else name = s;
+            } else unnamed = true;
+        }
+        if (unnamed and out_dim != 1) name = null;
 
         if (name) |symbol_name| {
             const dst = out orelse alloc: {
@@ -208,6 +198,24 @@ fn resolveBroadcastSymbols(
         }
     }
     return if (out) |resolved| resolved else &.{};
+}
+
+/// The right-aligned broadcast of `shapes`, in the graph arena.
+fn broadcastShape(graph: *Graph, shapes: []const []const usize) InferError![]usize {
+    var rank: usize = 0;
+    for (shapes) |sh| rank = @max(rank, sh.len);
+    const out = graph.arenaAlloc().alloc(usize, rank) catch return InferError.InvalidGraph;
+    @memset(out, 1);
+    for (shapes) |sh| {
+        const off = rank - sh.len;
+        for (sh, 0..) |d, i| {
+            const o = &out[off + i];
+            if (d == o.* or d == 1) continue;
+            if (o.* != 1) return InferError.ShapeMismatch;
+            o.* = d;
+        }
+    }
+    return out;
 }
 
 fn setInferred(graph: *Graph, id: ValueId, dtype: DType, shape: []const usize, syms: Symbols) InferError!void {
@@ -395,39 +403,26 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             const b = try getValue(graph, node.inputs[1]);
             try require(a.dtype != null and b.dtype != null);
             try require(a.shape.len != 0 and b.shape.len != 0);
-
             if (a.dtype.? != b.dtype.?) return InferError.DTypeMismatch;
-            if (a.dtype.?.info().is_quantized) return InferError.Unsupported;
             if (a.dtype.? != .f32 and a.dtype.? != .f16 and a.dtype.? != .i32) return InferError.Unsupported;
 
-            // `gate` is a step-level schedule, not graph vocabulary: it is what
-            // `fuse_steps.zig` turns a `Unary` + `mul` INTO, never something a graph
-            // carries. Author `mul(unary(act, a), b)` and let the
-            // compiler fuse it where a fused kernel applies.
-            if (eb.op == .gate) return InferError.Unsupported;
+            const out_shape = try broadcastShape(graph, &.{ a.shape, b.shape });
+            const out_dtype: DType = if (eb.op.isComparison()) .i32 else a.dtype.?;
+            try setInferred(graph, node.output, out_dtype, out_shape, .{ .broadcast = node.inputs[0..2] });
+        },
 
-            const rank = @max(a.shape.len, b.shape.len);
-            const out_shape = graph.arenaAlloc().alloc(usize, rank) catch return InferError.InvalidGraph;
-            const a_off = rank - a.shape.len;
-            const b_off = rank - b.shape.len;
-            for (out_shape, 0..) |*out_dim, axis| {
-                const ad = if (axis >= a_off) a.shape[axis - a_off] else 1;
-                const bd = if (axis >= b_off) b.shape[axis - b_off] else 1;
-                if (ad != bd and ad != 1 and bd != 1) return InferError.ShapeMismatch;
-                out_dim.* = @max(ad, bd);
-            }
+        .Where => {
+            const cond = try getValue(graph, node.inputs[0]);
+            const a = try getValue(graph, node.inputs[1]);
+            const b = try getValue(graph, node.inputs[2]);
+            try require(cond.dtype != null and a.dtype != null and b.dtype != null);
+            try require(cond.shape.len != 0 and a.shape.len != 0 and b.shape.len != 0);
+            if (cond.dtype.? != .i32) return InferError.DTypeMismatch;
+            if (a.dtype.? != b.dtype.?) return InferError.DTypeMismatch;
+            if (a.dtype.? != .f32 and a.dtype.? != .f16 and a.dtype.? != .i32) return InferError.Unsupported;
 
-            if (eb.op.isComparison()) {
-                // v1: comparisons operate on i32 and produce i32 {0,1}.
-                if (a.dtype.? != .i32) return InferError.Unsupported;
-                try setInferred(graph, node.output, .i32, out_shape, .{
-                    .broadcast = .{ .a = node.inputs[0], .b = node.inputs[1] },
-                });
-            } else {
-                try setInferred(graph, node.output, a.dtype.?, out_shape, .{
-                    .broadcast = .{ .a = node.inputs[0], .b = node.inputs[1] },
-                });
-            }
+            const out_shape = try broadcastShape(graph, &.{ cond.shape, a.shape, b.shape });
+            try setInferred(graph, node.output, a.dtype.?, out_shape, .{ .broadcast = node.inputs[0..3] });
         },
 
         .Unary => |u| {
@@ -687,7 +682,7 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             const a = try getValue(graph, node.inputs[0]);
             try require(a.dtype != null and a.shape.len != 0);
             if (a.dtype.?.info().is_quantized) return InferError.Unsupported;
-            if (a.dtype.? == .i32 and rr.op != .sum) return InferError.Unsupported;
+            if (a.dtype.? == .i32 and rr.op == .mean) return InferError.Unsupported;
 
             if (rr.axis) |axis_raw| {
                 const rank: usize = a.shape.len;
@@ -811,58 +806,6 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             });
         },
 
-        .LSTMCell => |lc| {
-            const x = try getValue(graph, node.inputs[0]);
-            const h_prev = try getValue(graph, node.inputs[1]);
-            const c_prev = try getValue(graph, node.inputs[2]);
-            const w_ih = try getValue(graph, node.inputs[3]);
-            const w_hh = try getValue(graph, node.inputs[4]);
-
-            try require(x.dtype != null and x.shape.len != 0);
-            try require(h_prev.dtype != null and h_prev.shape.len != 0);
-            try require(c_prev.dtype != null and c_prev.shape.len != 0);
-            try require(w_ih.dtype != null and w_ih.shape.len != 0);
-            try require(w_hh.dtype != null and w_hh.shape.len != 0);
-
-            // v0: fused LSTM is scalar-only (f32/f16) and non-quantized.
-            if (x.dtype.?.info().is_quantized) return InferError.Unsupported;
-            if (x.dtype.? != .f32 and x.dtype.? != .f16) return InferError.Unsupported;
-            if (h_prev.dtype.? != x.dtype.? or c_prev.dtype.? != x.dtype.? or w_ih.dtype.? != x.dtype.? or w_hh.dtype.? != x.dtype.?) return InferError.DTypeMismatch;
-
-            if (x.shape.len != 2 or h_prev.shape.len != 2 or c_prev.shape.len != 2) return InferError.RankMismatch;
-            if (w_ih.shape.len != 2 or w_hh.shape.len != 2) return InferError.RankMismatch;
-
-            const batch: usize = x.shape[0];
-            const input_size: usize = x.shape[1];
-            const hidden: usize = h_prev.shape[1];
-            if (batch == 0 or input_size == 0 or hidden == 0) return InferError.InvalidGraph;
-            if (h_prev.shape[0] != batch or c_prev.shape[0] != batch) return InferError.ShapeMismatch;
-            if (c_prev.shape[1] != hidden) return InferError.ShapeMismatch;
-
-            const gate_dim: usize = std.math.mul(usize, hidden, 4) catch return InferError.InvalidGraph;
-            if (w_ih.shape[0] != input_size or w_ih.shape[1] != gate_dim) return InferError.ShapeMismatch;
-            if (w_hh.shape[0] != hidden or w_hh.shape[1] != gate_dim) return InferError.ShapeMismatch;
-
-            if (lc.has_bias) {
-                const b_ih = try getValue(graph, node.inputs[5]);
-                const b_hh = try getValue(graph, node.inputs[6]);
-                try require(b_ih.dtype != null and b_ih.shape.len != 0);
-                try require(b_hh.dtype != null and b_hh.shape.len != 0);
-                if (b_ih.dtype.? != x.dtype.? or b_hh.dtype.? != x.dtype.?) return InferError.DTypeMismatch;
-                if (b_ih.shape.len != 1 or b_hh.shape.len != 1) return InferError.RankMismatch;
-                if (b_ih.shape[0] != gate_dim or b_hh.shape[0] != gate_dim) return InferError.ShapeMismatch;
-            }
-
-            const out_hidden2: usize = std.math.mul(usize, hidden, 2) catch return InferError.InvalidGraph;
-            const out_shape: []usize = graph.arenaAlloc().alloc(usize, 2) catch return InferError.InvalidGraph;
-            out_shape[0] = batch;
-            out_shape[1] = out_hidden2;
-            var sym_buf: [8]?usize = undefined;
-            try setInferred(graph, node.output, x.dtype.?, out_shape, .{
-                .mapped = .{ .of = node.inputs[0], .map = mapLeading(&sym_buf, 2, 1) },
-            });
-        },
-
         .Copy => {
             const a = try getValue(graph, node.inputs[0]);
             try require(a.dtype != null and a.shape.len != 0);
@@ -962,12 +905,38 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             });
         },
 
-        .ViewTranspose2D => {
+        .ViewPermute => |pm| {
             const a = try getValue(graph, node.inputs[0]);
-            try require(a.dtype != null and a.shape.len == 2);
-            const swapped: [2]?usize = .{ 1, 0 };
-            try setInferred(graph, node.output, a.dtype.?, &[_]usize{ a.shape[1], a.shape[0] }, .{
-                .mapped = .{ .of = node.inputs[0], .map = &swapped },
+            try require(a.dtype != null);
+            if (pm.perm.len != a.shape.len or a.shape.len > MAX_RANK) return InferError.ShapeMismatch;
+            var shape: [MAX_RANK]usize = undefined;
+            var map: [MAX_RANK]?usize = undefined;
+            var seen: [MAX_RANK]bool = @splat(false);
+            for (pm.perm, 0..) |p, i| {
+                if (p >= a.shape.len or seen[p]) return InferError.InvalidGraph;
+                seen[p] = true;
+                shape[i] = a.shape[p];
+                map[i] = p;
+            }
+            try setInferred(graph, node.output, a.dtype.?, shape[0..a.shape.len], .{
+                .mapped = .{ .of = node.inputs[0], .map = map[0..a.shape.len] },
+            });
+        },
+
+        .Pad => |pd| {
+            const a = try getValue(graph, node.inputs[0]);
+            try require(a.dtype != null);
+            if (pd.before.len != a.shape.len or pd.after.len != a.shape.len or a.shape.len > MAX_RANK) return InferError.ShapeMismatch;
+            var shape: [MAX_RANK]usize = undefined;
+            var map: [MAX_RANK]?usize = undefined;
+            for (a.shape, pd.before, pd.after, 0..) |d, b, e, i| {
+                // A reflection mirrors the axis once, so it needs more than it adds.
+                if (pd.mode == .reflect and (b >= d or e >= d)) return InferError.ShapeMismatch;
+                shape[i] = d + b + e;
+                map[i] = if (b + e == 0) i else null;
+            }
+            try setInferred(graph, node.output, a.dtype.?, shape[0..a.shape.len], .{
+                .mapped = .{ .of = node.inputs[0], .map = map[0..a.shape.len] },
             });
         },
 
@@ -1096,13 +1065,10 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             try require(x.dtype != null);
             if (x.dtype.?.info().is_quantized) return InferError.Unsupported;
             if (ct.to_dtype.info().is_quantized) return InferError.Unsupported;
-            // Supported: f16<->f32 and f32<->i32 (the latter for decode indices/counters).
-            const ok: bool = (x.dtype.? == .f16 and ct.to_dtype == .f32) or
-                (x.dtype.? == .f32 and ct.to_dtype == .f16) or
-                (x.dtype.? == .f32 and ct.to_dtype == .i32) or
-                (x.dtype.? == .i32 and ct.to_dtype == .f32) or
-                (x.dtype.? == ct.to_dtype);
-            if (!ok) return InferError.Unsupported;
+            // Any pair of f32, f16 and i32.
+            const scalar = [_]DType{ .f32, .f16, .i32 };
+            if (std.mem.indexOfScalar(DType, &scalar, x.dtype.?) == null or
+                std.mem.indexOfScalar(DType, &scalar, ct.to_dtype) == null) return InferError.Unsupported;
             try setInferred(graph, node.output, ct.to_dtype, x.shape, .{ .like = node.inputs[0] });
         },
 

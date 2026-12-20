@@ -183,7 +183,6 @@ pub const KOp = enum {
     conv1d,
     conv1d_dw,
     conv2d,
-    lstm,
     rfft,
     stft,
 };
@@ -248,9 +247,6 @@ pub const KA = struct {
     pub const C2_HW = 128;
     pub const C2_CI = 32;
     pub const C2_CO = 64; // conv2d 3x3 stride 2
-    pub const LS_B = 64;
-    pub const LS_I = 1024;
-    pub const LS_H = 1024; // lstm
     pub const FF_ROWS = 512;
     pub const FF_N = 1024; // rfft
     pub const ST_B = 4;
@@ -331,11 +327,6 @@ pub fn kInfo(op: KOp) KInfo {
             .out_elems = (KA.C2_HW / 2) * (KA.C2_HW / 2) * KA.C2_CO,
             .flops = 2.0 * @as(f64, (KA.C2_HW / 2) * (KA.C2_HW / 2)) * @as(f64, KA.C2_CO) * 9.0 * @as(f64, KA.C2_CI),
         },
-        .lstm => .{
-            .label = "lstm_cell",
-            .out_elems = KA.LS_B * 2 * KA.LS_H,
-            .flops = 2.0 * @as(f64, KA.LS_B) * 4.0 * @as(f64, KA.LS_H) * @as(f64, KA.LS_I + KA.LS_H),
-        },
         // FFT/STFT are O(n log n) on both backends now; the old naive-DFT FLOP
         // count would wildly overstate throughput, so report memory traffic
         // (input read once + one-sided spectrum written) as GB/s instead.
@@ -396,7 +387,7 @@ pub fn buildK(alloc: std.mem.Allocator, mgr: *StorageManager, op: KOp, target: a
         },
         .transpose => blk: {
             const x = try inputF32(alloc, &g, mgr, &.{ KA.TR, KA.TR }, 12);
-            break :blk try g.addViewTranspose2D(x);
+            break :blk try g.addViewPermute(x, &.{ 1, 0 });
         },
         .slice => blk: {
             const x = try inputF32(alloc, &g, mgr, &.{ KA.SL_SRC, KA.SL_SRC }, 13);
@@ -503,16 +494,6 @@ pub fn buildK(alloc: std.mem.Allocator, mgr: *StorageManager, op: KOp, target: a
             const w = try inputF32(alloc, &g, mgr, &.{ 3, 3, KA.C2_CI, KA.C2_CO }, 37);
             const b = try inputF32(alloc, &g, mgr, &.{KA.C2_CO}, 38);
             break :blk try g.addConv2D(x, w, b, 2, 2, 1, 1, 1, 0, 1, 0, 1);
-        },
-        .lstm => blk: {
-            const x = try inputF32(alloc, &g, mgr, &.{ KA.LS_B, KA.LS_I }, 39);
-            const h = try inputF32(alloc, &g, mgr, &.{ KA.LS_B, KA.LS_H }, 40);
-            const cc = try inputF32(alloc, &g, mgr, &.{ KA.LS_B, KA.LS_H }, 41);
-            const w_ih = try inputF32(alloc, &g, mgr, &.{ KA.LS_I, 4 * KA.LS_H }, 42);
-            const w_hh = try inputF32(alloc, &g, mgr, &.{ KA.LS_H, 4 * KA.LS_H }, 43);
-            const b_ih = try inputF32(alloc, &g, mgr, &.{4 * KA.LS_H}, 44);
-            const b_hh = try inputF32(alloc, &g, mgr, &.{4 * KA.LS_H}, 45);
-            break :blk try g.addLSTMCell(x, h, cc, w_ih, w_hh, b_ih, b_hh);
         },
         .rfft => blk: {
             const x = try inputF32(alloc, &g, mgr, &.{ KA.FF_ROWS, KA.FF_N }, 46);

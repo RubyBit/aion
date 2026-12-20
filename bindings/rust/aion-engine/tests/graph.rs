@@ -2,7 +2,7 @@
 
 mod common;
 
-use aion_engine::graph::{Builder, Dim, Role, Weight};
+use aion_engine::graph::{Builder, Dim, PadMode, Role, Weight};
 use aion_engine::{CacheCapacity, Context, DType, Device, Input, LoadOptions, Model, Status};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +47,71 @@ fn a_graph_runs_and_knows_its_shapes_while_built() {
     let want: Vec<f32> = [0.0f32, 1.0, 2.0, 12.0, 14.0, 16.0].iter().map(|y| (2.0 - y) * 0.5 - y).collect();
     assert_eq!(shape, [3, 2]);
     close(&got, &want, 1e-6);
+}
+
+#[test]
+fn comparisons_select_and_the_math_ops_run_on_floats() {
+    let ctx = ctx();
+    let b = Builder::new(&ctx).unwrap();
+    let a = b.input("a", DType::F32, &[2, 3]);
+    let c = b.input("c", DType::F32, &[3]);
+    let less = a.less(c);
+    b.output("max", a.maximum(c));
+    b.output("min", a.minimum(c));
+    b.output("select", less.select(a, c));
+    b.output("less", less.cast(DType::F32));
+    b.output("math", a.abs().exp().sin() + a.cos());
+    b.output("rounded", a.cast(DType::I32).cast(DType::F32));
+    let model = b.compile(Device::Cpu).unwrap();
+
+    let av = [[-1.5f32, 2.0, 3.0], [4.0, -5.0, 0.5]];
+    let cv = [0.0f32, 2.0, -3.0];
+    let mut s = model.session().unwrap();
+    s.run(&[("a", Input::array(&av)), ("c", Input::array(&cv))]).unwrap();
+    let read = |name: &str| s.output(name).unwrap().to_vec::<f32>().unwrap();
+    let flat: Vec<f32> = av.iter().flatten().copied().collect();
+    let each =
+        |f: &dyn Fn(f32, f32) -> f32| -> Vec<f32> { flat.iter().enumerate().map(|(i, &x)| f(x, cv[i % 3])).collect() };
+    assert_eq!(read("max"), each(&|x, y| x.max(y)));
+    assert_eq!(read("min"), each(&|x, y| x.min(y)));
+    assert_eq!(read("select"), each(&|x, y| if x < y { x } else { y }));
+    assert_eq!(read("less"), each(&|x, y| if x < y { 1.0 } else { 0.0 }));
+    close(&read("math"), &flat.iter().map(|x| x.abs().exp().sin() + x.cos()).collect::<Vec<_>>(), 1e-5);
+    // Half away from zero.
+    assert_eq!(read("rounded"), flat.iter().map(|x| x.round()).collect::<Vec<_>>());
+}
+
+#[test]
+fn permute_and_pad_move_elements_as_numpy_does() {
+    let ctx = ctx();
+    let b = Builder::new(&ctx).unwrap();
+    let x = b.input("x", DType::F32, &[2, 3]);
+    b.output("t", x.permute(&[1, 0]));
+    b.output("swapped", x.transpose(-1, 0));
+    b.output("zero", x.pad(&[1, 0], &[0, 2], PadMode::Zero));
+    b.output("reflect", x.pad(&[0, 2], &[1, 1], PadMode::Reflect));
+    let model = b.compile(Device::Cpu).unwrap();
+
+    let xs = [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]];
+    let mut s = model.session().unwrap();
+    s.run(&[("x", Input::array(&xs))]).unwrap();
+    let read = |name: &str| {
+        let t = s.output(name).unwrap();
+        (t.shape().to_vec(), t.to_vec::<f32>().unwrap())
+    };
+    assert_eq!(read("t"), (vec![3, 2], vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]));
+    assert_eq!(read("swapped"), read("t"));
+    #[rustfmt::skip]
+    let zero = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 4.0, 5.0, 6.0, 0.0, 0.0];
+    assert_eq!(read("zero"), (vec![3, 5], zero));
+    // np.pad(x, ((0, 1), (2, 1)), mode="reflect")
+    #[rustfmt::skip]
+    let reflect = vec![
+        3.0, 2.0, 1.0, 2.0, 3.0, 2.0,
+        6.0, 5.0, 4.0, 5.0, 6.0, 5.0,
+        3.0, 2.0, 1.0, 2.0, 3.0, 2.0,
+    ];
+    assert_eq!(read("reflect"), (vec![3, 6], reflect));
 }
 
 #[test]

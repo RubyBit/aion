@@ -46,6 +46,8 @@ from ._ffi.authoring import (
     ReshapeAttrs,
     Rope1DAttrs,
     SliceAttrs,
+    PermuteAttrs,
+    PadAttrs,
     StftAttrs,
     UnaryAttrs,
     ValueId,
@@ -166,6 +168,18 @@ class TensorRef:
     def tanh(self) -> "TensorRef":
         return self._b.unary("tanh", self)
 
+    def exp(self) -> "TensorRef":
+        return self._b.unary("exp", self)
+
+    def abs(self) -> "TensorRef":
+        return self._b.unary("abs", self)
+
+    def sin(self) -> "TensorRef":
+        return self._b.unary("sin", self)
+
+    def cos(self) -> "TensorRef":
+        return self._b.unary("cos", self)
+
     def softmax(self, axis: int = -1) -> "TensorRef":
         return self._b.softmax(self, axis)
 
@@ -174,13 +188,16 @@ class TensorRef:
         # a symbolic axis survives the fluent form too.
         return self._b.reshape(self, shape)
 
-    def transpose2d(self) -> "TensorRef":
-        return self._b.transpose2d(self)
+    def permute(self, *perm: int) -> "TensorRef":
+        return self._b.permute(self, perm)
+
+    def transpose(self, dim0: int, dim1: int) -> "TensorRef":
+        return self._b.transpose(self, dim0, dim1)
 
     @property
     def T(self) -> "TensorRef":
-        """`transpose2d`, as NumPy spells it: `x @ w.T` over a `[out, in]` weight."""
-        return self._b.transpose2d(self)
+        """The axes reversed, as NumPy's: `x @ w.T` over a `[out, in]` weight."""
+        return self._b.permute(self, tuple(reversed(range(self.ndim))))
 
     def cast(self, dtype: DTypeLike) -> "TensorRef":
         return self._b.cast(self, dtype)
@@ -535,6 +552,18 @@ class Builder:
     def div(self, a: TensorRef, b: TensorRef) -> TensorRef:
         return self._elemwise(AionBinaryOp.AION_BINARY_DIV, a, b)
 
+    def maximum(self, a: TensorRef, b: TensorRef) -> TensorRef:
+        """The larger of `a` and `b`, element by element; operands broadcast."""
+        return self._elemwise(AionBinaryOp.AION_BINARY_MAX, a, b)
+
+    def minimum(self, a: TensorRef, b: TensorRef) -> TensorRef:
+        """The smaller of `a` and `b`, element by element; operands broadcast."""
+        return self._elemwise(AionBinaryOp.AION_BINARY_MIN, a, b)
+
+    def where(self, cond: TensorRef, a: TensorRef, b: TensorRef) -> TensorRef:
+        """`a` where `cond` (int32) is nonzero, else `b`; all three broadcast."""
+        return self._emit(AionOp.AION_OP_WHERE, (cond, a, b))
+
     _UNARY = {
         "relu": AionUnaryOp.AION_UNARY_RELU,
         "gelu": AionUnaryOp.AION_UNARY_GELU,
@@ -543,6 +572,10 @@ class Builder:
         "tanh": AionUnaryOp.AION_UNARY_TANH,
         "sqrt": AionUnaryOp.AION_UNARY_SQRT,
         "log": AionUnaryOp.AION_UNARY_LOG,
+        "exp": AionUnaryOp.AION_UNARY_EXP,
+        "abs": AionUnaryOp.AION_UNARY_ABS,
+        "sin": AionUnaryOp.AION_UNARY_SIN,
+        "cos": AionUnaryOp.AION_UNARY_COS,
     }
 
     def unary(self, op: str, a: TensorRef) -> TensorRef:
@@ -638,8 +671,27 @@ class Builder:
             ReshapeAttrs(self._resolve_view_dims(shape)),
         )
 
-    def transpose2d(self, a: TensorRef) -> TensorRef:
-        return self._emit(AionOp.AION_OP_TRANSPOSE2D, (a,))
+    def permute(self, a: TensorRef, perm: Sequence[int]) -> TensorRef:
+        """Output axis `i` is `a`'s axis `perm[i]`."""
+        return self._emit(AionOp.AION_OP_PERMUTE, (a,), PermuteAttrs(tuple(int(p) for p in perm)))
+
+    def transpose(self, a: TensorRef, dim0: int, dim1: int) -> TensorRef:
+        """`a` with axes `dim0` and `dim1` swapped (negative counts from the end), as
+        PyTorch's: the `permute` that does it."""
+        rank = a.ndim
+        if not (-rank <= dim0 < rank and -rank <= dim1 < rank):
+            raise ValueError(f"transpose axes ({dim0}, {dim1}) are out of range for rank {rank}")
+        perm = list(range(rank))
+        perm[dim0], perm[dim1] = perm[dim1], perm[dim0]
+        return self.permute(a, perm)
+
+    def pad(self, a: TensorRef, before: Sequence[int], after: Sequence[int], mode: str = "zero") -> TensorRef:
+        """`a` grown by `before[i]` and `after[i]` elements along axis `i`: zeros, or
+        `"reflect"`ed at the edge as NumPy's and PyTorch's (each below the axis size)."""
+        if mode not in _PAD_MODES:
+            raise ValueError(f"pad mode must be one of {sorted(_PAD_MODES)}, not {mode!r}")
+        return self._emit(AionOp.AION_OP_PAD, (a,), PadAttrs(
+            tuple(int(x) for x in before), tuple(int(x) for x in after), int(_PAD_MODES[mode])))
 
     def cast(self, a: TensorRef, dtype: DTypeLike) -> TensorRef:
         dt = _as_dtype(dtype)
@@ -668,12 +720,19 @@ class Builder:
         )
         return TensorRef(self, values), TensorRef(self, indices)
 
-    def reduce(self, op: str, a: TensorRef, axis: Optional[int] = None) -> TensorRef:
-        r = AionReduceOp.AION_REDUCE_SUM if op == "sum" else AionReduceOp.AION_REDUCE_MEAN
+    _REDUCE = {
+        "sum": AionReduceOp.AION_REDUCE_SUM,
+        "mean": AionReduceOp.AION_REDUCE_MEAN,
+        "max": AionReduceOp.AION_REDUCE_MAX,
+        "min": AionReduceOp.AION_REDUCE_MIN,
+    }
 
-        return self._emit(
-            AionOp.AION_OP_REDUCE, (a,), ReduceAttrs(int(r), axis)
-        )
+    def reduce(self, op: str, a: TensorRef, axis: Optional[int] = None) -> TensorRef:
+        """`op` ("sum", "mean", "max" or "min") over `axis`, or over every element."""
+        r = self._REDUCE.get(op)
+        if r is None:
+            raise ValueError(f"reduce op must be one of {sorted(self._REDUCE)}, not {op!r}")
+        return self._emit(AionOp.AION_OP_REDUCE, (a,), ReduceAttrs(int(r), axis))
 
     # --- comparisons (i32 {0,1} output) -----------------------------------
     _COMPARE = {
@@ -686,7 +745,8 @@ class Builder:
     }
 
     def compare(self, op: str, a: TensorRef, b: TensorRef) -> TensorRef:
-        """Elementwise comparison (`eq/ne/lt/gt/le/ge`) producing i32 {0,1}."""
+        """Elementwise comparison (`eq/ne/lt/gt/le/ge`) of two float or two int32
+        values, producing int32 1 or 0."""
         return self._elemwise(self._COMPARE[op], a, b)
 
     # --- convolutions -----------------------------------------------------
@@ -831,16 +891,6 @@ class Builder:
         )
 
     # --- recurrent / indexed / misc ---------------------------------------
-    def lstm_cell(self, x: TensorRef, h: TensorRef, c: TensorRef, w_ih: TensorRef, w_hh: TensorRef,
-                  b_ih: Optional[TensorRef] = None, b_hh: Optional[TensorRef] = None) -> TensorRef:
-        """One LSTM step -> `[batch, 2*hidden]` = (h_t | c_t). Biases are both-or-neither."""
-        if (b_ih is None) != (b_hh is None):
-            raise ValueError("lstm_cell requires both b_ih and b_hh or neither")
-        inputs: list[TensorRef] = [x, h, c, w_ih, w_hh]
-        if b_ih is not None and b_hh is not None:
-            inputs.extend((b_ih, b_hh))
-        return self._emit(AionOp.AION_OP_LSTM_CELL, inputs)
-
     def sequence_append(self, cache: TensorRef, new_kv: TensorRef, end_index: TensorRef) -> TensorRef:
         return self._emit(AionOp.AION_OP_SEQUENCE_APPEND, (cache, new_kv, end_index))
 

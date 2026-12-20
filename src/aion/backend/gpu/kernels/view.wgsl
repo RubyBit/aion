@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //
-// Strided gather for view materializations: each dst element pulls from
-//   src[p.base + sum_d coord_d * p.sstride_d]
-// where coord decodes the flat dst index against the packed dst shape. One
-// parameterization covers Transpose2DScalar (base 0, strides [1, m]) and
-// SliceNDScalar (base = flat offset of `starts`, strides = src row-major).
-//
-// Elements are moved as u32 words — dtype-agnostic for any 4-byte scalar
-// (f32 / i32). Rank <= 8; shape/stride arrays ride in the uniform as two
-// vec4<u32> (uniform arrays need 16-byte stride).
+// Contiguous copies for concat and small activation copies. Elements are moved
+// as u32 words, dtype-agnostic for any 4-byte scalar (f32 / i32). Views (slices,
+// permutations, padding) are generated kernels: exec/view_ops.zig.
 
 @group(0) @binding(0) var<storage, read>       x: array<u32>;
 @group(0) @binding(1) var<storage, read_write> o: array<u32>;
@@ -39,23 +33,5 @@ fn strided_copy_u32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
         let r = idx / run_len;
         let off = idx % run_len;
         o[p.base + r * run_stride + off] = x[p.src_base + idx];
-    }
-}
-
-@compute @workgroup_size(64)
-fn gather_nd_u32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let stride = nwg.x * WG;
-    for (var idx = gid.x; idx < p.total; idx += stride) {
-        var rem = idx;
-        var src = p.base;
-        var d = p.rank;
-        while (d > 0u) {
-            d -= 1u;
-            let dim = p.dshape[d / 4u][d % 4u];
-            let coord = rem % dim;
-            rem = rem / dim;
-            src += coord * p.sstride[d / 4u][d % 4u];
-        }
-        o[idx] = x[src];
     }
 }

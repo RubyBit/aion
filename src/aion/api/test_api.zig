@@ -178,6 +178,31 @@ test "api: copy moves every element of a rank-4 tensor" {
     try std.testing.expectEqualSlices(f32, &vals, &got);
 }
 
+test "api: transpose swaps two axes, negative ones counted from the end" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+
+    var vals: [2 * 3 * 4]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @floatFromInt(i);
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const x = try bld.param(try ctx.fromF32(&[_]usize{ 2, 3, 4 }, &vals));
+    const t = try bld.transpose(x, -1, 0);
+    try std.testing.expectEqualSlices(usize, &.{ 4, 3, 2 }, bld.knownShape(t).?);
+    try std.testing.expectError(error.InvalidArgument, bld.transpose(x, 3, 0));
+    var model = try ctx.compile(&bld, &[_]api.TensorRef{t}, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+
+    var got: [2 * 3 * 4]f32 = undefined;
+    try (try session.runOutputTensor(&.{}, 0)).read(&got);
+    for (0..4) |i| for (0..3) |j| for (0..2) |k| {
+        try std.testing.expectEqual(vals[(k * 3 + j) * 4 + i], got[(i * 3 + j) * 2 + k]);
+    };
+}
+
 test "api: build+compile+run (matmul/broadcast/relu/copy/reduce)" {
     const allocator: std.mem.Allocator = std.testing.allocator;
 
@@ -4613,7 +4638,7 @@ test "api: a quantized weight blocks along the axis its reader contracts over" {
                 try bld.paramNamed(try ctx.fromF32(&shape, &w_vals), "w", .{ .quantize = .q8_0 });
             const y = switch (case) {
                 .matmul => try bld.matmul(try bld.param(x), w, 1.0),
-                .transposed => try bld.matmul(try bld.param(x), try bld.transpose2d(w), 1.0),
+                .transposed => try bld.matmul(try bld.param(x), try bld.permute(w, &.{ 1, 0 }), 1.0),
                 .gather => try bld.sliceLastDim(try bld.gather(w, try bld.param(idx), 0, 0), 0, 8),
             };
             var model = try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
@@ -4648,7 +4673,7 @@ test "api: a tensor's data goes when its last holder lets go" {
     const w = try ctx.fromF32(&[_]usize{ 8, 64 }, &w_vals);
     const x = try ctx.fromF32(&[_]usize{ 1, 64 }, &vals);
     var bld = api.Builder.init(&ctx);
-    const y = try bld.matmul(try bld.name(try bld.input(.f32, &[_]usize{ 1, 64 }), "x"), try bld.transpose2d(try bld.param(w)), 1.0);
+    const y = try bld.matmul(try bld.name(try bld.input(.f32, &[_]usize{ 1, 64 }), "x"), try bld.permute(try bld.param(w), &.{ 1, 0 }), 1.0);
     w.release();
     try std.testing.expect(try ctx.store.tensorHasBacking(w.id));
     var model = try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
@@ -4687,7 +4712,7 @@ test "api: a quantized weight's released f32 source goes once it is quantized" {
     const w = try bld.paramNamed(src, "w", .{ .quantize = .q8_0 });
     src.release();
     try std.testing.expect(try ctx.store.tensorHasBacking(src.id));
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.permute(w, &.{ 1, 0 }), 1.0);
     try std.testing.expect(!try ctx.store.tensorHasBacking(src.id));
 }
 
@@ -4762,7 +4787,7 @@ test "api: an exported package reads its weights from the store as it writes the
     defer bld.deinit();
     const x = try bld.name(try bld.input(.f32, &[_]usize{ 1, 64 }), "x");
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 8, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
-    const y = try bld.matmul(x, try bld.transpose2d(w), 1.0);
+    const y = try bld.matmul(x, try bld.permute(w, &.{ 1, 0 }), 1.0);
     const outputs = [_]api.NamedTensorRef{.{ .name = "y", .tensor = y }};
 
     var pkg = try package_export.buildPackage(allocator, &ctx.store, &bld, &outputs, .{});
@@ -4804,7 +4829,7 @@ test "api: a quantized weight is bound when its first reader is added" {
     defer bld.deinit();
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 8, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
     try std.testing.expect(bld.innerGraph().values.items[@intCast(w.value)].external == null);
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.permute(w, &.{ 1, 0 }), 1.0);
     const ext = bld.innerGraph().values.items[@intCast(w.value)].external orelse return error.TestExpectedBound;
     try std.testing.expectEqual(@as(u8, 1), (try ctx.store.getConst(@intCast(ext))).quant_axis);
 }
@@ -4832,7 +4857,7 @@ test "api: a weight bound from a bf16 host view quantizes like its values" {
     const w = try bld.paramView(.q8_0, view, "w", null);
     // Nothing is read yet: no stored tensor exists until an op fixes the axis.
     try std.testing.expect(bld.innerGraph().values.items[@intCast(w.value)].external == null);
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.permute(w, &.{ 1, 0 }), 1.0);
 
     const ext = bld.innerGraph().values.items[@intCast(w.value)].external.?;
     const got = try allocator.alloc(u8, 8 * 64 / 32 * 34);
@@ -4859,7 +4884,7 @@ test "api: a quantized weight read along two axes is rejected" {
     const xr = try bld.param(x);
     _ = try bld.matmul(xr, w, 1.0);
     // The first reader fixed the axis, so the second fails where it is added.
-    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0));
+    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.permute(w, &.{ 1, 0 }), 1.0));
 }
 
 // A compiled program holds the tensor its weight was quantized into, so a reader
@@ -4883,7 +4908,7 @@ test "api: a quantized weight read along a second axis after a compile is reject
     var first_session = try first.createSession();
     defer first_session.deinit();
 
-    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0));
+    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.permute(w, &.{ 1, 0 }), 1.0));
 }
 
 // With no reader to decide, a weight takes the matmul-B axis; a reader that needs
@@ -4902,7 +4927,7 @@ test "api: a quantized weight keeps the axis a compile defaulted it to" {
     var first_session = try first.createSession();
     defer first_session.deinit();
     const xr = try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals));
-    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0));
+    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.permute(w, &.{ 1, 0 }), 1.0));
 }
 
 // The name is qualified where the weight is declared, as `paramNamed` does, so a
@@ -4919,7 +4944,7 @@ test "api: a quantized weight keeps the scope it was declared in" {
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 4, 32 }, &w_vals), "weight", .{ .quantize = .q8_0 });
     bld.endScope(scope);
     const head = try bld.beginScope("head");
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 32 }, w_vals[0..32])), try bld.transpose2d(w), 1.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 32 }, w_vals[0..32])), try bld.permute(w, &.{ 1, 0 }), 1.0);
     bld.endScope(head);
     try std.testing.expectEqualStrings("embed/weight", bld.valueName(w).?);
 }
@@ -4938,7 +4963,7 @@ test "api: a quantized weight's f32 source stays the caller's" {
     var bld = api.Builder.init(&ctx);
     defer bld.deinit();
     const w = try bld.paramNamed(src, "w", .{ .quantize = .q8_0 });
-    const y = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
+    const y = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.permute(w, &.{ 1, 0 }), 1.0);
     var model = try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
     defer model.deinit();
     var session = try model.createSession();
@@ -5146,7 +5171,7 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
         try bld.reduceAxis(.sum, x, 2),
         try bld.reduceAxis(.mean, x, 1),
         try bld.reduce(.mean, x),
-        try bld.transpose2d(m),
+        try bld.permute(m, &.{ 1, 0 }),
     };
     var model = try ctx.compileOn(.cpu, &bld, &outs, .{});
     defer model.deinit();

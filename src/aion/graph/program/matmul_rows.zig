@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //! Which matmuls contract against B's rows: those over a transposed B.
 //!
-//! A model says `a @ bᵀ` as `MatMul(a, ViewTranspose2D(b))`, and that is all the
+//! A model says `a @ bᵀ` as `MatMul(a, transpose2d(b))`, and that is all the
 //! graph (and a package) ever holds. Lowering is where it becomes the NT step,
 //! reading `b` as it is stored. That is lowering's to decide, not an optional
 //! pass's: a quantized `b` has no transposed form, since its blocks run along K,
@@ -35,7 +35,7 @@ pub fn transposeSources(gpa: std.mem.Allocator, g: *const Graph) Error!Sources {
 
 fn noteTransposes(gpa: std.mem.Allocator, sources: *Sources, nodes: []const Node) Error!void {
     for (nodes) |node| {
-        if (node.op != .ViewTranspose2D) continue;
+        if (!node.op.isTranspose2D()) continue;
         try sources.put(gpa, node.output, node.inputs[0]);
     }
 }
@@ -66,7 +66,7 @@ pub const Rows = struct {
 
     /// Whether `node` is a transpose that folds away with its readers.
     pub fn vanishes(self: *const Rows, node: Node) bool {
-        return node.op == .ViewTranspose2D and !self.still_read.contains(node.output);
+        return node.op.isTranspose2D() and !self.still_read.contains(node.output);
     }
 
     fn noteReads(self: *Rows, gpa: std.mem.Allocator, g: *const Graph, nodes: []const Node, outputs: []const ValueId) Error!void {

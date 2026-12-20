@@ -8,23 +8,13 @@
 //
 //   q8_nt_to_f32t : B q8_0 [N, K] (NT)  -> scratch f32 [K, N]  (dequant + transpose)
 //   q8_lanes32x16_to_f32t : B q8_0 [N, K] in `lanes32x16` order -> scratch f32 [K, N]
-//   f16_to_f32    : same-layout f16 -> f32 widen (for f16 GEMM / cast)
 //
 // q8_0 rows are walked in word-aligned BLOCK PAIRS (see matmul_nt_gemv.wgsl for
 // the 17-word layout); the backend requires K % 64 == 0 for the q8_0 path.
 // Grid-stride dispatch (see elementwise.wgsl).
 
-enable f16;
-
 @group(0) @binding(0) var<storage, read>       src: array<u32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<f32>;
-
-// Native f16 views of the same two bindings. `shader-f16` is a required device
-// feature, so a cast addresses ELEMENTS and no longer has to pack pairs into u32
-// words — which is what forced the old even-element-count restriction. An odd
-// element count now casts as-is.
-@group(0) @binding(0) var<storage, read>       src_h: array<f16>;
-@group(0) @binding(1) var<storage, read_write> dst_h: array<f16>;
 @group(0) @binding(2) var<uniform>             p: Params;
 
 // n/k: B rows/cols. src_wpr = u32 words per source row. dst_row = f32
@@ -189,63 +179,4 @@ fn q8_kmajor_to_f32(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_wo
             dst[(kb + 3u) * p.dst_row + n0 + 1u] = q.w;
         }
     }
-}
-
-// One work item = one u32 word = two f16 values widened in place-order.
-@compute @workgroup_size(64)
-fn f16_to_f32(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let step = nwg.x * 64u;
-    for (var i = g.x; i < p.count; i += step) {
-        let v = unpack2x16float(src[i]);
-        dst[i * 2u] = v.x;
-        dst[i * 2u + 1u] = v.y;
-    }
-}
-
-// One work item = one element. Round half AWAY from zero to match the CPU's
-// `@round` (WGSL's builtin round() is half-to-even, which differs at exact
-// .5 values). The i32 result is smuggled through the f32 dst binding.
-@compute @workgroup_size(64)
-fn f32_to_i32(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let step = nwg.x * 64u;
-    for (var i = g.x; i < p.count; i += step) {
-        let v = bitcast<f32>(src[i]);
-        dst[i] = bitcast<f32>(i32(sign(v) * floor(abs(v) + 0.5)));
-    }
-}
-
-// One work item = one element: widen i32 (read via the u32 src binding) to f32.
-@compute @workgroup_size(64)
-fn i32_to_f32(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let step = nwg.x * 64u;
-    for (var i = g.x; i < p.count; i += step) {
-        dst[i] = f32(bitcast<i32>(src[i]));
-    }
-}
-
-// One work item = one OUTPUT u32 word = two f32 values narrowed to f16. The
-// packed word is smuggled through the f32 dst binding via bitcast (WGSL can't
-// bind array<f16> without the shader-f16 extension).
-@compute @workgroup_size(64)
-fn f32_to_f16(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let step = nwg.x * 64u;
-    for (var i = g.x; i < p.count; i += step) {
-        let v = vec2<f32>(bitcast<f32>(src[i * 2u]), bitcast<f32>(src[i * 2u + 1u]));
-        dst[i] = bitcast<f32>(pack2x16float(v));
-    }
-}
-
-// One work item = one ELEMENT (see the f16 bindings above). These supersede the
-// word-pair `f16_to_f32` / `f32_to_f16` entry points, which are kept only for
-// reference; the backend dispatches these.
-@compute @workgroup_size(64)
-fn f16_to_f32_elem(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let step = nwg.x * 64u;
-    for (var i = g.x; i < p.count; i += step) { dst[i] = f32(src_h[i]); }
-}
-
-@compute @workgroup_size(64)
-fn f32_to_f16_elem(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let step = nwg.x * 64u;
-    for (var i = g.x; i < p.count; i += step) { dst_h[i] = f16(bitcast<f32>(src[i])); }
 }

@@ -212,24 +212,6 @@ impl Builder {
         a.concat.axis = axis;
         self.op(Op::AION_OP_CONCAT, values, a)
     }
-
-    /// One LSTM step: `[batch, 2 * hidden]`, `h` then `c`. The biases come as a
-    /// pair or not at all.
-    #[allow(clippy::too_many_arguments)]
-    pub fn lstm_cell<'b>(
-        &'b self,
-        x: Value<'b>,
-        h: Value<'b>,
-        c: Value<'b>,
-        w_ih: Value<'b>,
-        w_hh: Value<'b>,
-        bias: Option<(Value<'b>, Value<'b>)>,
-    ) -> Value<'b> {
-        match bias {
-            Some((b_ih, b_hh)) => self.op(Op::AION_OP_LSTM_CELL, &[x, h, c, w_ih, w_hh, b_ih, b_hh], attr()),
-            None => self.op(Op::AION_OP_LSTM_CELL, &[x, h, c, w_ih, w_hh], attr()),
-        }
-    }
 }
 
 impl<'b> Value<'b> {
@@ -297,8 +279,40 @@ impl<'b> Value<'b> {
         self.unary(Un::AION_UNARY_LOG)
     }
 
-    /// 1 where `self == other`, 0 elsewhere. Comparisons take i32 values and
-    /// give i32; operands broadcast.
+    pub fn exp(self) -> Value<'b> {
+        self.unary(Un::AION_UNARY_EXP)
+    }
+
+    pub fn abs(self) -> Value<'b> {
+        self.unary(Un::AION_UNARY_ABS)
+    }
+
+    pub fn sin(self) -> Value<'b> {
+        self.unary(Un::AION_UNARY_SIN)
+    }
+
+    pub fn cos(self) -> Value<'b> {
+        self.unary(Un::AION_UNARY_COS)
+    }
+
+    /// The larger of `self` and `other`, element by element; operands broadcast.
+    pub fn maximum(self, other: Value<'b>) -> Value<'b> {
+        self.binary(Bin::AION_BINARY_MAX, other)
+    }
+
+    /// The smaller of `self` and `other`, element by element; operands broadcast.
+    pub fn minimum(self, other: Value<'b>) -> Value<'b> {
+        self.binary(Bin::AION_BINARY_MIN, other)
+    }
+
+    /// `on_true` where `self` (i32) is nonzero, else `on_false`; all three
+    /// broadcast. A comparison gives such a condition.
+    pub fn select(self, on_true: Value<'b>, on_false: Value<'b>) -> Value<'b> {
+        self.b.op(Op::AION_OP_WHERE, &[self, on_true, on_false], attr())
+    }
+
+    /// 1 where `self == other`, 0 elsewhere, as i32. Comparisons take two float
+    /// or two i32 values; operands broadcast.
     pub fn equal(self, other: Value<'b>) -> Value<'b> {
         self.binary(Bin::AION_BINARY_EQ, other)
     }
@@ -474,6 +488,24 @@ impl<'b> Value<'b> {
         self.reduce(sys::AionReduceOp::AION_REDUCE_MEAN, None)
     }
 
+    pub fn max(self, axis: i32) -> Value<'b> {
+        self.reduce(sys::AionReduceOp::AION_REDUCE_MAX, Some(axis))
+    }
+
+    /// The largest element.
+    pub fn max_all(self) -> Value<'b> {
+        self.reduce(sys::AionReduceOp::AION_REDUCE_MAX, None)
+    }
+
+    pub fn min(self, axis: i32) -> Value<'b> {
+        self.reduce(sys::AionReduceOp::AION_REDUCE_MIN, Some(axis))
+    }
+
+    /// The smallest element.
+    pub fn min_all(self) -> Value<'b> {
+        self.reduce(sys::AionReduceOp::AION_REDUCE_MIN, None)
+    }
+
     /// The same elements in `shape`. An axis given as a symbol stays dynamic.
     pub fn reshape<D: Into<Dim>>(self, shape: impl IntoIterator<Item = D>) -> Value<'b> {
         let Some(dims) = self.b.view_dims("reshape", shape.into_iter().map(Into::into).collect()) else {
@@ -539,9 +571,47 @@ impl<'b> Value<'b> {
         self.axis_op(Op::AION_OP_UNSQUEEZE, axis)
     }
 
-    /// Swap the two axes of a rank-2 value.
-    pub fn transpose2d(self) -> Value<'b> {
-        self.b.op(Op::AION_OP_TRANSPOSE2D, &[self], attr())
+    /// Output axis `i` is this value's axis `perm[i]`.
+    pub fn permute(self, perm: &[usize]) -> Value<'b> {
+        let mut a = attr();
+        a.permute.perm = perm.as_ptr();
+        a.permute.len = perm.len();
+        self.b.op(Op::AION_OP_PERMUTE, &[self], a)
+    }
+
+    /// Axes `dim0` and `dim1` swapped (negative counts from the end), as PyTorch's:
+    /// the `permute` that does it.
+    pub fn transpose(self, dim0: i32, dim1: i32) -> Value<'b> {
+        let Ok(rank) = self.dims().map(|d| d.len()) else { return self.b.dead() };
+        let index = |axis: i32| {
+            let a = if axis < 0 { axis + rank as i32 } else { axis };
+            (0..rank as i32).contains(&a).then_some(a as usize)
+        };
+        let (Some(d0), Some(d1)) = (index(dim0), index(dim1)) else {
+            self.b.fail(crate::Error::invalid(
+                "transpose",
+                format!("axes ({dim0}, {dim1}) are out of range for rank {rank}"),
+            ));
+            return self.b.dead();
+        };
+        let mut perm: Vec<usize> = (0..rank).collect();
+        perm.swap(d0, d1);
+        self.permute(&perm)
+    }
+
+    /// Grown by `before[i]` and `after[i]` elements along axis `i`: zeros, or
+    /// reflected at the edge as NumPy's and PyTorch's (each below the axis size).
+    pub fn pad(self, before: &[usize], after: &[usize], mode: PadMode) -> Value<'b> {
+        if before.len() != after.len() {
+            self.b.fail(crate::Error::invalid("pad", format!("{} before but {} after", before.len(), after.len())));
+            return self.b.dead();
+        }
+        let mut a = attr();
+        a.pad.before = before.as_ptr();
+        a.pad.after = after.as_ptr();
+        a.pad.len = before.len();
+        a.pad.mode = mode.to_c();
+        self.b.op(Op::AION_OP_PAD, &[self], a)
     }
 
     pub fn cast(self, dtype: DType) -> Value<'b> {

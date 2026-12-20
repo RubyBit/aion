@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //
 //! `Ctx` — the bundle of backend handles an op's exec code needs, passed by value
-//! per `executeProgram`. Lets per-op modules (`exec/simple_ops.zig`, `exec/matmul.zig`)
+//! per `executeProgram`. Lets per-op modules (`exec/copy.zig`, `exec/matmul.zig`)
 //! stay decoupled from `GpuBackend` (no import of `backend.zig`, no circular dep):
 //! the backend builds a `Ctx` from its fields and hands it to each op handler.
 

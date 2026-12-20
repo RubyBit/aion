@@ -40,6 +40,13 @@ path = "bindings/rust/aion-engine-sys/src/lib.rs"
 # see bindings/rust/aion-engine-sys/README.md.
 gpu = []
 
+[build-dependencies]
+# Downloading the prebuilt archive (`AION_ENGINE_SOURCE=download`).
+ureq = "3"
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+
 [dev-dependencies]
 bindgen = { version = "0.73", features = ["prettyplease"] }
 

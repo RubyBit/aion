@@ -1,14 +1,20 @@
 # aion-engine-sys
 
-Raw FFI bindings to [aion](https://github.com/RubyBit/aion)'s C ABI (`include/aion.h`).
-The build compiles aion from the Zig sources in this package and links it statically.
-For a safe API use `aion-engine`.
+Raw FFI bindings to [aion](https://github.com/RubyBit/aion)'s C ABI (`include/aion.h`),
+with aion linked statically. For a safe API use `aion-engine`.
 
-## Requirements
+## Getting aion
 
-Zig, at exactly the version in `build.zig.zon` (`.minimum_zig_version`), on `PATH`
-or named by `AION_ENGINE_ZIG`. The build checks the version and says which one it
-needs.
+By default the build downloads this version's prebuilt archive for the target
+from aion's GitHub release, checks it against the SHA-256 recorded in this
+package when it was published, and links it. Nothing else is needed.
+
+Or it builds aion from the Zig sources in this package
+(`AION_ENGINE_SOURCE = "build"`). That needs zig at exactly the version in
+`build.zig.zon` (`.minimum_zig_version`), on `PATH` or named by `AION_ENGINE_ZIG`;
+the build checks it and says which one it needs. Build from source for a target
+without an archive, or to compile the CPU kernels for one machine
+(`AION_ENGINE_CPU = "native"`).
 
 ## Choices
 
@@ -16,13 +22,16 @@ An application makes these once, in its `.cargo/config.toml`:
 
 ```toml
 [env]
-AION_ENGINE_CPU = "portable"  # or "native"
+AION_ENGINE_SOURCE = "build"  # or "download", the default
+AION_ENGINE_CPU = "native"    # or "portable", the default
 ```
 
 | variable | values | default |
 |---|---|---|
-| `AION_ENGINE_CPU` | `portable`: kernels for every CPU of the target, picked at runtime. `native`: only for the machine running the build | `portable` |
-| `AION_ENGINE_ZIG` | path to zig | `zig` |
+| `AION_ENGINE_SOURCE` | `download`: this version's prebuilt archive. `build`: compile aion from the sources here with zig | `download` |
+| `AION_ENGINE_DOWNLOAD_URL` | the folder holding the archives, for a mirror (they are still checked) | this version's GitHub release |
+| `AION_ENGINE_CPU` | `portable`: kernels for every CPU of the target, picked at runtime. `native`: only for the machine running the build (needs `build`) | `portable` |
+| `AION_ENGINE_ZIG` | path to zig (for `build`) | `zig` |
 
 These are environment variables, not Cargo features, because Cargo merges
 features across a dependency graph and these are the final application's
@@ -30,8 +39,9 @@ decisions.
 
 ## GPU
 
-The `gpu` feature builds the WebGPU backend and links wgpu-native, the prebuilt
-version pinned in `build.zig.zon`, as an ordinary shared library:
+The `gpu` feature links aion's WebGPU backend and wgpu-native, the prebuilt
+version pinned in `build.zig.zon` (in the downloaded archive, or fetched by the
+source build), as an ordinary shared library:
 `libwgpu_native.so`, `libwgpu_native.dylib` or `wgpu_native.dll`. Code using the
 bindings calls `aion_gpu_use_linked()` once before asking for a GPU (`aion-engine`
 does this itself). `aion_gpu_adapters` then lists the GPUs aion can use.
@@ -49,6 +59,8 @@ graphics driver capability in the container (`NVIDIA_DRIVER_CAPABILITIES`
 including `graphics`). Without it there are no adapters.
 
 ## Targets
+
+Every target below has a prebuilt archive.
 
 | target | CPU | GPU |
 |---|---|---|

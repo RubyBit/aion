@@ -4,7 +4,6 @@ const layer = @import("layer.zig");
 const Builder = layer.Builder;
 const TensorRef = layer.TensorRef;
 const Tensor = layer.Tensor;
-const Dim = layer.Dim;
 const Error = layer.Error;
 
 pub const LSTMState = struct {
@@ -12,12 +11,11 @@ pub const LSTMState = struct {
     c: TensorRef,
 };
 
-/// Single-timestep LSTM cell, weights `weight_ih [input, 4h]`, `weight_hh [h, 4h]`
-/// and, both or neither, biases `[4h]`. Inputs are `x [batch, input]` and
-/// `h`, `c [batch, h]`.
+/// Single-timestep LSTM cell, PyTorch's gates (input, forget, cell, output), weights
+/// `weight_ih [input, 4h]`, `weight_hh [h, 4h]` and, both or neither, biases `[4h]`.
+/// Inputs are `x [batch, input]` and `h`, `c [batch, h]`.
 ///
-/// The fused op returns a packed `[batch, 2h]` state; `forward` splits it, so callers
-/// get `h` and `c` rather than re-deriving the offsets.
+/// Built from matmuls and elementwise ops: there is no LSTM op.
 pub const LSTMCell = struct {
     weight_ih: Tensor,
     weight_hh: Tensor,
@@ -43,14 +41,14 @@ pub const LSTMCell = struct {
         const w_hh = try layer.weight(bld, self.weight_hh, "weight_hh", null);
         const b_ih = if (self.bias_ih) |t| try layer.weight(bld, t, "bias_ih", null) else null;
         const b_hh = if (self.bias_hh) |t| try layer.weight(bld, t, "bias_hh", null) else null;
-        const packed_state = try bld.lstmCell(x, h, c, w_ih, w_hh, b_ih, b_hh);
-
-        // As authored, so a free batch axis stays free across the split.
-        const batch = try bld.dimAt(packed_state, 0);
-        const lens = [_]Dim{ batch, .{ .size = hidden } };
-        return .{
-            .h = try layer.slice(bld, packed_state, &.{ 0, 0 }, &lens),
-            .c = try layer.slice(bld, packed_state, &.{ 0, hidden }, &lens),
-        };
+        var gates = try bld.add(try bld.matmul(x, w_ih, 1.0), try bld.matmul(h, w_hh, 1.0));
+        if (b_ih) |bias| gates = try bld.add(gates, bias);
+        if (b_hh) |bias| gates = try bld.add(gates, bias);
+        const i = try bld.unary(.sigmoid, try layer.sliceLast(bld, gates, 0, hidden));
+        const f = try bld.unary(.sigmoid, try layer.sliceLast(bld, gates, hidden, hidden));
+        const g = try bld.unary(.tanh, try layer.sliceLast(bld, gates, 2 * hidden, hidden));
+        const o = try bld.unary(.sigmoid, try layer.sliceLast(bld, gates, 3 * hidden, hidden));
+        const c_t = try bld.add(try bld.mul(f, c), try bld.mul(i, g));
+        return .{ .h = try bld.mul(o, try bld.unary(.tanh, c_t)), .c = c_t };
     }
 };

@@ -1725,7 +1725,7 @@ fn benchMatMulNTRows(allocator: std.mem.Allocator, rnd: std.Random, iters: usize
     const b_in = try g.addInput(.q8_0, &[_]usize{ n, k });
     try g.bindExternal(a_in, @intCast(a_tid));
     try g.bindExternal(b_in, @intCast(b_tid));
-    const out = try g.addMatMul(a_in, try g.addViewTranspose2D(b_in), 1.0, 0.0);
+    const out = try g.addMatMul(a_in, try g.addViewPermute(b_in, &.{ 1, 0 }), 1.0, 0.0);
     try g.setOutputs(&[_]graph_mod.ValueId{out});
 
     var prog = try program_mod.compileGraph(allocator, &g, &sm, .init(.{}, order));
@@ -1847,15 +1847,16 @@ fn nowNs() u64 {
 /// warm on the GPU backend — a fresh session per iteration would re-upload
 /// weights every time and wreck the numbers. CPU sessions are near-free.
 fn benchProgram(iters: usize, be: Backend, sm: *StorageManager, prog: *const program_mod.Program) !u64 {
-    var session = try be.createSession(sm.tensorStore());
+    var session = try be.createSession();
     defer session.deinit();
     return benchLoop(iters, struct {
         session: aion.backend.Session,
+        store: aion.tensor_store.TensorStore,
         prog: *const program_mod.Program,
         fn run(self: @This()) !void {
-            try self.session.execute(self.prog);
+            try self.session.execute(self.prog, self.store);
         }
-    }{ .session = session, .prog = prog });
+    }{ .session = session, .store = sm.tensorStore(), .prog = prog });
 }
 
 fn benchLoop(iters: usize, work_in: anytype) !u64 {

@@ -1,8 +1,11 @@
-# Build and publish the `aion-engine` and `aion-wgpu` wheels to PyPI via Trusted
-# Publishing (OIDC — no stored tokens).
+# Build and publish the `aion-engine` and `aion-wgpu` wheels to PyPI, and the
+# `aion-engine-sys` and `aion-engine` crates to crates.io, via Trusted Publishing
+# (OIDC — no stored tokens).
 #
-#   push tag v*        -> build everything, publish to PyPI
-#   workflow_dispatch  -> choose testpypi (default) or pypi
+#   push tag v*        -> build everything, publish to PyPI and crates.io, and
+#                         attach the crates' prebuilt archives to the GitHub release
+#   workflow_dispatch  -> choose testpypi (default) or pypi; the Rust archives are
+#                         built and checked, nothing Rust is published
 #
 # Two distributions are published, both built natively on each host (no
 # cross-compiling):
@@ -144,3 +147,137 @@ jobs:
           # `aion-wgpu` rarely changes version; skip re-uploading it on
           # aion-engine-only releases rather than failing on a duplicate.
           skip-existing: true
+
+  # The prebuilt archives `aion-engine-sys` downloads, one per Rust target, all
+  # cross-built here with zig through the crate's own build script.
+  rust-archives:
+    name: Rust archives
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Check the versions agree
+        shell: bash
+        run: |
+          zon=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
+          for v in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version'); do
+            [ "$v" = "$zon" ] || { echo "a crate is $v, build.zig.zon is $zon"; exit 1; }
+          done
+          grep -q "aion-engine-sys = { version = \"=$zon\"" bindings/rust/aion-engine/Cargo.toml ||
+            { echo "aion-engine must depend on aion-engine-sys =$zon"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$zon" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $zon"; exit 1
+          fi
+
+      - name: Build the archives
+        run: |
+          targets="aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+                   x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-pc-windows-msvc"
+          rustup target add $targets
+          bindings/rust/aion-engine-sys/tools/archive.sh rust-dist $targets
+          (cd rust-dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-archives
+          path: rust-dist/*
+          if-no-files-found: error
+
+  # Each tested target links its archive the way a user's build does: downloaded
+  # (from a local server here), checked against SHA256SUMS, without zig.
+  rust-verify:
+    name: Rust archive · ${{ matrix.os }}
+    needs: [rust-archives]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-archives
+          path: rust-dist
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Test the downloaded archive, CPU only and GPU
+        shell: bash
+        env:
+          AION_ENGINE_SOURCE: download
+          AION_ENGINE_DOWNLOAD_URL: http://127.0.0.1:8765
+        run: |
+          cat rust-dist/SHA256SUMS >> bindings/rust/aion-engine-sys/checksums.sha256
+          (cd rust-dist && python -m http.server 8765 --bind 127.0.0.1 &)
+          sleep 2
+          cargo test --test link
+          cargo test -p aion-engine --features half,ndarray
+          cargo test --test link --features gpu -- --nocapture
+          cargo test -p aion-engine --features gpu --test gpu -- --nocapture
+
+  github-release:
+    name: GitHub release
+    if: github.event_name == 'push'
+    needs: [rust-verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-archives
+          path: rust-dist
+
+      - name: Attach the archives to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" rust-dist/* --clobber
+
+  # crates.io Trusted Publishing: each crate needs this repository, workflow and
+  # the `crates-io` environment registered as its trusted publisher (possible
+  # only after its first, manual, publish).
+  publish-crates:
+    name: Publish crates to crates.io
+    if: github.event_name == 'push'
+    needs: [github-release]
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      # `cargo publish` builds the packaged crate to check it, from source.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: rust-archives
+          path: rust-dist
+
+      - name: Record the archives' checksums in the package
+        run: cat rust-dist/SHA256SUMS >> bindings/rust/aion-engine-sys/checksums.sha256
+
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          cargo publish -p aion-engine-sys --allow-dirty
+          cargo publish -p aion-engine

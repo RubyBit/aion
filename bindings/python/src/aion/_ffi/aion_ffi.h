@@ -257,6 +257,10 @@ typedef enum AionUnaryOp {
     AION_UNARY_TANH = 4,
     AION_UNARY_SQRT = 5,
     AION_UNARY_LOG = 6,
+    AION_UNARY_EXP = 7,
+    AION_UNARY_ABS = 8,
+    AION_UNARY_SIN = 9,
+    AION_UNARY_COS = 10,
 } AionUnaryOp;
 
 typedef enum AionBinaryOp {
@@ -270,11 +274,15 @@ typedef enum AionBinaryOp {
     AION_BINARY_GT = 7,
     AION_BINARY_LE = 8,
     AION_BINARY_GE = 9,
+    AION_BINARY_MAX = 11,
+    AION_BINARY_MIN = 12,
 } AionBinaryOp;
 
 typedef enum AionReduceOp {
     AION_REDUCE_SUM = 0,
     AION_REDUCE_MEAN = 1,
+    AION_REDUCE_MAX = 2,
+    AION_REDUCE_MIN = 3,
 } AionReduceOp;
 
 typedef enum AionPadMode {
@@ -310,9 +318,9 @@ typedef enum AionOp {
     AION_OP_RESHAPE = 15,
     AION_OP_SQUEEZE = 16,
     AION_OP_UNSQUEEZE = 17,
-    AION_OP_TRANSPOSE2D = 18,
+    AION_OP_PERMUTE = 18,
     AION_OP_SLICE = 19,
-    AION_OP_LSTM_CELL = 20,
+    AION_OP_PAD = 20,
     AION_OP_RFFT = 21,
     AION_OP_STFT = 22,
     AION_OP_CAST = 23,
@@ -322,6 +330,7 @@ typedef enum AionOp {
     AION_OP_DIM = 27,
     AION_OP_IOTA = 28,
     AION_OP_MAXPOOL2D = 29,
+    AION_OP_WHERE = 30,
 } AionOp;
 
 typedef struct AionAttentionWindow {
@@ -358,6 +367,10 @@ typedef union AionOpAttr {
     struct { AionDType to_dtype; } cast;
     struct { int32_t axis; } argmax;
     struct { int32_t axis; size_t batch_dims; } gather;
+    // Output axis i is input axis perm[i]; len is the rank.
+    struct { const size_t* perm; size_t len; } permute;
+    // Axis i grows by before[i] and after[i]; REFLECT needs both below the axis size.
+    struct { const size_t* before; const size_t* after; size_t len; AionPadMode mode; } pad;
 } AionOpAttr;
 
 typedef struct AionOpSpec {

@@ -17,8 +17,9 @@ const conv2d_registry = @import("registry/conv2d_registry.zig");
 const fft_registry = @import("registry/fft_registry.zig");
 const fft_kernels = @import("kernels/fft.zig");
 const exec_utils = @import("exec/utils.zig");
-const exec_elemwise = @import("exec/elementwise.zig");
-const exec_unary = @import("exec/unary.zig");
+const exec_map = @import("exec/map.zig");
+const exec_reduce = @import("exec/reduce.zig");
+const exec_view = @import("exec/view.zig");
 const exec_matmul = @import("exec/matmul.zig");
 const exec_softmax = @import("exec/softmax.zig");
 const exec_conv = @import("exec/conv.zig");
@@ -28,13 +29,11 @@ const exec_relpos_mha = @import("exec/relpos_mha.zig");
 const exec_argmax = @import("exec/argmax.zig");
 const exec_scatter = @import("exec/scatter.zig");
 const exec_topk = @import("exec/topk.zig");
-const exec_lstm = @import("exec/lstm.zig");
 const exec_rfft = @import("exec/rfft.zig");
 const exec_stft = @import("exec/stft.zig");
 const exec_gather = @import("exec/gather.zig");
 const exec_rope = @import("exec/rope.zig");
 const exec_sequence_append = @import("exec/sequence_append.zig");
-const exec_cast = @import("exec/cast.zig");
 const exec_matmul_nt = @import("exec/matmul_nt.zig");
 const thread_pool = @import("../../runtime/thread_pool.zig");
 const executable = @import("../../runtime/executable.zig");
@@ -77,8 +76,8 @@ pub const Lane = struct {
     pool: ?thread_pool.ThreadPool = null,
     /// Threads this lane runs a step on, the calling thread included.
     thread_count: usize = 1,
-    /// Per-thread scratch for reductions (sum/mean). Size == thread_count.
-    reduce_scratch_f32: []f32 = &.{},
+    /// One 4-byte reduction partial per thread (f32 or i32). Size == thread_count.
+    reduce_partials: []u32 = &.{},
     /// Per-thread scratch for matmul packing (A/B panels). Size == thread_count.
     /// Avoids large per-call stack frames.
     matmul_scratch_f32: [][]align(32) u8 = &.{},
@@ -93,7 +92,7 @@ pub const Lane = struct {
         if (threads > 1) lane.pool = try thread_pool.ThreadPool.init(allocator, .{ .thread_count = threads });
         // Sized to thread_count; for one thread this is still 1 slot (not zero), so
         // ops don't need a per-call fallback.
-        lane.reduce_scratch_f32 = try allocator.alloc(f32, threads);
+        lane.reduce_partials = try allocator.alloc(u32, threads);
         // Allocated once per thread: single-thread mode used to hit alignedAlloc/free
         // on every matmul call, a substantial overhead for Q8 decode.
         const mm = try allocator.alloc([]align(32) u8, threads);
@@ -108,7 +107,7 @@ pub const Lane = struct {
         if (self.fft_plan) |*p| p.deinit();
         for (self.matmul_scratch_f32) |buf| allocator.free(buf);
         allocator.free(self.matmul_scratch_f32);
-        allocator.free(self.reduce_scratch_f32);
+        allocator.free(self.reduce_partials);
         self.conv_scratch.deinit(allocator);
         self.* = undefined;
     }
@@ -390,8 +389,6 @@ pub const CpuBackend = struct {
         return .{ .ctx = @ptrCast(s), .vtable = &CpuSession.session_vtable };
     }
 
-    const ElemwiseExec = exec_elemwise;
-
     fn readI32Scalar(store: tensor_store.TensorStore, id: executable.TensorId) ExecuteProgramError!i32 {
         const meta: tensor_store.TensorMeta = try store.meta(id);
         if (meta.dtype != .i32 or meta.rank != 1 or meta.shape.len != 1 or meta.shape[0] != 1) return error.InvalidArgument;
@@ -442,9 +439,9 @@ pub const CpuBackend = struct {
     fn execBlock(self: *Self, lane: *Lane, prog: *const executable.ExecutableProgram, block_id: executable.BlockId, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
         const idx: usize = @intCast(block_id);
         if (idx >= prog.blocks.len) return error.InvalidArgument;
-        for (prog.blocks[idx].steps) |block_step| {
-            self.execStep(lane, prog, block_step.op, store, cache) catch |err| {
-                diagnostic.current().recordStep("cpu", block_step, err);
+        for (prog.blocks[idx].steps) |*block_step| {
+            self.execStep(lane, prog, &block_step.op, store, cache) catch |err| {
+                diagnostic.current().recordStep("cpu", block_step.*, err);
                 return err;
             };
         }
@@ -462,21 +459,16 @@ pub const CpuBackend = struct {
         };
     }
 
-    fn execStep(self: *Self, lane: *Lane, prog: *const executable.ExecutableProgram, step: executable.Step, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
-        switch (step) {
+    fn execStep(self: *Self, lane: *Lane, prog: *const executable.ExecutableProgram, step: *const executable.Step, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
+        switch (step.*) {
             .MatMul => |s| {
                 var mm_ctx = self.matmulCtx(lane);
                 try exec_matmul.execMatMul(&mm_ctx, s, store);
             },
 
-            .ElemwiseBinary => |s| {
+            .Map => |*s| {
                 const pool_ptr = lane.poolPtr();
-                try ElemwiseExec.execElemwiseBinary(pool_ptr, lane.thread_count, s, store);
-            },
-
-            .Unary => |s| {
-                const pool_ptr = lane.poolPtr();
-                try exec_unary.execUnary(pool_ptr, lane.thread_count, s, store);
+                try exec_map.execMap(pool_ptr, lane.thread_count, s, store);
             },
 
             .Softmax => |s| {
@@ -558,12 +550,7 @@ pub const CpuBackend = struct {
 
             .Copy => |s| {
                 const pool_ptr = lane.poolPtr();
-                try ElemwiseExec.execCopy(pool_ptr, lane.thread_count, s, store);
-            },
-
-            .LSTMCellFused => |s| {
-                var mm_ctx = self.matmulCtx(lane);
-                try exec_lstm.execLSTMCellFused(&mm_ctx, s, store);
+                try exec_map.execCopy(pool_ptr, lane.thread_count, s, store);
             },
 
             .RFFT => |s| {
@@ -622,15 +609,7 @@ pub const CpuBackend = struct {
                 try copyTensorLists(store, &dst, &src);
             },
 
-            .ReduceAll => |s| {
-                const pool_ptr = lane.poolPtr();
-                try exec_utils.reduceAllScalar(pool_ptr, lane.thread_count, lane.reduce_scratch_f32, s.op, s.out, s.a, store);
-            },
-
-            .ReduceAxis => |s| {
-                const pool_ptr = lane.poolPtr();
-                try exec_utils.reduceAxisScalar(pool_ptr, lane.thread_count, s.op, s.out, s.a, s.axis, store);
-            },
+            .Reduce => |*s| try exec_reduce.execReduce(lane.poolPtr(), lane.thread_count, lane.reduce_partials, s, store),
 
             .ConcatScalar => |s| {
                 try exec_utils.concatScalar(s, store);
@@ -639,14 +618,7 @@ pub const CpuBackend = struct {
             .ReshapeScalar => |s| {
                 try exec_utils.reshapeCopyScalar(store, s.dst, s.src);
             },
-            .Transpose2DScalar => |s| {
-                const pool_ptr = lane.poolPtr();
-                try exec_utils.transpose2DCopyScalar(pool_ptr, lane.thread_count, store, s.dst, s.src);
-            },
-            .SliceNDScalar => |s| {
-                const rank: usize = @as(usize, s.rank);
-                try exec_utils.sliceNDCopyScalar(store, s.dst, s.src, s.starts[0..rank]);
-            },
+            .View => |*s| try exec_view.execView(lane.poolPtr(), lane.thread_count, s, store),
 
             .GatherRows => |s| {
                 const pool_ptr = lane.poolPtr();
@@ -663,11 +635,6 @@ pub const CpuBackend = struct {
             .SequenceAppend => |s| {
                 const pool_ptr = lane.poolPtr();
                 try exec_sequence_append.execSequenceAppend(pool_ptr, lane.thread_count, s, store);
-            },
-
-            .Cast => |s| {
-                const pool_ptr = lane.poolPtr();
-                try exec_cast.execCast(pool_ptr, lane.thread_count, s, store);
             },
 
             .MatMulNT => |s| {
@@ -699,13 +666,13 @@ pub const CpuBackend = struct {
         const trace_exec: bool = self.trace_exec;
 
         const run_t0: u64 = if (do_profile) profile.nowNs() else 0;
-        for (prog.steps, 0..) |step, step_i| {
+        for (prog.steps, 0..) |*step, step_i| {
             const t0: u64 = if (do_profile) profile.nowNs() else 0;
             if (trace_exec) {
                 std.debug.print("[aion][exec] step {d}/{d}: {s}\n", .{ step_i, prog.steps.len, @tagName(step.op) });
             }
-            self.execStep(lane, prog, step.op, store, cache) catch |e| {
-                diagnostic.current().recordStep("cpu", step, e);
+            self.execStep(lane, prog, &step.op, store, cache) catch |e| {
+                diagnostic.current().recordStep("cpu", step.*, e);
                 if (trace_exec) {
                     std.debug.print("[aion][exec] step {d} failed: {s} err={s}\n", .{ step_i, @tagName(step.op), @errorName(e) });
                 }

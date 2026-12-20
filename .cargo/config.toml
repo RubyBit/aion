@@ -1,0 +1,5 @@
+# Builds inside this repository compile aion from its sources: a version is
+# downloadable only once it is released. (An application depending on the
+# published crate downloads by default; this file does not reach it.)
+[env]
+AION_ENGINE_SOURCE = "build"

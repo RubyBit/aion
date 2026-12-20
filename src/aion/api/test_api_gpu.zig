@@ -6,6 +6,7 @@
 const std = @import("std");
 const aion = @import("aion");
 const api = aion.api;
+const types = aion.types;
 
 /// A context with one GPU (wgpu-native is linked into the test, see `addGpuTest`
 /// in build.zig). No adapter (headless CI) skips the test.
@@ -546,7 +547,7 @@ test "api: a loaded weight read by the host as a predicate matches cpu on gpu" {
         const cond = try bld.paramNamed(try ctx.from(&.{1}, &[_]i32{1}), "cond", .{});
         const w = try bld.paramNamed(try ctx.fromF32(&.{ 64, 64 }, &w_v), "w", .{ .quantize = .q8_0 });
         try bld.beginRegion();
-        const then_r = try bld.endRegion(&.{try bld.matmul(x, try bld.transpose2d(w), 1.0)});
+        const then_r = try bld.endRegion(&.{try bld.matmul(x, try bld.permute(w, &.{ 1, 0 }), 1.0)});
         try bld.beginRegion();
         const else_r = try bld.endRegion(&.{x});
         const out = try bld.ifThenElse(cond, then_r, else_r);
@@ -672,7 +673,7 @@ test "api: a tied q8 table looks up the same rows on gpu and cpu" {
         const x = try bld.name(try bld.input(.f32, &.{ 2, 64 }), "x");
         const table = try bld.paramNamed(try ctx.fromF32(&.{ n, 64 }, &t_v), "table", .{ .quantize = .q8_0 });
         const rows = try bld.gather(table, ids, 0, 0);
-        const prod = try bld.matmul(x, try bld.transpose2d(table), 1.0);
+        const prod = try bld.matmul(x, try bld.permute(table, &.{ 1, 0 }), 1.0);
         try ctx.exportModel(file, &bld, &.{ .{ .name = "rows", .tensor = rows }, .{ .name = "prod", .tensor = prod } }, .{});
     }
 
@@ -724,7 +725,7 @@ test "api: a table only looked up by an input stays on the host on gpu" {
         const only = try bld.paramNamed(try ctx.fromF32(&.{ n, 64 }, &only_v), "only", .{ .quantize = .q8_0 });
         const tied = try bld.paramNamed(try ctx.fromF32(&.{ n, 64 }, &tied_v), "tied", .{ .quantize = .q8_0 });
         const rows = try bld.add(try bld.gather(only, ids, 0, 0), try bld.gather(tied, ids, 0, 0));
-        const prod = try bld.matmul(x, try bld.transpose2d(tied), 1.0);
+        const prod = try bld.matmul(x, try bld.permute(tied, &.{ 1, 0 }), 1.0);
         try ctx.exportModel(file, &bld, &.{ .{ .name = "rows", .tensor = rows }, .{ .name = "prod", .tensor = prod } }, .{});
     }
 
@@ -840,4 +841,99 @@ test "api: gpu sessions run on several threads at once" {
     const stats = model.planCacheStats();
     try std.testing.expectEqual(@as(usize, 1), stats.entries);
     try std.testing.expectEqual(@as(u64, stats.instances), stats.builds);
+}
+
+/// Every elementwise op, in f32 and f16, over each broadcast pattern a `Map`
+/// step reads: the same shape, a suffix row, a column (strided), a middle axis and
+/// a single element. Returns each output, widened to f32, concatenated.
+fn runEveryMap(ctx: *api.Context, dev: api.DeviceSelector, alloc: std.mem.Allocator) ![]f32 {
+    var bld = api.Builder.init(ctx);
+    defer bld.deinit();
+
+    const Shape = []const usize;
+    const pairs = [_][2]Shape{
+        .{ &.{ 3, 5, 7 }, &.{ 3, 5, 7 } },
+        .{ &.{ 3, 5, 7 }, &.{7} },
+        .{ &.{ 3, 5, 7 }, &.{ 5, 1 } },
+        .{ &.{ 3, 5, 7 }, &.{ 3, 1, 7 } },
+        .{ &.{1}, &.{ 3, 5, 7 } },
+    };
+    var outs: std.ArrayList(api.TensorRef) = .empty;
+    defer outs.deinit(alloc);
+
+    for (pairs, 0..) |p, pi| {
+        var na: usize = 1;
+        for (p[0]) |d| na *= d;
+        var nb: usize = 1;
+        for (p[1]) |d| nb *= d;
+        const av = try alloc.alloc(f32, na);
+        defer alloc.free(av);
+        const bv = try alloc.alloc(f32, nb);
+        defer alloc.free(bv);
+        // Positive and negative, never zero, so div and log stay finite where taken.
+        for (av, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 7 + pi) % 23)) - 11.5) * 0.17;
+        for (bv, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 5 + pi) % 19)) - 9.5) * 0.21;
+        const a32 = try bld.param(try ctx.fromF32(p[0], av));
+        const b32 = try bld.param(try ctx.fromF32(p[1], bv));
+
+        inline for (.{ types.DType.f32, types.DType.f16 }) |dt| {
+            const a = if (dt == .f32) a32 else try bld.cast(a32, dt);
+            const b = if (dt == .f32) b32 else try bld.cast(b32, dt);
+            inline for (.{ .add, .sub, .mul, .div, .max, .min }) |op|
+                try outs.append(alloc, try bld.cast(try bld.elemwiseBinary(op, a, b), .f32));
+            inline for (.{ .eq, .ne, .lt, .gt, .le, .ge }) |op|
+                try outs.append(alloc, try bld.cast(try bld.elemwiseBinary(op, a, b), .f32));
+            const cond = try bld.elemwiseBinary(.lt, a, b);
+            try outs.append(alloc, try bld.cast(try bld.where(cond, a, b), .f32));
+            inline for (.{ .relu, .gelu, .silu, .sigmoid, .tanh, .exp, .abs, .sin, .cos }) |op|
+                try outs.append(alloc, try bld.cast(try bld.unary(op, a), .f32));
+            const pos = try bld.unary(.abs, a);
+            try outs.append(alloc, try bld.cast(try bld.unary(.sqrt, pos), .f32));
+            try outs.append(alloc, try bld.cast(try bld.unary(.log, pos), .f32));
+        }
+        // i32: arithmetic, comparisons and a select between integers.
+        const ai = try bld.cast(a32, .i32);
+        const bi = try bld.cast(b32, .i32);
+        inline for (.{ .add, .sub, .mul, .div, .max, .min, .eq, .lt, .ge }) |op|
+            try outs.append(alloc, try bld.cast(try bld.elemwiseBinary(op, ai, bi), .f32));
+        try outs.append(alloc, try bld.cast(try bld.where(try bld.elemwiseBinary(.gt, ai, bi), ai, bi), .f32));
+    }
+
+    var model = try ctx.compileOn(dev, &bld, outs.items, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+    try session.run(&.{});
+
+    var all: std.ArrayList(f32) = .empty;
+    errdefer all.deinit(alloc);
+    for (0..outs.items.len) |i| {
+        const t = try session.outputTensorAt(i);
+        const vals = try t.readAlloc(alloc, f32);
+        defer alloc.free(vals);
+        try all.appendSlice(alloc, vals);
+    }
+    return all.toOwnedSlice(alloc);
+}
+
+test "api: every elementwise op and broadcast pattern matches between gpu and cpu" {
+    const alloc = std.testing.allocator;
+    var ctx = try gpuContext(alloc);
+    defer ctx.deinit();
+
+    const cpu = try runEveryMap(&ctx, .cpu, alloc);
+    defer alloc.free(cpu);
+    const gpu = try runEveryMap(&ctx, .{ .gpu = 0 }, alloc);
+    defer alloc.free(gpu);
+
+    try std.testing.expectEqual(cpu.len, gpu.len);
+    for (cpu, gpu, 0..) |c, g, i| {
+        // f16 results differ by rounding between the backends' math; the rest by a
+        // few ulps of the platforms' exp/sin/cos.
+        const tol = 2e-3 * @max(1.0, @abs(c));
+        if (!(@abs(c - g) <= tol)) {
+            std.debug.print("element {d}: cpu {d} gpu {d}\n", .{ i, c, g });
+            return error.TestExpectedApproxEqAbs;
+        }
+    }
 }

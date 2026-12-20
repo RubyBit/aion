@@ -592,7 +592,6 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             .axis = if ((try readIntCursor(bytes, &cursor, u8)) != 0) try readIntCursor(bytes, &cursor, i32) else null,
         } },
         .Concat => .{ .Concat = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
-        .LSTMCell => .{ .LSTMCell = .{ .has_bias = (try readIntCursor(bytes, &cursor, u8)) != 0 } },
         .RFFT => .RFFT,
         .STFT => .{ .STFT = .{
             .n_fft = try readSizeCursor(bytes, &cursor),
@@ -615,6 +614,7 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
         .Dim => .{ .Dim = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
         .Iota => .{ .Iota = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
         .Copy => .Copy,
+        .Where => .Where,
         .RoPE1D => .{ .RoPE1D = .{
             .base_frequency = try readIntCursor(bytes, &cursor, f32),
             .scale_factor = try readIntCursor(bytes, &cursor, f32),
@@ -628,7 +628,14 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
         },
         .ViewSqueeze => .{ .ViewSqueeze = .{ .axis = if ((try readIntCursor(bytes, &cursor, u8)) != 0) try readIntCursor(bytes, &cursor, i32) else null } },
         .ViewUnsqueeze => .{ .ViewUnsqueeze = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
-        .ViewTranspose2D => .ViewTranspose2D,
+        .ViewPermute => .{ .ViewPermute = .{ .perm = try readSizeArray(allocator, bytes, &cursor) } },
+        .Pad => blk: {
+            const before = try readSizeArray(allocator, bytes, &cursor);
+            errdefer allocator.free(before);
+            const after = try readSizeArray(allocator, bytes, &cursor);
+            errdefer allocator.free(after);
+            break :blk .{ .Pad = .{ .before = before, .after = after, .mode = try readEnumCursor(bytes, &cursor, PadMode) } };
+        },
         .ViewSliceND => blk: {
             const starts = try readSizeArray(allocator, bytes, &cursor);
             const attr = try readSymbolicAttr(allocator, bytes, &cursor);

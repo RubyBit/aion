@@ -47,6 +47,52 @@ fn compileRequire(cond: bool) CompileError!void {
     if (!cond) return CompileError.InvalidArgument;
 }
 
+/// The `Map` step for `op`, its walk worked out from the tensors' shapes. Over 8
+/// axes or 2^32 - 1 elements is unsupported.
+/// The strided read a slice, permutation or padding is.
+fn viewStep(op: graph_mod.Op, shape: []const usize, out: TensorId, src: TensorId) CompileError!executable.StepView {
+    const rank = shape.len;
+    if (rank == 0 or rank > MAX_RANK) return CompileError.InvalidArgument;
+    // The source's row-major strides.
+    var stride: [MAX_RANK]usize = undefined;
+    var acc: usize = 1;
+    var d = rank;
+    while (d > 0) {
+        d -= 1;
+        stride[d] = acc;
+        acc *= shape[d];
+    }
+    var axes: [MAX_RANK]executable.StepView.Axis = undefined;
+    var base: usize = 0;
+    var pad: types.PadMode = .zero;
+    switch (op) {
+        .ViewSliceND => |sl| for (0..rank) |i| {
+            base += sl.starts[i] * stride[i];
+            axes[i] = .{ .dim = sl.lens[i], .stride = stride[i], .extent = sl.lens[i] };
+        },
+        .ViewPermute => |pm| for (pm.perm, 0..) |p, i| {
+            axes[i] = .{ .dim = shape[p], .stride = stride[p], .extent = shape[p] };
+        },
+        .Pad => |pd| {
+            pad = pd.mode;
+            for (0..rank) |i| axes[i] = .{ .dim = shape[i] + pd.before[i] + pd.after[i], .stride = stride[i], .before = pd.before[i], .extent = shape[i] };
+        },
+        else => unreachable,
+    }
+    return executable.StepView.init(out, src, pad, base, axes[0..rank]) catch CompileError.Unsupported;
+}
+
+fn mapStep(mgr: *StorageManager, op: executable.MapOp, out: TensorId, in: [3]TensorId) CompileError!executable.StepMap {
+    const o: *const Tensor = mgr.getConst(out) catch return CompileError.InvalidArgument;
+    var shapes: [3][]const usize = undefined;
+    for (in[0..op.arity()], 0..) |id, k| {
+        const t: *const Tensor = mgr.getConst(id) catch return CompileError.InvalidArgument;
+        try compileRequire(t.rank <= o.rank);
+        shapes[k] = t.shape;
+    }
+    return executable.StepMap.init(op, out, in, o.shape, shapes[0..op.arity()]) catch CompileError.Unsupported;
+}
+
 /// Which nodes a compile actually has to lower: those reachable backwards from
 /// `graph.outputs`.
 ///
@@ -87,6 +133,11 @@ fn productUsize(vals: []const usize) CompileError!usize {
     return acc;
 }
 
+/// A dtype elementwise ops compute on: f32, f16 or i32.
+fn scalar(dt: types.DType) bool {
+    return dt == .f32 or dt == .f16 or dt == .i32;
+}
+
 fn requireSameShape(a: []const usize, b: []const usize) CompileError!void {
     if (a.len != b.len) return CompileError.InvalidArgument;
     var i: usize = 0;
@@ -102,59 +153,6 @@ fn shapesEqual(a: []const usize, b: []const usize) bool {
 fn alignedDim(shape: []const usize, output_rank: usize, output_axis: usize) usize {
     const off = output_rank - shape.len;
     return if (output_axis < off) 1 else shape[output_axis - off];
-}
-
-fn broadcastAxes(shape: []const usize, output_shape: []const usize) u8 {
-    var mask: u8 = 0;
-    for (output_shape, 0..) |out_dim, axis| {
-        if (alignedDim(shape, output_shape.len, axis) == 1 and out_dim != 1) {
-            mask |= @as(u8, 1) << @intCast(axis);
-        }
-    }
-    return mask;
-}
-
-fn isContiguousSuffix(shape: []const usize, output_shape: []const usize) bool {
-    var seen_non_broadcast = false;
-    for (output_shape, 0..) |out_dim, axis| {
-        const dim = alignedDim(shape, output_shape.len, axis);
-        if (dim == out_dim and out_dim != 1) {
-            seen_non_broadcast = true;
-        } else if (dim == 1 and !seen_non_broadcast) {
-            continue;
-        } else if (dim != out_dim) {
-            return false;
-        }
-    }
-    return seen_non_broadcast;
-}
-
-fn makeElementwiseBroadcastPlan(
-    a_shape: []const usize,
-    b_shape: []const usize,
-    output_shape: []const usize,
-) CompileError!executable.ElementwiseBroadcastPlan {
-    if (output_shape.len == 0 or output_shape.len > MAX_RANK) return CompileError.InvalidArgument;
-    const a_count = try elemCount(a_shape);
-    const b_count = try elemCount(b_shape);
-    const kind: executable.ElementwiseBroadcastKind = if (shapesEqual(a_shape, output_shape) and shapesEqual(b_shape, output_shape))
-        .identical
-    else if (a_count == 1)
-        .scalar_a
-    else if (b_count == 1)
-        .scalar_b
-    else if (shapesEqual(b_shape, output_shape) and isContiguousSuffix(a_shape, output_shape))
-        .contiguous_suffix_a
-    else if (shapesEqual(a_shape, output_shape) and isContiguousSuffix(b_shape, output_shape))
-        .contiguous_suffix_b
-    else
-        .generic;
-    return .{
-        .kind = kind,
-        .output_rank = @intCast(output_shape.len),
-        .a_broadcast_axes = broadcastAxes(a_shape, output_shape),
-        .b_broadcast_axes = broadcastAxes(b_shape, output_shape),
-    };
 }
 
 fn elemCount(shape: []const usize) CompileError!usize {
@@ -239,57 +237,52 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             if (b.dtype.info().is_quantized) try compileRequire(a.shape[rank - 1] % b.dtype.info().block_elems == 0);
         },
 
-        .ElemwiseBinary => |s| {
+        .Map => |s| {
             const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
-            const a: *const Tensor = mgr.getConst(s.a) catch return CompileError.InvalidArgument;
-            const b: *const Tensor = mgr.getConst(s.b) catch return CompileError.InvalidArgument;
-
-            try compileRequire(isScalarSupported(out.dtype));
-            try compileRequire(out.dtype == a.dtype and out.dtype == b.dtype);
-            try compileRequire(out.rank == s.broadcast.output_rank);
-            try compileRequire(a.rank <= out.rank and b.rank <= out.rank);
-            const rank: usize = out.rank;
-            for (0..rank) |axis| {
-                const ad = alignedDim(a.shape, rank, axis);
-                const bd = alignedDim(b.shape, rank, axis);
-                try compileRequire(ad == bd or ad == 1 or bd == 1);
-                try compileRequire(out.shape[axis] == @max(ad, bd));
+            try compileRequire(out.rank != 0 and out.rank <= MAX_RANK);
+            var operands: [3]*const Tensor = undefined;
+            for (s.inputs(), 0..) |id, k| {
+                const t: *const Tensor = mgr.getConst(id) catch return CompileError.InvalidArgument;
+                // Every operand broadcasts to the output, right-aligned.
+                try compileRequire(t.rank != 0 and t.rank <= out.rank);
+                for (0..out.rank) |axis| {
+                    const d = alignedDim(t.shape, out.rank, axis);
+                    try compileRequire(d == out.shape[axis] or d == 1);
+                }
+                operands[k] = t;
             }
-            // A gate fuses an activation into the multiply, so it is one kernel over
-            // three matching buffers: f32, identical shape, no broadcast.
-            if (s.op == .gate) {
-                try compileRequire(out.dtype == .f32);
-                try compileRequire(s.broadcast.kind == .identical);
-                try compileRequire(out.rank == a.rank and out.rank == b.rank);
-                try requireSameShape(out.shape, a.shape);
-                try requireSameShape(out.shape, b.shape);
+            const float = out.dtype == .f32 or out.dtype == .f16;
+            switch (s.op) {
+                .unary => {
+                    try compileRequire(float and operands[0].dtype == out.dtype);
+                    try requireSameShape(out.shape, operands[0].shape);
+                },
+                .binary => |op| {
+                    const dt = operands[0].dtype;
+                    try compileRequire(scalar(dt));
+                    try compileRequire(operands[1].dtype == dt);
+                    try compileRequire(out.dtype == if (op.isComparison()) .i32 else dt);
+                },
+                // One kernel over three matching buffers, which is all the fusion forms.
+                .gate => {
+                    try compileRequire(out.dtype == .f32);
+                    try requireSameShape(out.shape, operands[0].shape);
+                    try requireSameShape(out.shape, operands[1].shape);
+                    try compileRequire(operands[0].dtype == .f32 and operands[1].dtype == .f32);
+                },
+                .where => {
+                    try compileRequire(operands[0].dtype == .i32);
+                    try compileRequire(scalar(out.dtype));
+                    try compileRequire(operands[1].dtype == out.dtype and operands[2].dtype == out.dtype);
+                },
+                .cast => {
+                    try compileRequire(scalar(out.dtype) and scalar(operands[0].dtype));
+                    try requireSameShape(out.shape, operands[0].shape);
+                },
             }
-        },
-
-        .Unary => |s| {
-            const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
-            const a: *const Tensor = mgr.getConst(s.a) catch return CompileError.InvalidArgument;
-            try compileRequire(isScalarSupported(out.dtype));
-            try compileRequire(out.dtype == a.dtype);
-            try compileRequire(out.rank == a.rank);
-            try requireSameShape(out.shape, a.shape);
-            _ = s.op;
-        },
-
-        .Cast => |s| {
-            const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
-            const x: *const Tensor = mgr.getConst(s.x) catch return CompileError.InvalidArgument;
-            try compileRequire(out.dtype == s.to_dtype);
-            try compileRequire(!x.dtype.info().is_quantized);
-            try compileRequire(!s.to_dtype.info().is_quantized);
-            // Supported: f16<->f32, f32<->i32, and no-op same-dtype.
-            const from = x.dtype;
-            const to = s.to_dtype;
-            const ok = (from == .f16 and to == .f32) or (from == .f32 and to == .f16) or
-                (from == .f32 and to == .i32) or (from == .i32 and to == .f32) or (from == to);
-            try compileRequire(ok);
-            try compileRequire(out.rank == x.rank);
-            try requireSameShape(out.shape, x.shape);
+            // Whoever built the step worked its walk out from these same shapes.
+            const walk = try mapStep(mgr, s.op, s.out, s.in);
+            try compileRequire(std.meta.eql(walk.walk, s.walk));
         },
 
         .If => |s| {
@@ -775,61 +768,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(end_idx.shape[0] == cache.shape[0]);
         },
 
-        .LSTMCellFused => |s| {
-            const out_state: *const Tensor = mgr.getConst(s.out_state) catch return CompileError.InvalidArgument;
-            const x: *const Tensor = mgr.getConst(s.x) catch return CompileError.InvalidArgument;
-            const h_prev: *const Tensor = mgr.getConst(s.h_prev) catch return CompileError.InvalidArgument;
-            const c_prev: *const Tensor = mgr.getConst(s.c_prev) catch return CompileError.InvalidArgument;
-            const w_ih: *const Tensor = mgr.getConst(s.w_ih) catch return CompileError.InvalidArgument;
-            const w_hh: *const Tensor = mgr.getConst(s.w_hh) catch return CompileError.InvalidArgument;
-
-            try compileRequire(isScalarSupported(out_state.dtype));
-            try compileRequire(out_state.dtype == x.dtype);
-            try compileRequire(out_state.dtype == h_prev.dtype);
-            try compileRequire(out_state.dtype == c_prev.dtype);
-            try compileRequire(out_state.dtype == w_ih.dtype);
-            try compileRequire(out_state.dtype == w_hh.dtype);
-            try compileRequire(!out_state.dtype.info().is_quantized);
-
-            try compileRequire(out_state.rank == 2);
-            try compileRequire(x.rank == 2);
-            try compileRequire(h_prev.rank == 2);
-            try compileRequire(c_prev.rank == 2);
-            try compileRequire(w_ih.rank == 2);
-            try compileRequire(w_hh.rank == 2);
-
-            const batch: usize = x.shape[0];
-            const input_size: usize = x.shape[1];
-            const hidden: usize = h_prev.shape[1];
-            try compileRequire(batch != 0 and input_size != 0 and hidden != 0);
-
-            try compileRequire(h_prev.shape[0] == batch and c_prev.shape[0] == batch);
-            try compileRequire(c_prev.shape[1] == hidden);
-
-            const gate_dim: usize = std.math.mul(usize, hidden, 4) catch return CompileError.InvalidArgument;
-            try compileRequire(w_ih.shape[0] == input_size and w_ih.shape[1] == gate_dim);
-            try compileRequire(w_hh.shape[0] == hidden and w_hh.shape[1] == gate_dim);
-
-            const out_dim: usize = std.math.mul(usize, hidden, 2) catch return CompileError.InvalidArgument;
-            try compileRequire(out_state.shape[0] == batch and out_state.shape[1] == out_dim);
-
-            if (s.b_ih) |bid| {
-                const b_ih: *const Tensor = mgr.getConst(bid) catch return CompileError.InvalidArgument;
-                try compileRequire(b_ih.dtype == out_state.dtype);
-                try compileRequire(b_ih.rank == 1);
-                try compileRequire(b_ih.shape[0] == gate_dim);
-            } else {
-                try compileRequire(s.b_hh == null);
-            }
-
-            if (s.b_hh) |bid| {
-                const b_hh: *const Tensor = mgr.getConst(bid) catch return CompileError.InvalidArgument;
-                try compileRequire(b_hh.dtype == out_state.dtype);
-                try compileRequire(b_hh.rank == 1);
-                try compileRequire(b_hh.shape[0] == gate_dim);
-            }
-        },
-
         .RFFT => |s| {
             const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
             const x: *const Tensor = mgr.getConst(s.x) catch return CompileError.InvalidArgument;
@@ -866,42 +804,15 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(out.shape[2] == n_fft + 2);
         },
 
-        .ReduceAll => |s| {
+        .Reduce => |s| {
             const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
             const a: *const Tensor = mgr.getConst(s.a) catch return CompileError.InvalidArgument;
-            try compileRequire(out.rank == 1 and out.shape[0] == 1);
-            try compileRequire(isScalarSupported(out.dtype));
-            try compileRequire(out.dtype == a.dtype);
-            try compileRequire(isScalarSupported(a.dtype));
-            _ = s.op;
-        },
-
-        .ReduceAxis => |s| {
-            const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
-            const a: *const Tensor = mgr.getConst(s.a) catch return CompileError.InvalidArgument;
-            try compileRequire(isScalarSupported(out.dtype));
-            try compileRequire(out.dtype == a.dtype);
-            try compileRequire(isScalarSupported(a.dtype));
-            try compileRequire(a.dtype != .i32 or s.op == .sum);
-            try compileRequire(a.rank >= 1 and a.rank <= MAX_RANK);
-
-            const rank: usize = @as(usize, a.rank);
-            try compileRequire(s.axis < rank);
-
-            if (rank == 1) {
-                try compileRequire(out.rank == 1 and out.shape[0] == 1);
-            } else {
-                try compileRequire(out.rank == rank - 1);
-                var src_d: usize = 0;
-                var dst_d: usize = 0;
-                while (src_d < rank) : (src_d += 1) {
-                    if (src_d == s.axis) continue;
-                    try compileRequire(out.shape[dst_d] == a.shape[src_d]);
-                    dst_d += 1;
-                }
-            }
-
-            _ = s.op;
+            try compileRequire(scalar(a.dtype) and out.dtype == a.dtype);
+            try compileRequire(a.dtype != .i32 or s.op != .mean);
+            // Nothing to reduce has no mean, max or min.
+            try compileRequire(s.len != 0);
+            try compileRequire(out.elemCount() == @as(usize, s.outer) * s.inner);
+            try compileRequire(a.elemCount() == @as(usize, s.outer) * s.len * s.inner);
         },
 
         .ConcatScalar => |s| {
@@ -943,30 +854,21 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(src_elems == dst_elems);
         },
 
-        .Transpose2DScalar => |s| {
+        .View => |s| {
             const dst: *const Tensor = mgr.getConst(s.dst) catch return CompileError.InvalidArgument;
             const src: *const Tensor = mgr.getConst(s.src) catch return CompileError.InvalidArgument;
-            try compileRequire(isScalarSupported(dst.dtype));
-            try compileRequire(dst.dtype == src.dtype);
-            try compileRequire(dst.rank == 2 and src.rank == 2);
-            try compileRequire(dst.shape[0] == src.shape[1] and dst.shape[1] == src.shape[0]);
-        },
-
-        .SliceNDScalar => |s| {
-            const dst: *const Tensor = mgr.getConst(s.dst) catch return CompileError.InvalidArgument;
-            const src: *const Tensor = mgr.getConst(s.src) catch return CompileError.InvalidArgument;
-            try compileRequire(isScalarSupported(dst.dtype));
-            try compileRequire(dst.dtype == src.dtype);
-            try compileRequire(dst.rank == src.rank);
-
-            const rank: usize = @as(usize, s.rank);
-            try compileRequire(rank == @as(usize, dst.rank));
-            try compileRequire(rank >= 1 and rank <= MAX_RANK);
-
-            var d: usize = 0;
-            while (d < rank) : (d += 1) {
-                try compileRequire(s.starts[d] + dst.shape[d] <= src.shape[d]);
+            try compileRequire(isScalarSupported(dst.dtype) and dst.dtype == src.dtype);
+            try compileRequire(s.rank >= 1 and s.rank <= MAX_RANK);
+            try compileRequire(dst.elemCount() == s.elems());
+            // Every source read in bounds, and a reflection within its run.
+            var last: usize = s.base;
+            for (0..s.rank) |d| {
+                try compileRequire(s.extent[d] >= 1);
+                last += @as(usize, s.extent[d] - 1) * s.stride[d];
+                const after = @as(usize, s.dims[d]) -| (@as(usize, s.before[d]) + s.extent[d]);
+                if (s.padded(d) and s.pad == .reflect) try compileRequire(s.before[d] < s.extent[d] and after < s.extent[d]);
             }
+            try compileRequire(last < src.elemCount());
         },
     }
 }
@@ -1358,22 +1260,18 @@ fn lowerNode(
             try appendStepChecked(allocator, mgr, steps, .{ .MatMul = .{ .c = c, .a = try input(ctx, node, 0), .b = try input(ctx, node, 1), .alpha = mm.alpha, .beta = mm.beta } });
         },
 
-        .ElemwiseBinary => |eb| {
-            const a_v = values[@intCast(node.inputs[0])];
-            const b_v = values[@intCast(node.inputs[1])];
+        .ElemwiseBinary, .Unary, .Where, .Cast => {
             const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .ElemwiseBinary = .{
-                .op = eb.op,
-                .out = out,
-                .a = try input(ctx, node, 0),
-                .b = try input(ctx, node, 1),
-                .broadcast = try makeElementwiseBroadcastPlan(a_v.shape, b_v.shape, out_shape),
-            } });
-        },
-
-        .Unary => |u| {
-            const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .Unary = .{ .op = u.op, .out = out, .a = try input(ctx, node, 0) } });
+            const op: executable.MapOp = switch (node.op) {
+                .ElemwiseBinary => |eb| .{ .binary = eb.op },
+                .Unary => |u| .{ .unary = u.op },
+                .Where => .where,
+                .Cast => .cast,
+                else => unreachable,
+            };
+            var in: [3]TensorId = @splat(out);
+            for (in[0..op.arity()], 0..) |*id, k| id.* = try input(ctx, node, k);
+            try appendStepChecked(allocator, mgr, steps, .{ .Map = try mapStep(mgr, op, out, in) });
         },
 
         .Softmax => |sm| {
@@ -1529,12 +1427,21 @@ fn lowerNode(
         .Reduce => |rr| {
             const a = try input(ctx, node, 0);
             const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            if (rr.axis) |axis_raw| {
-                const axis: usize = try normalizeAxis(axis_raw, values[@intCast(node.inputs[0])].shape.len);
-                try appendStepChecked(allocator, mgr, steps, .{ .ReduceAxis = .{ .op = rr.op, .out = out, .a = a, .axis = axis } });
-            } else {
-                try appendStepChecked(allocator, mgr, steps, .{ .ReduceAll = .{ .op = rr.op, .out = out, .a = a } });
+            // `[outer, len, inner]` around the reduced axis; all of it without one.
+            const shape = values[@intCast(node.inputs[0])].shape;
+            const axis: ?usize = if (rr.axis) |raw| try normalizeAxis(raw, shape.len) else null;
+            var outer: usize = 1;
+            var len: usize = 1;
+            var inner: usize = 1;
+            for (shape, 0..) |d, i| {
+                const ax = axis orelse {
+                    len *= d;
+                    continue;
+                };
+                if (i < ax) outer *= d else if (i == ax) len = d else inner *= d;
             }
+            if (outer * len * inner > std.math.maxInt(u32)) return CompileError.Unsupported;
+            try appendStepChecked(allocator, mgr, steps, .{ .Reduce = .{ .op = rr.op, .out = out, .a = a, .outer = @intCast(outer), .len = @intCast(len), .inner = @intCast(inner) } });
         },
 
         .Concat => |cc| {
@@ -1564,20 +1471,6 @@ fn lowerNode(
                 .hop_length = st.hop_length,
                 .center = st.center,
                 .num_frames = out_shape[1],
-            } });
-        },
-
-        .LSTMCell => |lc| {
-            const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .LSTMCellFused = .{
-                .out_state = out,
-                .x = try input(ctx, node, 0),
-                .h_prev = try input(ctx, node, 1),
-                .c_prev = try input(ctx, node, 2),
-                .w_ih = try input(ctx, node, 3),
-                .w_hh = try input(ctx, node, 4),
-                .b_ih = if (lc.has_bias) try input(ctx, node, 5) else null,
-                .b_hh = if (lc.has_bias) try input(ctx, node, 6) else null,
             } });
         },
 
@@ -1754,17 +1647,12 @@ fn lowerNode(
             } });
         },
 
-        .Cast => |ct| {
-            const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .Cast = .{ .out = out, .x = try input(ctx, node, 0), .to_dtype = ct.to_dtype } });
-        },
-
         .Copy => {
             const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
             try appendStepChecked(allocator, mgr, steps, .{ .Copy = .{ .dst = out, .src = try input(ctx, node, 0) } });
         },
 
-        .ViewReshape, .ViewSqueeze, .ViewUnsqueeze, .ViewTranspose2D, .ViewSliceND => {
+        .ViewReshape, .ViewSqueeze, .ViewUnsqueeze, .ViewPermute, .ViewSliceND, .Pad => {
             // A view cannot reinterpret a block-quantized layout. Reject before
             // allocating: creating the output first surfaces this as an unrelated
             // quant-axis alignment error from storage, far from the real cause.
@@ -1776,14 +1664,7 @@ fn lowerNode(
             const src = try input(ctx, node, 0);
             const step: Step = switch (node.op) {
                 .ViewReshape, .ViewSqueeze, .ViewUnsqueeze => .{ .ReshapeScalar = .{ .dst = out, .src = src } },
-                .ViewTranspose2D => .{ .Transpose2DScalar = .{ .dst = out, .src = src } },
-                .ViewSliceND => |sl| blk: {
-                    if (sl.starts.len == 0 or sl.starts.len > MAX_RANK) return CompileError.InvalidArgument;
-                    var starts: [MAX_RANK]usize = @splat(0);
-                    @memcpy(starts[0..sl.starts.len], sl.starts);
-                    break :blk .{ .SliceNDScalar = .{ .dst = out, .src = src, .rank = @intCast(sl.starts.len), .starts = starts } };
-                },
-                else => unreachable,
+                else => .{ .View = try viewStep(node.op, values[@intCast(node.inputs[0])].shape, out, src) },
             };
             try appendStepChecked(allocator, mgr, steps, step);
         },

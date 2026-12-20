@@ -388,6 +388,12 @@ fn validateAliases(mgr: *const StorageManager, prog: *Program) PlanError!void {
     for (prog.blocks) |block| try Validate.steps(mgr, block.steps);
 }
 
+/// A `Map` step for tests of the planner, which reads only which tensors a step
+/// touches, never how it walks them.
+fn reluStep(out: TensorId, x: TensorId) PlacedStep {
+    return .{ .op = .{ .Map = .{ .op = .{ .unary = .relu }, .out = out, .in = .{ x, x, x }, .walk = undefined } } };
+}
+
 test "workspace planner grows capacity for disjoint lifetimes in one domain" {
     const allocator = std.testing.allocator;
     var mgr = StorageManager.init(allocator);
@@ -402,10 +408,10 @@ test "workspace planner grows capacity for disjoint lifetimes in one domain" {
     for (owned) |id| try mgr.releaseTensorData(id);
 
     var steps = [_]PlacedStep{
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = a, .a = input } } },
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = c, .a = a } } },
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = b, .a = input } } },
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = out, .a = b } } },
+        reluStep(a, input),
+        reluStep(c, a),
+        reluStep(b, input),
+        reluStep(out, b),
     };
     var outputs = [_]TensorId{out};
     var placements = [_]executable.TensorPlacement{
@@ -457,12 +463,12 @@ test "workspace planner holds an aliased source's slot exactly until its last vi
     for (owned) |id| try mgr.releaseTensorData(id);
 
     var steps = [_]PlacedStep{
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = src, .a = input } } }, // 0: src written
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = during, .a = input } } }, // 1: alive across the view's read
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = w, .a = view } } }, // 2: the view's last read
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = z, .a = during } } }, // 3
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = after, .a = w } } }, // 4: starts after the view is done
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = out, .a = after } } },
+        reluStep(src, input), // 0: src written
+        reluStep(during, input), // 1: alive across the view's read
+        reluStep(w, view), // 2: the view's last read
+        reluStep(z, during), // 3
+        reluStep(after, w), // 4: starts after the view is done
+        reluStep(out, after),
     };
     var outputs = [_]TensorId{out};
     var placements: [owned.len + 1]executable.TensorPlacement = undefined;
@@ -505,13 +511,13 @@ test "workspace planner isolates loop-body reuse from the enclosing schedule" {
     for (owned) |id| try mgr.releaseTensorData(id);
 
     var body_steps = [_]PlacedStep{
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = body_a, .a = input } } },
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = body_b, .a = body_a } } },
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = body_c, .a = input } } },
+        reluStep(body_a, input),
+        reluStep(body_b, body_a),
+        reluStep(body_c, input),
     };
     var blocks = [_]executable.Block{.{ .steps = &body_steps }};
     var steps = [_]PlacedStep{
-        .{ .op = .{ .Unary = .{ .op = .relu, .out = outer_tmp, .a = input } } },
+        reluStep(outer_tmp, input),
         .{ .op = .{ .Loop = .{
             .trip_count = null,
             .static_max_trip_count = 2,

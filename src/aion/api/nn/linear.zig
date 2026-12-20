@@ -26,7 +26,7 @@ pub const Linear = struct {
         const scope = try layer.enter(bld, self.name);
         defer layer.leave(bld, scope);
         const w = try layer.weight(bld, self.weight, "weight", self.dtype);
-        const y = try bld.matmul(x, try bld.transpose2d(w), self.alpha);
+        const y = try bld.matmul(x, try bld.permute(w, &.{ 1, 0 }), self.alpha);
         const b = self.bias orelse return y;
         return bld.add(y, try layer.weight(bld, b, "bias", null));
     }

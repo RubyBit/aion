@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //! Re-lay a q8 matmul weight into the order a decode matvec reads it in, as
-//! `[N, K]`, and read it through a transpose: `MatMul(a, ViewTranspose2D(laid))`,
+//! `[N, K]`, and read it through a transpose: `MatMul(a, transpose2d(laid))`,
 //! which lowering turns into a contraction against its rows
 //! (`program/matmul_rows.zig`). Only q8: that is the one dtype the CPU's NT
 //! lowering has a kernel for.
@@ -102,7 +102,7 @@ pub const Rule = struct {
             };
             const weight = try rw.bound(c.dtype, &.{ c.n, c.k }, @intCast(laid));
             const read = try rw.value(c.dtype, &.{ c.k, c.n });
-            try rw.add(.{ .op = .ViewTranspose2D, .inputs = try rw.ids(&.{weight}), .output = read });
+            try rw.add(.{ .op = .transpose2d, .inputs = try rw.ids(&.{weight}), .output = read });
             try rw.add(.{
                 .op = node.op,
                 .inputs = try rw.ids(&.{ node.inputs[0], read }),

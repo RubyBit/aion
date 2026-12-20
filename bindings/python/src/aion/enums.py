@@ -58,6 +58,10 @@ class AionUnaryOp(IntEnum):
     AION_UNARY_TANH = 4
     AION_UNARY_SQRT = 5
     AION_UNARY_LOG = 6
+    AION_UNARY_EXP = 7
+    AION_UNARY_ABS = 8
+    AION_UNARY_SIN = 9
+    AION_UNARY_COS = 10
 
 
 class AionBinaryOp(IntEnum):
@@ -71,11 +75,15 @@ class AionBinaryOp(IntEnum):
     AION_BINARY_GT = 7
     AION_BINARY_LE = 8
     AION_BINARY_GE = 9
+    AION_BINARY_MAX = 11
+    AION_BINARY_MIN = 12
 
 
 class AionReduceOp(IntEnum):
     AION_REDUCE_SUM = 0
     AION_REDUCE_MEAN = 1
+    AION_REDUCE_MAX = 2
+    AION_REDUCE_MIN = 3
 
 
 class AionPadMode(IntEnum):
@@ -111,9 +119,9 @@ class AionOp(IntEnum):
     AION_OP_RESHAPE = 15
     AION_OP_SQUEEZE = 16
     AION_OP_UNSQUEEZE = 17
-    AION_OP_TRANSPOSE2D = 18
+    AION_OP_PERMUTE = 18
     AION_OP_SLICE = 19
-    AION_OP_LSTM_CELL = 20
+    AION_OP_PAD = 20
     AION_OP_RFFT = 21
     AION_OP_STFT = 22
     AION_OP_CAST = 23
@@ -123,3 +131,4 @@ class AionOp(IntEnum):
     AION_OP_DIM = 27
     AION_OP_IOTA = 28
     AION_OP_MAXPOOL2D = 29
+    AION_OP_WHERE = 30

@@ -140,6 +140,18 @@ class SliceAttrs:
     lens: ViewDims
 
 
+@dataclass(frozen=True)
+class PermuteAttrs:
+    perm: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class PadAttrs:
+    before: tuple[int, ...]
+    after: tuple[int, ...]
+    mode: int
+
+
 def _set_window(member: Any, w: AttentionWindow) -> None:
     member.left = int(w.left)
     member.right = int(w.right)
@@ -181,6 +193,8 @@ OpAttrs: TypeAlias = (
     | StftAttrs
     | OptionalAxisAttrs
     | SliceAttrs
+    | PermuteAttrs
+    | PadAttrs
     | AttentionAttrs
     | RelposMhaAttrs
     | None
@@ -492,6 +506,19 @@ def emit_op(
         spec.attr.slice.lens = lens
         spec.attr.slice.len = len(attrs.starts)
         spec.attr.slice.len_symbols = symbols
+    elif isinstance(attrs, PermuteAttrs):
+        perm = ffi.new("size_t[]", attrs.perm)
+        keepalive.append(perm)
+        spec.attr.permute.perm = perm
+        spec.attr.permute.len = len(attrs.perm)
+    elif isinstance(attrs, PadAttrs):
+        before = ffi.new("size_t[]", attrs.before)
+        after = ffi.new("size_t[]", attrs.after)
+        keepalive.extend([before, after])
+        spec.attr.pad.before = before
+        spec.attr.pad.after = after
+        spec.attr.pad.len = len(attrs.before)
+        spec.attr.pad.mode = int(attrs.mode)
     elif isinstance(attrs, AttentionAttrs):
         if op is not AionOp.AION_OP_ATTENTION:
             raise TypeError(f"AttentionAttrs are not valid for {op.name}")

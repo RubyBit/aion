@@ -366,9 +366,6 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
         .Concat => |cc| {
             try appendInt(out, allocator, i32, cc.axis);
         },
-        .LSTMCell => |lc| {
-            try appendInt(out, allocator, u8, if (lc.has_bias) 1 else 0);
-        },
         .RFFT => {},
         .STFT => |st| {
             try appendSize(out, allocator, st.n_fft);
@@ -393,6 +390,7 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
         .Dim => |dd| try appendInt(out, allocator, i32, dd.axis),
         .Iota => |io| try appendInt(out, allocator, i32, io.axis),
         .Copy => {},
+        .Where => {},
         .RoPE1D => |rp| {
             try appendInt(out, allocator, f32, rp.base_frequency);
             try appendInt(out, allocator, f32, rp.scale_factor);
@@ -433,7 +431,12 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
         .ViewUnsqueeze => |vu| {
             try appendInt(out, allocator, i32, vu.axis);
         },
-        .ViewTranspose2D => {},
+        .ViewPermute => |pm| try appendSizeArray(out, allocator, pm.perm),
+        .Pad => |pd| {
+            try appendSizeArray(out, allocator, pd.before);
+            try appendSizeArray(out, allocator, pd.after);
+            try appendInt(out, allocator, u8, @backingInt(pd.mode));
+        },
         .ViewSliceND => |sl| {
             try appendSizeArray(out, allocator, sl.starts);
             try appendSymbolicAttr(out, allocator, sl.lens, sl.free_dims);

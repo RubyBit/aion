@@ -44,7 +44,10 @@ fn gpu_linked() {
         assert_eq!(aion_gpu_adapters(infos.as_mut_ptr(), infos.len(), &mut count), AionStatus::AION_OK);
         for (i, info) in infos.iter().enumerate() {
             let name = core::ffi::CStr::from_ptr(info.name.as_ptr()).to_string_lossy();
-            println!("adapter {i}: {name} backend={:?} kind={:?} supported={}", info.backend, info.kind, info.supported);
+            println!(
+                "adapter {i}: {name} backend={:?} kind={:?} supported={}",
+                info.backend, info.kind, info.supported
+            );
         }
     }
 }

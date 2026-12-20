@@ -1,0 +1,3 @@
+# SHA-256 of each prebuilt archive for this version, written by the publish
+# workflow (.github/workflows/publish.yml) before `cargo publish`. Empty in the
+# repository: a build from it has no download and builds aion from source.

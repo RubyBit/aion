@@ -258,8 +258,8 @@ const golden_rmsnorm =
 
 const golden_elemwise_unary =
     \\steps=2
-    \\  [0] ElemwiseBinary
-    \\  [1] Unary
+    \\  [0] Map
+    \\  [1] Map
     \\blocks=0
     \\outputs=[3]
     \\tensors:

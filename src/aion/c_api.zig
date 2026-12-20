@@ -1267,6 +1267,10 @@ pub const AionUnaryOp = enum(c_int) {
     AION_UNARY_TANH = 4,
     AION_UNARY_SQRT = 5,
     AION_UNARY_LOG = 6,
+    AION_UNARY_EXP = 7,
+    AION_UNARY_ABS = 8,
+    AION_UNARY_SIN = 9,
+    AION_UNARY_COS = 10,
 };
 
 pub const AionBinaryOp = enum(c_int) {
@@ -1283,11 +1287,15 @@ pub const AionBinaryOp = enum(c_int) {
     // 10 was AION_BINARY_GATE, retired: a gated activation is the unary and the
     // multiply the author writes; fusing them is a compile-time schedule that never
     // reaches a graph or an `.aion` (see `graph/opt/fuse_steps.zig`).
+    AION_BINARY_MAX = 11,
+    AION_BINARY_MIN = 12,
 };
 
 pub const AionReduceOp = enum(c_int) {
     AION_REDUCE_SUM = 0,
     AION_REDUCE_MEAN = 1,
+    AION_REDUCE_MAX = 2,
+    AION_REDUCE_MIN = 3,
 };
 
 pub const AionPadMode = enum(c_int) {
@@ -1325,9 +1333,9 @@ pub const AionOp = enum(c_int) {
     AION_OP_RESHAPE = 15,
     AION_OP_SQUEEZE = 16,
     AION_OP_UNSQUEEZE = 17,
-    AION_OP_TRANSPOSE2D = 18,
+    AION_OP_PERMUTE = 18,
     AION_OP_SLICE = 19,
-    AION_OP_LSTM_CELL = 20,
+    AION_OP_PAD = 20,
     AION_OP_RFFT = 21,
     AION_OP_STFT = 22,
     AION_OP_CAST = 23,
@@ -1337,6 +1345,7 @@ pub const AionOp = enum(c_int) {
     AION_OP_DIM = 27,
     AION_OP_IOTA = 28,
     AION_OP_MAXPOOL2D = 29,
+    AION_OP_WHERE = 30,
     // Whatever a caller passes, read as an op rather than trusted to be one.
     _,
 };
@@ -1402,6 +1411,8 @@ pub const AionOpAttr = extern union {
     cast: extern struct { to_dtype: AionDType },
     argmax: extern struct { axis: i32 },
     gather: extern struct { axis: i32, batch_dims: usize },
+    permute: extern struct { perm: [*c]const usize, len: usize },
+    pad: extern struct { before: [*c]const usize, after: [*c]const usize, len: usize, mode: AionPadMode },
 };
 
 /// A single op to append to a builder: which op, its input value ids (like a
@@ -1446,6 +1457,10 @@ fn unaryFromC(op: AionUnaryOp) types.UnaryOp {
         .AION_UNARY_TANH => .tanh,
         .AION_UNARY_SQRT => .sqrt,
         .AION_UNARY_LOG => .log,
+        .AION_UNARY_EXP => .exp,
+        .AION_UNARY_ABS => .abs,
+        .AION_UNARY_SIN => .sin,
+        .AION_UNARY_COS => .cos,
     };
 }
 
@@ -1461,6 +1476,8 @@ fn binaryFromC(op: AionBinaryOp) types.ElemwiseBinaryOp {
         .AION_BINARY_GT => .gt,
         .AION_BINARY_LE => .le,
         .AION_BINARY_GE => .ge,
+        .AION_BINARY_MAX => .max,
+        .AION_BINARY_MIN => .min,
     };
 }
 
@@ -1468,6 +1485,8 @@ fn reduceFromC(op: AionReduceOp) types.ReduceOp {
     return switch (op) {
         .AION_REDUCE_SUM => .sum,
         .AION_REDUCE_MEAN => .mean,
+        .AION_REDUCE_MAX => .max,
+        .AION_REDUCE_MIN => .min,
     };
 }
 
@@ -2084,6 +2103,10 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
             try need(n, 1, spec.inputs);
             break :blk try bld.unary(unaryFromC(spec.attr.unary.op), in(spec, 0));
         },
+        .AION_OP_WHERE => blk: {
+            try need(n, 3, spec.inputs);
+            break :blk try bld.where(in(spec, 0), in(spec, 1), in(spec, 2));
+        },
         .AION_OP_SOFTMAX => blk: {
             try need(n, 1, spec.inputs);
             break :blk try bld.softmax(in(spec, 0), spec.attr.softmax.axis);
@@ -2230,9 +2253,17 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
             try need(n, 1, spec.inputs);
             break :blk try bld.unsqueeze(in(spec, 0), spec.attr.unsqueeze.axis);
         },
-        .AION_OP_TRANSPOSE2D => blk: {
+        .AION_OP_PERMUTE => blk: {
             try need(n, 1, spec.inputs);
-            break :blk try bld.transpose2d(in(spec, 0));
+            const a = spec.attr.permute;
+            if (a.perm == null or a.len == 0) return api.Builder.Error.InvalidArgument;
+            break :blk try bld.permute(in(spec, 0), a.perm[0..a.len]);
+        },
+        .AION_OP_PAD => blk: {
+            try need(n, 1, spec.inputs);
+            const a = spec.attr.pad;
+            if (a.before == null or a.after == null or a.len == 0) return api.Builder.Error.InvalidArgument;
+            break :blk try bld.pad(in(spec, 0), a.before[0..a.len], a.after[0..a.len], padModeFromC(a.mode));
         },
         .AION_OP_SLICE => blk: {
             try need(n, 1, spec.inputs);
@@ -2248,12 +2279,6 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
                 break :blk try bld.sliceSym(in(spec, 0), starts, lens, buf[0..len]);
             }
             break :blk try bld.slice(in(spec, 0), starts, lens);
-        },
-        .AION_OP_LSTM_CELL => blk: {
-            try need(n, 5, spec.inputs);
-            const b_ih: ?api.TensorRef = if (n >= 7) in(spec, 5) else null;
-            const b_hh: ?api.TensorRef = if (n >= 7) in(spec, 6) else null;
-            break :blk try bld.lstmCell(in(spec, 0), in(spec, 1), in(spec, 2), in(spec, 3), in(spec, 4), b_ih, b_hh);
         },
         .AION_OP_RFFT => blk: {
             try need(n, 1, spec.inputs);

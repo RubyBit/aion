@@ -240,7 +240,7 @@ pub const Frame = struct {
     const Self = @This();
     // 9 storage buffers + the trailing uniform. WebGPU's default
     // maxStorageBuffersPerShaderStage is 8, which the widest kernels
-    // (RelPosMHA, LSTM) hit exactly.
+    // (RelPosMHA) hit exactly.
     const MAX_BINDINGS = 10;
 
     pub fn init(allocator: std.mem.Allocator, gpu: *wgpu.Gpu) FrameError!Self {

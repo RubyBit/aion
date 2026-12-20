@@ -2,15 +2,8 @@
 const std = @import("std");
 const types = @import("../types.zig");
 
-const elemwise = @import("kernels/elemwise.zig");
-const relu_k = @import("kernels/relu.zig");
-const gelu_k = @import("kernels/gelu.zig");
-const silu_k = @import("kernels/silu.zig");
-const sigmoid_k = @import("kernels/sigmoid.zig");
-const tanh_k = @import("kernels/tanh.zig");
-const sqrt_k = @import("kernels/sqrt.zig");
+const pointwise = @import("kernels/pointwise.zig");
 const softmax_k = @import("kernels/softmax.zig");
-const reduce_k = @import("kernels/reduce.zig");
 const matmul_registry = @import("registry/matmul_registry.zig");
 const matmul_q_registry = @import("registry/matmul_q_registry.zig");
 const matvec_registry = @import("registry/matvec_registry.zig");
@@ -90,19 +83,24 @@ fn geluTanhApproxRefF32(x: f32) f32 {
     return @floatCast(y);
 }
 
+/// `out = op(x)` through the elementwise row kernel.
+fn unaryRow(comptime T: type, comptime op: @import("../types.zig").UnaryOp, out: []T, x: []const T) void {
+    pointwise.row(.{ .unary = op }, T, T, out.ptr, .{ .{ .ptr = x.ptr, .step = 1 }, undefined, undefined }, undefined, x.len);
+}
+
 test "cpu kernels: elemwise add f32" {
     var a = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     var b = [_]f32{ 5.0, 6.0, 7.0, 8.0 };
     var out = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
 
-    try elemwise.elemwiseBinaryF32(.add, std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(a[0..]), std.mem.sliceAsBytes(b[0..]), out.len);
+    pointwise.row(.{ .binary = .add }, f32, f32, &out, .{ .{ .ptr = &a, .step = 1 }, .{ .ptr = &b, .step = 1 }, undefined }, undefined, out.len);
     try expectSliceApproxEqAbs(&[_]f32{ 6.0, 8.0, 10.0, 12.0 }, out[0..], 1e-6);
 }
 
 test "cpu kernels: unary relu f32" {
     var a = [_]f32{ -2.0, -0.5, 0.0, 0.5, 3.0 };
     var out = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0 };
-    try relu_k.reluF32(std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(a[0..]), a.len);
+    unaryRow(f32, .relu, &out, &a);
     try expectSliceApproxEqAbs(&[_]f32{ 0.0, 0.0, 0.0, 0.5, 3.0 }, out[0..], 1e-6);
 }
 
@@ -111,7 +109,7 @@ test "cpu kernels: unary sigmoid f32 properties and accuracy" {
     var x = [_]f32{ -6.0, -3.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 3.0, 6.0 };
     var out: [x.len]f32 = undefined;
 
-    try sigmoid_k.sigmoidF32(std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(x[0..]), x.len);
+    unaryRow(f32, .sigmoid, &out, &x);
     try expectAllFinite(out[0..]);
     for (out) |v| try std.testing.expect(v >= 0.0 and v <= 1.0);
 
@@ -139,7 +137,7 @@ test "cpu kernels: unary tanh f32 properties and accuracy" {
     var x = [_]f32{ -6.0, -3.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 3.0, 6.0 };
     var out: [x.len]f32 = undefined;
 
-    try tanh_k.tanhF32(std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(x[0..]), x.len);
+    unaryRow(f32, .tanh, &out, &x);
     try expectAllFinite(out[0..]);
     for (out) |v| try std.testing.expect(v >= -1.0 and v <= 1.0);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[5], 1e-4);
@@ -163,7 +161,7 @@ test "cpu kernels: unary silu f32 properties and accuracy" {
     var x = [_]f32{ -6.0, -3.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 3.0, 6.0 };
     var out: [x.len]f32 = undefined;
 
-    try silu_k.siluF32(std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(x[0..]), x.len);
+    unaryRow(f32, .silu, &out, &x);
     try expectAllFinite(out[0..]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[5], 1e-4);
 
@@ -189,7 +187,7 @@ test "cpu kernels: unary gelu f32 properties and accuracy" {
     var x = [_]f32{ -6.0, -3.0, -1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 3.0, 6.0 };
     var out: [x.len]f32 = undefined;
 
-    try gelu_k.geluF32(std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(x[0..]), x.len);
+    unaryRow(f32, .gelu, &out, &x);
     try expectAllFinite(out[0..]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), out[5], 1e-4);
 
@@ -215,7 +213,7 @@ test "cpu kernels: unary gelu f32 properties and accuracy" {
 test "cpu kernels: unary sqrt f32 and f16" {
     var x = [_]f32{ 0.0, 0.25, 1.0, 2.25, 16.0, 81.0 };
     var out: [x.len]f32 = @splat(0.0);
-    try sqrt_k.sqrtF32(std.mem.sliceAsBytes(out[0..]), std.mem.sliceAsBytes(x[0..]), x.len);
+    unaryRow(f32, .sqrt, &out, &x);
 
     for (x, out) |v, got| {
         const ref: f32 = @sqrt(v);
@@ -226,13 +224,45 @@ test "cpu kernels: unary sqrt f32 and f16" {
     var outh: [x.len]f16 = undefined;
     for (x, 0..) |v, i| xh[i] = @floatCast(v);
 
-    try sqrt_k.sqrtF16(std.mem.sliceAsBytes(outh[0..]), std.mem.sliceAsBytes(xh[0..]), xh.len);
+    unaryRow(f16, .sqrt, &outh, &xh);
 
     for (x, outh) |v, got_h| {
         const ref: f32 = @sqrt(v);
         const got: f32 = @floatCast(got_h);
         try std.testing.expectApproxEqAbs(ref, got, 2e-3);
     }
+}
+
+test "cpu kernels: unary exp, abs, sin and cos match the platform's functions" {
+    const x = [_]f32{ -3.0, -1.0, -0.25, 0.0, 0.5, 1.0, 2.0, 9.0, -9.0 };
+    var out: [x.len]f32 = undefined;
+    inline for (.{ .exp, .abs, .sin, .cos }) |op| {
+        unaryRow(f32, op, &out, &x);
+        for (x, out) |v, got| {
+            const want: f32 = switch (op) {
+                .exp => @exp(v),
+                .abs => @abs(v),
+                .sin => @sin(v),
+                .cos => @cos(v),
+                else => unreachable,
+            };
+            try std.testing.expectApproxEqRel(want, got, 1e-6);
+        }
+    }
+}
+
+test "cpu kernels: float max, min and comparisons" {
+    const a = [_]f32{ -1.0, 2.0, 3.0, -4.0, 5.0 };
+    const b = [_]f32{ 0.0, 2.0, -3.0, 4.0, 5.5 };
+    var out: [a.len]f32 = undefined;
+    const ab: [3]pointwise.Operand(f32) = .{ .{ .ptr = &a, .step = 1 }, .{ .ptr = &b, .step = 1 }, undefined };
+    pointwise.row(.{ .binary = .max }, f32, f32, &out, ab, undefined, a.len);
+    try std.testing.expectEqualSlices(f32, &.{ 0.0, 2.0, 3.0, 4.0, 5.5 }, &out);
+    pointwise.row(.{ .binary = .min }, f32, f32, &out, ab, undefined, a.len);
+    try std.testing.expectEqualSlices(f32, &.{ -1.0, 2.0, -3.0, -4.0, 5.0 }, &out);
+    var flags: [a.len]i32 = undefined;
+    pointwise.row(.{ .binary = .le }, f32, i32, &flags, ab, undefined, a.len);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 1, 0, 1, 1 }, &flags);
 }
 
 fn softmaxRefRowF32(out: []f32, x: []const f32) void {
@@ -278,20 +308,6 @@ test "cpu kernels: softmax f32 matches reference (rank-1)" {
     }
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), s, 2e-3);
     try expectSliceApproxEqAbs(ref[0..], out[0..], 3e-2);
-}
-
-test "cpu kernels: reduce sum/mean f32" {
-    var a = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
-    var sum_out = [_]f32{0.0};
-    var mean_out = [_]f32{0.0};
-
-    const sum: f32 = try reduce_k.sumF32Range(std.mem.sliceAsBytes(a[0..]), 0, a.len);
-    const mean: f32 = sum / @as(f32, @floatFromInt(a.len));
-    sum_out[0] = sum;
-    mean_out[0] = mean;
-
-    try std.testing.expectApproxEqAbs(@as(f32, 10.0), sum, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.5), mean, 1e-6);
 }
 
 fn naiveMatmulF32(params: MatMulParams, c: []f32, a: []const f32, b: []const f32) void {

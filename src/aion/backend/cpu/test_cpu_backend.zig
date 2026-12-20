@@ -789,7 +789,12 @@ test "cpu backend: unary ops match reference (f32)" {
                     break :blk 0.5 * xf * (1.0 + std.math.tanh(inner));
                 },
                 .sqrt => std.math.sqrt(xf),
-                .log => @log(xf), // not in the iterated cases above; arm kept for exhaustiveness
+                // Not in the iterated cases above; arms kept for exhaustiveness.
+                .log => @log(xf),
+                .exp => @exp(xf),
+                .abs => @abs(xf),
+                .sin => @sin(xf),
+                .cos => @cos(xf),
             };
             const ref: f32 = @as(f32, @floatCast(ref64));
 
@@ -805,8 +810,8 @@ test "cpu backend: unary ops match reference (f32)" {
                 .tanh => 3e-2,
                 .silu => 5e-2,
                 .gelu => 6e-2,
-                .sqrt => 1e-6,
-                .log => 1e-6, // not in the iterated cases above; arm kept for exhaustiveness
+                // log and the math functions are not in the iterated cases above.
+                .sqrt, .log, .exp, .abs, .sin, .cos => 1e-6,
             };
 
             // If this fails, include op name for quick debugging.
@@ -2292,7 +2297,7 @@ test "cpu backend: view ops lower to materialization (transpose/slice/reshape)" 
     const x_in = try g.addInput(.f32, &[_]usize{ rows, cols });
     try g.bindExternal(x_in, @intCast(x_tid));
 
-    const t = try g.addViewTranspose2D(x_in);
+    const t = try g.addViewPermute(x_in, &.{ 1, 0 });
     const s = try g.addViewSlice2D(t, 1, 2, 0, 3);
     const r = try g.addViewReshape(s, &[_]usize{6});
     const u = try g.addRelu(r);
@@ -2989,7 +2994,7 @@ test "cpu backend: matmul NT (A f32 @ B^T q8_0 quant_axis=1) matches reference" 
     const b_in = try g.addInput(.q8_0, &[_]usize{ n, k });
     try g.bindExternal(a_in, @intCast(a_tid));
     try g.bindExternal(b_in, @intCast(b_tid));
-    const c_out = try g.addMatMul(a_in, try g.addViewTranspose2D(b_in), 1.0, 0.0);
+    const c_out = try g.addMatMul(a_in, try g.addViewPermute(b_in, &.{ 1, 0 }), 1.0, 0.0);
     try g.setOutputs(&[_]graph_mod.ValueId{c_out});
 
     var prog = try program.compileGraph(allocator, &g, &sm, .cpu());
@@ -5173,7 +5178,7 @@ test "cpu backend: cached grouped-query attention supports q=f32, kv=f16 with f3
 
 // --- f16 coverage for ops whose `infer` rule always allowed f16 -------------
 //
-// Softmax, ArgMax and LSTMCell were blessed by graph/infer.zig for f16 but
+// Softmax and ArgMax were blessed by graph/infer.zig for f16 but
 // rejected by their executors, so an f16 graph compiled fine and then failed at
 // run time. These pin the wired paths.
 
@@ -5371,129 +5376,6 @@ test "cpu backend: argmax (f16) picks the same index as f32" {
     while (r < rows) : (r += 1) {
         try std.testing.expectEqual(@as(i32, @intCast(winners[r])), out_vals[r]);
     }
-}
-
-/// Build + run one LSTMCell whose operands all carry `dt`, returning the output
-/// state widened to f32. Values are the same regardless of `dt`: they are chosen
-/// to be exactly representable in f16, so the only difference between a f32 and
-/// a f16 run is the storage the cell reads and writes through.
-fn runLSTMCellAsF32(
-    allocator: std.mem.Allocator,
-    dt: types.DType,
-    batch: usize,
-    input_size: usize,
-    hidden: usize,
-    out: []f32,
-) !void {
-    const gate_dim: usize = hidden * 4;
-    const elem: usize = if (dt == .f16) 2 else 4;
-
-    var sm = manager_mod.StorageManager.init(allocator);
-    defer sm.deinit();
-
-    // Deterministic, f16-exact values: k/16 over a small range has an exact
-    // binary representation in both dtypes, so neither run rounds its inputs.
-    const Fill = struct {
-        fn go(dtype: types.DType, buf: []u8, seed: usize) void {
-            const count: usize = buf.len / (if (dtype == .f16) @as(usize, 2) else 4);
-            var k: usize = 0;
-            while (k < count) : (k += 1) {
-                const raw: f32 = @as(f32, @floatFromInt((k * 7 + seed) % 33)) / 16.0 - 1.0;
-                if (dtype == .f16) {
-                    @as(*align(1) f16, @ptrCast(buf.ptr + k * 2)).* = @floatCast(raw);
-                } else {
-                    @as(*align(1) f32, @ptrCast(buf.ptr + k * 4)).* = raw;
-                }
-            }
-        }
-    };
-
-    const specs = [_]struct { shape: []const usize, seed: usize }{
-        .{ .shape = &[_]usize{ batch, input_size }, .seed = 1 },
-        .{ .shape = &[_]usize{ batch, hidden }, .seed = 5 },
-        .{ .shape = &[_]usize{ batch, hidden }, .seed = 9 },
-        .{ .shape = &[_]usize{ input_size, gate_dim }, .seed = 13 },
-        .{ .shape = &[_]usize{ hidden, gate_dim }, .seed = 17 },
-        .{ .shape = &[_]usize{gate_dim}, .seed = 21 },
-        .{ .shape = &[_]usize{gate_dim}, .seed = 25 },
-    };
-
-    var tids: [specs.len]manager_mod.TensorId = undefined;
-    inline for (specs, 0..) |spec, si| {
-        var n: usize = 1;
-        for (spec.shape) |d| n *= d;
-        const buf: []u8 = try allocator.alloc(u8, n * elem);
-        defer allocator.free(buf);
-        Fill.go(dt, buf, spec.seed);
-        tids[si] = try sm.createTensor(dt, spec.shape, .{});
-        try sm.writeFromPackedScalar(tids[si], buf);
-    }
-
-    var g = graph_mod.Graph.init(allocator);
-    defer g.deinit();
-
-    var ids: [specs.len]graph_mod.ValueId = undefined;
-    inline for (specs, 0..) |spec, si| {
-        ids[si] = try g.addInput(dt, spec.shape);
-        try g.bindExternal(ids[si], @intCast(tids[si]));
-    }
-
-    const y = try g.addLSTMCell(ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6]);
-    try g.setOutputs(&[_]graph_mod.ValueId{y});
-
-    var cpu = cpu_backend_mod.CpuBackend.init(allocator);
-    defer cpu.deinit();
-
-    var prog = try program.compileGraph(allocator, &g, &sm, .cpu());
-    defer prog.deinit();
-    try cpu.backend().executeProgram(&prog, sm.tensorStore());
-
-    const out_elems: usize = batch * hidden * 2;
-    std.debug.assert(out.len == out_elems);
-    const out_buf: []u8 = try allocator.alloc(u8, out_elems * elem);
-    defer allocator.free(out_buf);
-    try sm.readToPackedScalar(prog.outputs[0], out_buf);
-
-    var k: usize = 0;
-    while (k < out_elems) : (k += 1) {
-        out[k] = if (dt == .f16)
-            @floatCast(@as(*align(1) const f16, @ptrCast(out_buf.ptr + k * 2)).*)
-        else
-            @as(*align(1) const f32, @ptrCast(out_buf.ptr + k * 4)).*;
-    }
-}
-
-test "cpu backend: lstm cell (f16) tracks the f32 cell" {
-    const allocator: std.mem.Allocator = std.testing.allocator;
-
-    const batch: usize = 3;
-    const input_size: usize = 6;
-    const hidden: usize = 8;
-    const out_elems: usize = batch * hidden * 2;
-
-    const got_f32: []f32 = try allocator.alloc(f32, out_elems);
-    defer allocator.free(got_f32);
-    const got_f16: []f32 = try allocator.alloc(f32, out_elems);
-    defer allocator.free(got_f16);
-
-    try runLSTMCellAsF32(allocator, .f32, batch, input_size, hidden, got_f32);
-    try runLSTMCellAsF32(allocator, .f16, batch, input_size, hidden, got_f16);
-
-    // The gate math is f32 in both runs (only the I/O helpers know the dtype), so
-    // the f16 result is the f32 result rounded once on store -- nothing more.
-    var max_abs: f32 = 0.0;
-    for (got_f32, got_f16) |a, b| {
-        try std.testing.expect(std.math.isFinite(b));
-        max_abs = @max(max_abs, @abs(a - b));
-    }
-    try std.testing.expect(max_abs <= 1e-3);
-
-    // Guard against a degenerate all-zero comparison.
-    var any_nonzero = false;
-    for (got_f32) |v| {
-        if (@abs(v) > 1e-4) any_nonzero = true;
-    }
-    try std.testing.expect(any_nonzero);
 }
 
 test "cpu backend: conv2d zero padding packs lead/copy/trail runs correctly" {

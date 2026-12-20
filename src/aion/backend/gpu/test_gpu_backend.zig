@@ -1034,7 +1034,7 @@ fn buildNt(alloc: std.mem.Allocator, mgr: *StorageManager, m: usize, k: usize, n
         try g.bindExternal(bv, b_id);
     }
 
-    const cv = try g.addMatMul(av, try g.addViewTranspose2D(bv), 1.0, 0.0);
+    const cv = try g.addMatMul(av, try g.addViewPermute(bv, &.{ 1, 0 }), 1.0, 0.0);
     return finishProg(alloc, &g, mgr, cv);
 }
 
@@ -1078,7 +1078,7 @@ fn buildNtLanesScaled(alloc: std.mem.Allocator, mgr: *StorageManager, m: usize, 
     try mgr.writeFromPackedQuant(b_id, packed_b);
     const bv = try g.addInput(.q8_0, &.{ n, k });
     try g.bindExternal(bv, b_id);
-    try g.setOutputs(&[_]aion.graph.ValueId{try g.addMatMul(av, try g.addViewTranspose2D(bv), alpha, 0.0)});
+    try g.setOutputs(&[_]aion.graph.ValueId{try g.addMatMul(av, try g.addViewPermute(bv, &.{ 1, 0 }), alpha, 0.0)});
 
     const order = gpu.GpuBackend.quant_block_order;
     const prog = try aion.program.compileGraph(alloc, &g, mgr, .init(.{ .kind = .gpu }, order));
@@ -2220,66 +2220,7 @@ test "gpu backend: scatter-row with device-computed index matches CPU" {
     try expectGpuMatchesCpu(buildScatterDeviceIdx, 8 * 16, 0.0);
 }
 
-// ---- lstm / fft / stft / rel-pos mha ------------------------------------------
-
-fn buildLSTM(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    var g = Graph.init(alloc);
-    defer g.deinit();
-    // batch=4, input_size=8, hidden=16 -> state [4, 32].
-    const x = try makeInput(&g, mgr, &.{ 4, 8 }, 90);
-    const h = try makeInput(&g, mgr, &.{ 4, 16 }, 91);
-    const cc = try makeInput(&g, mgr, &.{ 4, 16 }, 92);
-    const w_ih = try makeInput(&g, mgr, &.{ 8, 64 }, 93);
-    const w_hh = try makeInput(&g, mgr, &.{ 16, 64 }, 94);
-    const b_ih = try makeInput(&g, mgr, &.{64}, 95);
-    const b_hh = try makeInput(&g, mgr, &.{64}, 96);
-    const out = try g.addLSTMCell(x, h, cc, w_ih, w_hh, b_ih, b_hh);
-    return finishProg(alloc, &g, mgr, out);
-}
-
-test "gpu backend: lstm cell (biased) matches CPU" {
-    try expectGpuMatchesCpu(buildLSTM, 4 * 32, 2e-3);
-}
-
-fn buildLSTMRow(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    var g = Graph.init(alloc);
-    defer g.deinit();
-    // batch=1, input_size=12, hidden=20 -> state [1, 40]: the gates are two
-    // matvecs, the second accumulating onto the first.
-    const x = try makeInput(&g, mgr, &.{ 1, 12 }, 104);
-    const h = try makeInput(&g, mgr, &.{ 1, 20 }, 105);
-    const cc = try makeInput(&g, mgr, &.{ 1, 20 }, 106);
-    const w_ih = try makeInput(&g, mgr, &.{ 12, 80 }, 107);
-    const w_hh = try makeInput(&g, mgr, &.{ 20, 80 }, 108);
-    const b_ih = try makeInput(&g, mgr, &.{80}, 109);
-    const b_hh = try makeInput(&g, mgr, &.{80}, 110);
-    const out = try g.addLSTMCell(x, h, cc, w_ih, w_hh, b_ih, b_hh);
-    return finishProg(alloc, &g, mgr, out);
-}
-
-test "gpu backend: lstm cell (one row, matvec route) matches CPU" {
-    try expectGpuMatchesCpu(buildLSTMRow, 40, 1e-4);
-}
-
-fn buildLSTMBatched(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    var g = Graph.init(alloc);
-    defer g.deinit();
-    // batch=40, input_size=24, hidden=32 -> state [40, 64]: the gates run as two
-    // tiled GEMMs plus `lstm_gates`.
-    const x = try makeInput(&g, mgr, &.{ 40, 24 }, 97);
-    const h = try makeInput(&g, mgr, &.{ 40, 32 }, 98);
-    const cc = try makeInput(&g, mgr, &.{ 40, 32 }, 99);
-    const w_ih = try makeInput(&g, mgr, &.{ 24, 128 }, 100);
-    const w_hh = try makeInput(&g, mgr, &.{ 32, 128 }, 101);
-    const b_ih = try makeInput(&g, mgr, &.{128}, 102);
-    const b_hh = try makeInput(&g, mgr, &.{128}, 103);
-    const out = try g.addLSTMCell(x, h, cc, w_ih, w_hh, b_ih, b_hh);
-    return finishProg(alloc, &g, mgr, out);
-}
-
-test "gpu backend: lstm cell (batched, GEMM route) matches CPU" {
-    try expectGpuMatchesCpu(buildLSTMBatched, 40 * 64, 1e-4);
-}
+// ---- fft / stft / rel-pos mha ------------------------------------------
 
 fn buildRFFT(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
@@ -2456,18 +2397,18 @@ test "gpu backend: concat (f16, odd boundaries) matches CPU" {
 fn buildViewChain(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
-    // unsqueeze -> squeeze -> reshape -> transpose2d -> slice: covers the
-    // ReshapeScalar, Transpose2DScalar, and SliceNDScalar exec paths.
+    // unsqueeze -> squeeze -> reshape -> permute -> slice: covers the
+    // ReshapeScalar and View exec paths.
     const x = try makeInput(&g, mgr, &.{ 6, 8 }, 123);
     const un = try g.addViewUnsqueeze(x, 0); // [1, 6, 8]
     const sq = try g.addViewSqueeze(un, 0); // [6, 8]
     const rs = try g.addViewReshape(sq, &.{ 4, 12 });
-    const tr = try g.addViewTranspose2D(rs); // [12, 4]
+    const tr = try g.addViewPermute(rs, &.{ 1, 0 }); // [12, 4]
     const sl = try g.addViewSliceND(tr, &.{ 2, 1 }, &.{ 8, 2 }); // [8, 2]
     return finishProg(alloc, &g, mgr, sl);
 }
 
-test "gpu backend: view chain (reshape/transpose/slice) matches CPU" {
+test "gpu backend: view chain (reshape/permute/slice) matches CPU" {
     try expectGpuMatchesCpu(buildViewChain, 8 * 2, 0.0);
 }
 
@@ -2478,8 +2419,8 @@ fn buildTransposeF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg 
     var g = Graph.init(alloc);
     defer g.deinit();
     const x = try g.addCast(try makeInput(&g, mgr, &.{ 6, 8 }, 124), .f16);
-    const tr = try g.addViewTranspose2D(x); // [8, 6]
-    const back = try g.addViewTranspose2D(tr); // [6, 8]
+    const tr = try g.addViewPermute(x, &.{ 1, 0 }); // [8, 6]
+    const back = try g.addViewPermute(tr, &.{ 1, 0 }); // [6, 8]
     return finishProg(alloc, &g, mgr, try g.addCast(back, .f32));
 }
 
@@ -2502,7 +2443,7 @@ test "gpu backend: shader-f16 storage compiles" {
     _ = try gb.pipes.get(.{ .name = "f16probe", .wgsl = src }, "main");
 }
 
-test "gpu backend: transpose2d (f16) matches CPU" {
+test "gpu backend: a matrix transposed (f16) matches CPU" {
     try expectGpuMatchesCpu(buildTransposeF16, 6 * 8, 1e-6);
 }
 
@@ -2512,11 +2453,11 @@ fn buildTransposeF16Odd(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltPr
     var g = Graph.init(alloc);
     defer g.deinit();
     const x = try makeInputF16(&g, mgr, &.{ 7, 5 }, 96);
-    const tr = try g.addViewTranspose2D(x); // [5, 7]
+    const tr = try g.addViewPermute(x, &.{ 1, 0 }); // [5, 7]
     return finishProg(alloc, &g, mgr, try g.addCast(tr, .f32));
 }
 
-test "gpu backend: transpose2d (f16, odd rows) matches CPU" {
+test "gpu backend: a matrix transposed (f16, odd rows) matches CPU" {
     try expectGpuMatchesCpu(buildTransposeF16Odd, 5 * 7, 1e-6);
 }
 
@@ -2583,8 +2524,7 @@ test "gpu backend: slice along an inner dim matches CPU" {
     try expectGpuMatchesCpu(buildSliceNonSplitDim, 1 * 4 * 4 * 8, 0.0);
 }
 
-// The RNNT decoder splits its fused LSTM output [1, 2H] into h=[1,H] (offset 0)
-// and c=[1,H] (offset H). Exercise the second-half slice specifically (H=640).
+// The second half of a [1, 2H] row (H=640), a slice at a large offset.
 fn buildSliceSecondHalf(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
@@ -3299,9 +3239,8 @@ test "gpu backend: cast f32->f16->f32 with an odd element count matches CPU" {
     try expectGpuMatchesCpu(buildCastOddF16, 7, 0.0);
 }
 
-// f16 reductions exercise all three dtype combinations in reduce.wgsl: the
-// single-dispatch h2h row reduce, and the staged h2f partial + f2h fold that a
-// wide row (or a whole-tensor reduce past a couple of workgroups) takes.
+// f16 reductions read f16 data, accumulate in f32 and store f16 again, also through
+// the f32 partials a wide whole-tensor reduce folds.
 fn buildReduceAxisF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
@@ -3326,25 +3265,127 @@ test "gpu backend: reduce-axis sum over wide rows (f16) matches CPU" {
     try expectGpuMatchesCpu(buildReduceAxisWideF16, 7, 5e-2);
 }
 
-fn buildLSTMF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    var g = Graph.init(alloc);
-    defer g.deinit();
-    // batch=4, input_size=8, hidden=16 -> state [4, 32], all f16.
-    const x = try makeInputF16(&g, mgr, &.{ 4, 8 }, 245);
-    const h = try makeInputF16(&g, mgr, &.{ 4, 16 }, 246);
-    const cc = try makeInputF16(&g, mgr, &.{ 4, 16 }, 247);
-    const w_ih = try makeInputF16(&g, mgr, &.{ 8, 64 }, 248);
-    const w_hh = try makeInputF16(&g, mgr, &.{ 16, 64 }, 249);
-    const b_ih = try makeInputF16(&g, mgr, &.{64}, 250);
-    const b_hh = try makeInputF16(&g, mgr, &.{64}, 251);
-    const out = try g.addLSTMCell(x, h, cc, w_ih, w_hh, b_ih, b_hh);
-    return finishProg(alloc, &g, mgr, try g.addCast(out, .f32));
+/// The shapes of work the generated reduce kernels take: a row per output, a
+/// strided column per output (inner axis and first axis), one short run, and one
+/// run long enough to fold through partials.
+const ReduceCase = struct { shape: []const usize, axis: ?i32, outputs: usize };
+const reduce_cases = [_]ReduceCase{
+    .{ .shape = &.{ 5, 23 }, .axis = -1, .outputs = 5 },
+    .{ .shape = &.{ 6, 7, 9 }, .axis = 1, .outputs = 54 },
+    .{ .shape = &.{ 300, 3 }, .axis = 0, .outputs = 3 },
+    .{ .shape = &.{37}, .axis = null, .outputs = 1 },
+    .{ .shape = &.{ 3, 5000 }, .axis = null, .outputs = 1 },
+};
+
+fn buildReduce(comptime op: aion.types.ReduceOp, comptime dtype: aion.types.DType, comptime case: ReduceCase) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const x = switch (dtype) {
+                .f32 => try makeInput(&g, mgr, case.shape, 311),
+                .f16 => try makeInputF16(&g, mgr, case.shape, 312),
+                .i32 => try makeInputI32Pattern(&g, mgr, case.shape, 313),
+                else => unreachable,
+            };
+            const r = if (case.axis) |a| try g.addReduceAxis(op, x, a) else try g.addReduce(op, x);
+            return finishProg(alloc, &g, mgr, if (dtype == .f16) try g.addCast(r, .f32) else r);
+        }
+    }.build;
 }
 
-// Wider tolerance than the elementwise kernels: f16 rounding of the stored
-// state and of the f16 weights each backend widens in its own order.
-test "gpu backend: lstm cell (f16) matches CPU" {
-    try expectGpuMatchesCpu(buildLSTMF16, 4 * 32, 3e-3);
+test "gpu backend: every reduce op, dtype and shape of work matches CPU" {
+    inline for (.{ .sum, .mean, .max, .min }) |op| {
+        inline for (reduce_cases) |case| {
+            // Max and min pick an element, so they match exactly; a sum's rounding
+            // depends on the order it adds in.
+            const tol: f32 = switch (op) {
+                .sum => 2e-2,
+                .mean => 1e-4,
+                else => 0,
+            };
+            try expectGpuMatchesCpu(buildReduce(op, .f32, case), case.outputs, tol);
+            // An f16 result rounds to a step of up to 1/32 at these magnitudes.
+            try expectGpuMatchesCpu(buildReduce(op, .f16, case), case.outputs, if (op == .sum) 0.1 else tol);
+            if (op != .mean) try expectGpuMatchesCpuI32(buildReduce(op, .i32, case), case.outputs);
+        }
+    }
+}
+
+fn buildReduceInfinite(comptime op: aion.types.ReduceOp) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const inf = std.math.inf(f32);
+            const data = [_]f32{ -inf, -inf, -inf, inf, inf, inf, -inf, 1, inf };
+            const id = try mgr.createTensor(.f32, &.{ 3, 3 }, .{});
+            try mgr.writeFromPackedScalar(id, std.mem.sliceAsBytes(&data));
+            const x = try g.addInput(.f32, &.{ 3, 3 });
+            try g.bindExternal(x, id);
+            return finishProg(alloc, &g, mgr, try g.addReduceAxis(op, x, -1));
+        }
+    }.build;
+}
+
+test "gpu backend: max and min of infinite rows are infinite, as on the CPU" {
+    // A row of -inf has max -inf, not the most negative finite value: reducing
+    // starts from the true identity.
+    try expectGpuMatchesCpu(buildReduceInfinite(.max), 3, 0);
+    try expectGpuMatchesCpu(buildReduceInfinite(.min), 3, 0);
+}
+
+/// Views the generated kernel takes: permutations that keep the innermost axis
+/// (rows copy), that swap the two innermost (tiles on the CPU), and others;
+/// zero and reflected padding on inner and outer axes; even and odd f16 extents
+/// (word-addressed or not).
+const ViewCase = struct {
+    shape: []const usize,
+    perm: ?[]const usize = null,
+    before: []const usize = &.{},
+    after: []const usize = &.{},
+    mode: aion.types.PadMode = .zero,
+};
+const view_cases = [_]ViewCase{
+    .{ .shape = &.{ 2, 3, 4, 6 }, .perm = &.{ 0, 2, 1, 3 } },
+    .{ .shape = &.{ 3, 40, 37 }, .perm = &.{ 0, 2, 1 } },
+    .{ .shape = &.{ 2, 3, 5 }, .perm = &.{ 2, 0, 1 } },
+    .{ .shape = &.{ 3, 6 }, .before = &.{ 1, 2 }, .after = &.{ 2, 0 } },
+    .{ .shape = &.{ 3, 6 }, .before = &.{ 2, 3 }, .after = &.{ 1, 5 }, .mode = .reflect },
+    .{ .shape = &.{ 2, 7, 4 }, .before = &.{ 1, 0, 0 }, .after = &.{ 0, 0, 0 } },
+    .{ .shape = &.{ 2, 7, 4 }, .before = &.{ 0, 2, 0 }, .after = &.{ 0, 3, 0 }, .mode = .reflect },
+    .{ .shape = &.{ 2, 5 }, .before = &.{ 0, 3 }, .after = &.{ 0, 1 } },
+};
+
+fn buildView(comptime dtype: aion.types.DType, comptime case: ViewCase) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const x = switch (dtype) {
+                .f32 => try makeInput(&g, mgr, case.shape, 401),
+                .f16 => try makeInputF16(&g, mgr, case.shape, 402),
+                .i32 => try makeInputI32Pattern(&g, mgr, case.shape, 403),
+                else => unreachable,
+            };
+            const v = if (case.perm) |p| try g.addViewPermute(x, p) else try g.addPad(x, case.before, case.after, case.mode);
+            return finishProg(alloc, &g, mgr, if (dtype == .f16) try g.addCast(v, .f32) else v);
+        }
+    }.build;
+}
+
+fn viewLen(comptime case: ViewCase) usize {
+    var n: usize = 1;
+    for (case.shape, 0..) |d, i| n *= d + (if (case.perm == null) case.before[i] + case.after[i] else 0);
+    return n;
+}
+
+test "gpu backend: every permutation and padding shape matches CPU, f32 f16 i32" {
+    inline for (view_cases) |case| {
+        try expectGpuMatchesCpu(buildView(.f32, case), viewLen(case), 0);
+        try expectGpuMatchesCpu(buildView(.f16, case), viewLen(case), 0);
+        try expectGpuMatchesCpuI32(buildView(.i32, case), viewLen(case));
+    }
 }
 
 // f16 QUERY (attn_row_qf16 / attn_split_qf16). The output stays f32 on both

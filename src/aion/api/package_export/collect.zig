@@ -157,7 +157,7 @@ fn collectNodeSlice(allocator: std.mem.Allocator, nodes: []const graph_mod.Node)
     return out;
 }
 
-/// The op with its slice attributes owned by `allocator` (the graph owns them in an arena
+/// The op with its size-array attributes owned by `allocator` (the graph owns them in an arena
 /// that does not outlive the export).
 fn cloneOpOwned(allocator: std.mem.Allocator, op: graph_mod.Op) !package_file.NodeOp {
     var out = op;
@@ -169,6 +169,12 @@ fn cloneOpOwned(allocator: std.mem.Allocator, op: graph_mod.Op) !package_file.No
     }
     switch (out) {
         .ViewSliceND => |*sl| sl.starts = try allocator.dupe(usize, sl.starts),
+        .ViewPermute => |*pm| pm.perm = try allocator.dupe(usize, pm.perm),
+        .Pad => |*pd| {
+            pd.before = try allocator.dupe(usize, pd.before);
+            errdefer allocator.free(pd.before);
+            pd.after = try allocator.dupe(usize, pd.after);
+        },
         else => {},
     }
     return out;

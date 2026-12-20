@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const std = @import("std");
 const types = @import("../backend/types.zig");
+const broadcast = @import("../backend/broadcast.zig");
 
 pub const TensorId = u32;
 pub const BlockId = u32;
@@ -25,31 +26,49 @@ pub const Placement = struct {
 };
 
 pub const StepMatMul = struct { c: TensorId, a: TensorId, b: TensorId, alpha: f32, beta: f32 };
-pub const ElementwiseBroadcastKind = enum(u8) {
-    identical,
-    scalar_a,
-    scalar_b,
-    contiguous_suffix_a,
-    contiguous_suffix_b,
-    generic,
+/// What a `Map` step computes for each output element from the same element of
+/// each operand. Operands broadcast against the output, right-aligned.
+pub const MapOp = union(enum) {
+    /// `op(a)`, over f32 or f16.
+    unary: types.UnaryOp,
+    /// `op(a, b)`. A comparison writes i32 1 or 0; the rest keep the operands' dtype.
+    binary: types.ElemwiseBinaryOp,
+    /// `act(a) * b`: an activation the compiler fused into the multiply it feeds.
+    gate: types.UnaryOp,
+    /// `a` where `cond` is nonzero, else `b`. `cond` is i32.
+    where,
+    /// `a` converted to the output's dtype, between any of f32, f16 and i32. A
+    /// float becomes an integer rounded half away from zero, clamped to i32.
+    cast,
+
+    pub fn arity(self: MapOp) usize {
+        return switch (self) {
+            .unary, .cast => 1,
+            .binary, .gate => 2,
+            .where => 3,
+        };
+    }
 };
-pub const ElementwiseBroadcastPlan = struct {
-    kind: ElementwiseBroadcastKind,
-    output_rank: u8,
-    a_broadcast_axes: u8,
-    b_broadcast_axes: u8,
-};
-pub const StepElemwiseBinary = struct {
-    op: types.ElemwiseBinaryOp,
-    /// Read only when `op == .gate`: the activation applied to `a` before the multiply
-    /// (`gate(a, b) = act(a) * b`). Meaningless for every other op.
-    act: types.UnaryOp = .gelu,
+
+/// One elementwise op over up to three operands, `in[0..op.arity()]`.
+pub const StepMap = struct {
+    op: MapOp,
     out: TensorId,
-    a: TensorId,
-    b: TensorId,
-    broadcast: ElementwiseBroadcastPlan,
+    in: [3]TensorId,
+    /// How the operands line up with the output. Shapes are fixed once a program
+    /// is compiled, so the compiler works this out and executions only read it.
+    walk: broadcast.Walk,
+
+    /// The step for `op` from the shapes of `out` and of the operands, in order.
+    pub fn init(op: MapOp, out: TensorId, in: [3]TensorId, out_shape: []const usize, in_shapes: []const []const usize) error{TooLarge}!StepMap {
+        std.debug.assert(in_shapes.len == op.arity());
+        return .{ .op = op, .out = out, .in = in, .walk = try broadcast.Walk.of(out_shape, in_shapes) };
+    }
+
+    pub fn inputs(self: *const StepMap) []const TensorId {
+        return self.in[0..self.op.arity()];
+    }
 };
-pub const StepUnary = struct { op: types.UnaryOp, out: TensorId, a: TensorId };
 pub const StepSoftmax = struct { out: TensorId, a: TensorId, axis: i32 };
 pub const StepConv1D = struct {
     out: TensorId,
@@ -134,8 +153,18 @@ pub const StepRelPosMHA = struct {
     relative_zero_index: usize,
     attn_logits_soft_cap: f32 = 0,
 };
-pub const StepReduceAll = struct { op: types.ReduceOp, out: TensorId, a: TensorId };
-pub const StepReduceAxis = struct { op: types.ReduceOp, out: TensorId, a: TensorId, axis: usize };
+/// `op` over the middle axis of `a` seen as `[outer, len, inner]`, into `out` seen
+/// as `[outer, inner]`: a whole-tensor reduce is `[1, n, 1]`, a last-axis one
+/// `[rows, cols, 1]`. Shapes are fixed once a program is compiled, so the compiler
+/// works the three out; each fits 32 bits, as both backends index in.
+pub const StepReduce = struct {
+    op: types.ReduceOp,
+    out: TensorId,
+    a: TensorId,
+    outer: u32,
+    len: u32,
+    inner: u32,
+};
 /// ArgMax over the last axis (v1): out (i32) = index of max of a along axis.
 pub const StepArgMax = struct { out: TensorId, a: TensorId, axis: usize };
 /// The `k` best values along the last axis and the index each came from, both
@@ -205,9 +234,6 @@ pub const StepSequenceAppend = struct {
     end_index: TensorId,
 };
 
-/// Elementwise scalar-dtype cast (f16 <-> f32 in v1).
-pub const StepCast = struct { out: TensorId, x: TensorId, to_dtype: types.DType };
-
 /// Matmul with B conceptually transposed: C[m,n] = sum_k A[m,k] * B[n,k].
 ///
 /// Shapes:
@@ -220,17 +246,6 @@ pub const StepMatMulNT = struct {
     b: TensorId,
     alpha: f32,
     beta: f32,
-};
-
-pub const StepLSTMCellFused = struct {
-    out_state: TensorId,
-    x: TensorId,
-    h_prev: TensorId,
-    c_prev: TensorId,
-    w_ih: TensorId,
-    w_hh: TensorId,
-    b_ih: ?TensorId,
-    b_hh: ?TensorId,
 };
 
 /// Branch control flow over a scalar i32 predicate (`0=false`, non-zero=true`).
@@ -286,8 +301,79 @@ pub const StepSTFT = struct {
 
 /// View materializations (scalar only in v0).
 pub const StepReshapeScalar = struct { dst: TensorId, src: TensorId };
-pub const StepTranspose2DScalar = struct { dst: TensorId, src: TensorId };
-pub const StepSliceNDScalar = struct { dst: TensorId, src: TensorId, rank: u8, starts: [MAX_RANK]usize };
+
+/// `dst` materializes a strided view of `src`. Along `dst` axis `d` (outermost
+/// first), coordinate `c` reads source coordinate `c - before[d]` of an axis of
+/// `extent[d]` elements `stride[d]` apart, counted from element `base`. A
+/// coordinate outside `[0, extent[d])` is padding: zero, or reflected back inside.
+/// Slices, permutations and padding are all this, and `init` merges the axes a
+/// view keeps contiguous, so a slice of whole rows is one long run.
+pub const StepView = struct {
+    dst: TensorId,
+    src: TensorId,
+    pad: types.PadMode = .zero,
+    rank: u8,
+    base: u32,
+    dims: [MAX_RANK]u32,
+    stride: [MAX_RANK]u32,
+    before: [MAX_RANK]u32,
+    extent: [MAX_RANK]u32,
+
+    /// One axis of a view, before merging. `extent` is the readable source run;
+    /// for an axis with no padding it is `dim`.
+    pub const Axis = struct { dim: usize, stride: usize, before: usize = 0, extent: usize };
+
+    /// `axes` outermost first. Fails when an index would not fit 32 bits, which is
+    /// what both backends address in.
+    pub fn init(dst: TensorId, src: TensorId, pad: types.PadMode, base: usize, axes: []const Axis) error{TooLarge}!StepView {
+        var merged: [MAX_RANK]Axis = undefined;
+        var rank: usize = 0;
+        var total: usize = 1;
+        var last: usize = base;
+        for (axes) |a| {
+            const whole = a.before == 0 and a.extent == a.dim;
+            total = std.math.mul(usize, total, a.dim) catch return error.TooLarge;
+            last = std.math.add(usize, last, (std.math.mul(usize, a.extent -| 1, a.stride) catch return error.TooLarge)) catch return error.TooLarge;
+            // An axis of one unpadded element always reads coordinate 0.
+            if (whole and a.dim == 1) continue;
+            if (rank > 0) {
+                const prev = &merged[rank - 1];
+                if (whole and prev.before == 0 and prev.extent == prev.dim and prev.stride == a.stride * a.dim) {
+                    prev.dim *= a.dim;
+                    prev.extent = prev.dim;
+                    prev.stride = a.stride;
+                    continue;
+                }
+            }
+            merged[rank] = a;
+            rank += 1;
+        }
+        if (rank == 0) {
+            merged[0] = .{ .dim = 1, .stride = 1, .extent = 1 };
+            rank = 1;
+        }
+        if (total > std.math.maxInt(u32) or last > std.math.maxInt(u32)) return error.TooLarge;
+        var s: StepView = .{ .dst = dst, .src = src, .pad = pad, .rank = @intCast(rank), .base = @intCast(base), .dims = @splat(1), .stride = @splat(0), .before = @splat(0), .extent = @splat(1) };
+        for (merged[0..rank], 0..) |a, d| {
+            s.dims[d] = @intCast(a.dim);
+            s.stride[d] = @intCast(a.stride);
+            s.before[d] = @intCast(a.before);
+            s.extent[d] = @intCast(a.extent);
+        }
+        return s;
+    }
+
+    /// Whether axis `d` reads outside its source run anywhere.
+    pub fn padded(self: *const StepView, d: usize) bool {
+        return self.before[d] != 0 or self.extent[d] != self.dims[d];
+    }
+
+    pub fn elems(self: *const StepView) usize {
+        var n: usize = 1;
+        for (self.dims[0..self.rank]) |d| n *= d;
+        return n;
+    }
+};
 
 /// An explicit value crossing between placements.  Transfer lowering decides
 /// whether this becomes a copy, a unified-memory alias + synchronization, or
@@ -301,8 +387,7 @@ pub const StepTransfer = struct {
 
 pub const Step = union(enum) {
     MatMul: StepMatMul,
-    ElemwiseBinary: StepElemwiseBinary,
-    Unary: StepUnary,
+    Map: StepMap,
     Softmax: StepSoftmax,
     Conv1D: StepConv1D,
     Conv2D: StepConv2D,
@@ -314,8 +399,7 @@ pub const Step = union(enum) {
     ArgMax: StepArgMax,
     TopK: StepTopK,
     ScatterRow: StepScatterRow,
-    ReduceAll: StepReduceAll,
-    ReduceAxis: StepReduceAxis,
+    Reduce: StepReduce,
     ConcatScalar: StepConcatScalar,
     Copy: StepCopy,
 
@@ -327,8 +411,6 @@ pub const Step = union(enum) {
 
     SequenceAppend: StepSequenceAppend,
 
-    LSTMCellFused: StepLSTMCellFused,
-
     If: StepIf,
     Loop: StepLoop,
 
@@ -336,10 +418,8 @@ pub const Step = union(enum) {
     STFT: StepSTFT,
 
     ReshapeScalar: StepReshapeScalar,
-    Transpose2DScalar: StepTranspose2DScalar,
-    SliceNDScalar: StepSliceNDScalar,
+    View: StepView,
 
-    Cast: StepCast,
     MatMulNT: StepMatMulNT,
     Transfer: StepTransfer,
 };
@@ -407,14 +487,9 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.a, .read);
             out.add(&s.b, .read);
         },
-        .ElemwiseBinary => |*s| {
+        .Map => |*s| {
             out.add(&s.out, .write);
-            out.add(&s.a, .read);
-            out.add(&s.b, .read);
-        },
-        .Unary => |*s| {
-            out.add(&s.out, .write);
-            out.add(&s.a, .read);
+            for (s.in[0..s.op.arity()]) |*id| out.add(id, .read);
         },
         .Softmax => |*s| {
             out.add(&s.out, .write);
@@ -483,11 +558,7 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.idx, .read);
             out.add(&s.src, .read);
         },
-        .ReduceAll => |*s| {
-            out.add(&s.out, .write);
-            out.add(&s.a, .read);
-        },
-        .ReduceAxis => |*s| {
+        .Reduce => |*s| {
             out.add(&s.out, .write);
             out.add(&s.a, .read);
         },
@@ -524,16 +595,6 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.new_kv, .read);
             out.add(&s.end_index, .read);
         },
-        .LSTMCellFused => |*s| {
-            out.add(&s.out_state, .write);
-            out.add(&s.x, .read);
-            out.add(&s.h_prev, .read);
-            out.add(&s.c_prev, .read);
-            out.add(&s.w_ih, .read);
-            out.add(&s.w_hh, .read);
-            out.addOptional(&s.b_ih, .read);
-            out.addOptional(&s.b_hh, .read);
-        },
         .If => |*s| {
             out.add(&s.cond, .read);
             const n: usize = @intCast(s.output_count);
@@ -561,17 +622,9 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.dst, .write);
             out.add(&s.src, .read);
         },
-        .Transpose2DScalar => |*s| {
+        .View => |*s| {
             out.add(&s.dst, .write);
             out.add(&s.src, .read);
-        },
-        .SliceNDScalar => |*s| {
-            out.add(&s.dst, .write);
-            out.add(&s.src, .read);
-        },
-        .Cast => |*s| {
-            out.add(&s.out, .write);
-            out.add(&s.x, .read);
         },
         .MatMulNT => |*s| {
             out.add(&s.c, if (s.beta == 0) .write else .read_write);
@@ -728,7 +781,8 @@ test "placement verifier requires a step to write where it executes" {
     const gpu: Placement = .{ .kind = .webgpu };
     var steps = [_]PlacedStep{.{
         .placement = gpu,
-        .op = .{ .Unary = .{ .op = .relu, .out = 2, .a = 1 } },
+        // The verifier reads where a step runs and what it touches, not its walk.
+        .op = .{ .Map = .{ .op = .{ .unary = .relu }, .out = 2, .in = .{ 1, 0, 0 }, .walk = undefined } },
     }};
     // `a` is read-only and host-owned, which is a legal upload; `out` is written
     // on the GPU and so cannot be CPU-placed.

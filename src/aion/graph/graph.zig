@@ -58,7 +58,7 @@ pub const Value = struct {
     external_is_param: bool = false,
 };
 
-/// Stable op ids shared by graph ops and serialized package node ops.
+/// Op ids shared by graph ops and serialized package node ops, without gaps.
 pub const OpTag = enum(u16) {
     MatMul = 0,
     ElemwiseBinary = 1,
@@ -70,13 +70,15 @@ pub const OpTag = enum(u16) {
     RMSNorm = 7,
     Reduce = 8,
     Concat = 9,
-    LSTMCell = 10,
-    Copy = 11,
-    ViewReshape = 12,
-    ViewSqueeze = 13,
-    ViewUnsqueeze = 14,
-    ViewTranspose2D = 15,
-    ViewSliceND = 16,
+    Copy = 10,
+    ViewReshape = 11,
+    ViewSqueeze = 12,
+    ViewUnsqueeze = 13,
+    /// The input's axes in another order.
+    ViewPermute = 14,
+    ViewSliceND = 15,
+    /// The input grown along each axis by `before` and `after` elements of padding.
+    Pad = 16,
 
     /// Rotary positional embedding over 1D positions.
     RoPE1D = 17,
@@ -125,6 +127,8 @@ pub const OpTag = enum(u16) {
     /// from. Two outputs: values, then i32 indices.
     TopK = 31,
     MaxPool2D = 32,
+    /// `a` where `cond` is nonzero, else `b`; all three broadcast together.
+    Where = 33,
 };
 
 /// Which keys a query may attend to, as one interval: `[anchor - left, anchor +
@@ -184,10 +188,8 @@ pub const Op = union(OpTag) {
     /// out = alpha * (a @ b) + beta * out
     MatMul: struct { alpha: f32 = 1.0, beta: f32 = 0.0 },
 
-    /// `ElemwiseBinaryOp.gate` is NOT graph vocabulary — it is a step-level schedule
-    /// that `opt/fuse_steps.zig` produces from a `Unary` feeding a `mul`. A gated
-    /// activation is authored as exactly that pair, so no `act`
-    /// parameter is carried here or serialized.
+    /// A gated activation is authored as a `Unary` feeding a `mul`; the compiler
+    /// fuses the pair where it can (`opt/fuse_steps.zig`).
     ElemwiseBinary: struct { op: ElemwiseBinaryOp },
     Unary: struct { op: UnaryOp },
     Softmax: struct { axis: i32 },
@@ -273,21 +275,6 @@ pub const Op = union(OpTag) {
     Reduce: struct { op: ReduceOp, axis: ?i32 = null },
     Concat: struct { axis: i32 },
 
-    /// Fused single-timestep LSTM cell.
-    ///
-    /// Inputs (N=rank-2):
-    /// - x:      [batch, input_size]
-    /// - h_prev: [batch, hidden]
-    /// - c_prev: [batch, hidden]
-    /// - w_ih:   [input_size, 4*hidden]
-    /// - w_hh:   [hidden, 4*hidden]
-    /// - b_ih:   [4*hidden] (optional)
-    /// - b_hh:   [4*hidden] (optional)
-    ///
-    /// Output:
-    /// - state: [batch, 2*hidden] where state[:,0:h]=h_t and state[:,h:2h]=c_t
-    LSTMCell: struct { has_bias: bool },
-
     Copy: void,
 
     /// View ops (lowered into materialization steps in v0).
@@ -310,7 +297,8 @@ pub const Op = union(OpTag) {
     },
     ViewSqueeze: struct { axis: ?i32 = null },
     ViewUnsqueeze: struct { axis: i32 },
-    ViewTranspose2D: void,
+    /// Output axis `i` is input axis `perm[i]`.
+    ViewPermute: struct { perm: []const usize },
     ViewSliceND: struct {
         starts: []const usize,
         /// Only `lens` may be free; a slice's START is a position, not an extent.
@@ -330,6 +318,10 @@ pub const Op = union(OpTag) {
         /// quietly become an empty axis.
         free_dims: []const ?u32 = &.{},
     },
+    /// Each axis grown by `before[i]` and `after[i]` elements: zeros, or the input
+    /// mirrored at its edge without repeating it (`reflect`, as numpy's and
+    /// PyTorch's), which needs both to be smaller than the axis.
+    Pad: struct { before: []const usize, after: []const usize, mode: PadMode },
 
     /// Rotary positional embedding over head dimension using chunked-halves pairing.
     ///
@@ -484,6 +476,18 @@ pub const Op = union(OpTag) {
     /// same restriction `ArgMax` carries.
     TopK: struct { k: usize, axis: i32, largest: bool = true },
     MaxPool2D: @import("window.zig").Pool2D,
+    /// Inputs: cond (i32), a, b (one dtype).
+    Where: void,
+
+    /// A matrix transposed: the permutation `[1, 0]`, which matmuls fold away.
+    pub const transpose2d: Op = .{ .ViewPermute = .{ .perm = &.{ 1, 0 } } };
+
+    pub fn isTranspose2D(self: Op) bool {
+        return switch (self) {
+            .ViewPermute => |p| p.perm.len == 2 and p.perm[0] == 1 and p.perm[1] == 0,
+            else => false,
+        };
+    }
 };
 
 pub const InputArity = union(enum) {
@@ -517,12 +521,12 @@ pub fn opInputArity(op: Op) InputArity {
         .Attention => |a| .{ .exact = 3 + @as(usize, @intFromBool(a.has_query_positions)) + @as(usize, @intFromBool(a.has_kv_lengths)) },
         .Reduce => .{ .exact = 1 },
         .Concat => .{ .at_least = 1 },
-        .LSTMCell => |lc| .{ .exact = if (lc.has_bias) 7 else 5 },
         .Copy => .{ .exact = 1 },
         .ViewReshape => .{ .exact = 1 },
         .ViewSqueeze => .{ .exact = 1 },
         .ViewUnsqueeze => .{ .exact = 1 },
-        .ViewTranspose2D => .{ .exact = 1 },
+        .ViewPermute => .{ .exact = 1 },
+        .Pad => .{ .exact = 1 },
         .ViewSliceND => .{ .exact = 1 },
         .RoPE1D => .{ .exact = 2 },
         .SequenceAppend => .{ .exact = 3 },
@@ -537,6 +541,7 @@ pub fn opInputArity(op: Op) InputArity {
         .ScatterRow => .{ .exact = 3 },
         .Gather => .{ .exact = 2 },
         .MaxPool2D => .{ .exact = 1 },
+        .Where => .{ .exact = 3 },
         .Dim => .{ .exact = 1 },
         .Iota => .{ .exact = 1 },
         .TopK => .{ .exact = 1 },
@@ -755,6 +760,8 @@ pub const Graph = struct {
                 .lens = try dup(aa, x.lens),
                 .free_dims = try dupSyms(aa, x.free_dims),
             } },
+            .ViewPermute => |x| .{ .ViewPermute = .{ .perm = try dup(aa, x.perm) } },
+            .Pad => |x| .{ .Pad = .{ .before = try dup(aa, x.before), .after = try dup(aa, x.after), .mode = x.mode } },
             else => op,
         };
     }
@@ -968,6 +975,10 @@ pub const Graph = struct {
 
     pub fn addUnary(self: *Self, op: UnaryOp, a: ValueId) GraphError!ValueId {
         return self.addNodeInternal(.{ .Unary = .{ .op = op } }, &[_]ValueId{a});
+    }
+
+    pub fn addWhere(self: *Self, cond: ValueId, a: ValueId, b: ValueId) GraphError!ValueId {
+        return self.addNodeInternal(.Where, &[_]ValueId{ cond, a, b });
     }
 
     /// Softmax over the specified axis (negative axes are allowed).
@@ -1223,26 +1234,6 @@ pub const Graph = struct {
         return self.addNodeInternal(.{ .Cast = .{ .to_dtype = to_dtype } }, &[_]ValueId{x});
     }
 
-    pub fn addLSTMCell(
-        self: *Self,
-        x: ValueId,
-        h_prev: ValueId,
-        c_prev: ValueId,
-        w_ih: ValueId,
-        w_hh: ValueId,
-        b_ih: ?ValueId,
-        b_hh: ?ValueId,
-    ) GraphError!ValueId {
-        // Bias policy: either both provided or both omitted.
-        if ((b_ih != null) != (b_hh != null)) return GraphError.InvalidArgument;
-
-        const op: Op = .{ .LSTMCell = .{ .has_bias = (b_ih != null) } };
-        if (b_ih) |b0| {
-            return self.addNodeInternal(op, &[_]ValueId{ x, h_prev, c_prev, w_ih, w_hh, b0, b_hh.? });
-        }
-        return self.addNodeInternal(op, &[_]ValueId{ x, h_prev, c_prev, w_ih, w_hh });
-    }
-
     pub fn addRFFT(self: *Self, x: ValueId) GraphError!ValueId {
         return self.addNodeInternal(.RFFT, &[_]ValueId{x});
     }
@@ -1289,8 +1280,17 @@ pub const Graph = struct {
         return self.addNodeInternal(.{ .ViewUnsqueeze = .{ .axis = axis } }, &[_]ValueId{a});
     }
 
-    pub fn addViewTranspose2D(self: *Self, a: ValueId) GraphError!ValueId {
-        return self.addNodeInternal(.ViewTranspose2D, &[_]ValueId{a});
+    pub fn addViewPermute(self: *Self, a: ValueId, perm: []const usize) GraphError!ValueId {
+        if (perm.len == 0 or perm.len > MAX_RANK) return GraphError.InvalidArgument;
+        return self.addNodeInternal(.{ .ViewPermute = .{ .perm = try self.dupeShape(perm) } }, &[_]ValueId{a});
+    }
+
+    pub fn addPad(self: *Self, a: ValueId, before: []const usize, after: []const usize, mode: PadMode) GraphError!ValueId {
+        if (before.len == 0 or before.len != after.len or before.len > MAX_RANK) return GraphError.InvalidArgument;
+        return self.addNodeInternal(
+            .{ .Pad = .{ .before = try self.dupeShape(before), .after = try self.dupeShape(after), .mode = mode } },
+            &[_]ValueId{a},
+        );
     }
 
     pub fn addViewSliceND(self: *Self, a: ValueId, starts: []const usize, lens: []const usize) GraphError!ValueId {

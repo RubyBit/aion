@@ -52,6 +52,9 @@ pub const Pipelines = struct {
     entries: std.StringHashMap(Built), // key: "<kernel>\x00<entry>" (owned)
     /// The runtime checks modules are compiled with (see the module doc).
     checks: c.WGPUShaderRuntimeChecks,
+    /// Names and sources of the kernels generated at run time (`getGenerated`),
+    /// which the module and entry caches borrow.
+    generated: std.ArrayList([]const u8) = .empty,
     /// Concurrent runs record on different threads and share these caches.
     mutex: std.Io.Mutex = .init,
 
@@ -81,6 +84,8 @@ pub const Pipelines = struct {
         var mit = self.modules.valueIterator();
         while (mit.next()) |m| fns.wgpuShaderModuleRelease(m.*);
         self.modules.deinit();
+        for (self.generated.items) |bytes| self.allocator.free(bytes);
+        self.generated.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -100,6 +105,26 @@ pub const Pipelines = struct {
     pub fn get(self: *Self, kernel: KernelDesc, entry: [:0]const u8) error{ExecutionFailed}!Built {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        return self.getLocked(kernel, entry);
+    }
+
+    /// Get-or-build entry `entry` of a kernel generated at run time, named `name`.
+    /// `source.render(allocator)` writes its WGSL, and runs only the first time the
+    /// name is asked for; the cache keeps its own copies of the name and source.
+    pub fn getGenerated(self: *Self, name: []const u8, entry: [:0]const u8, source: anytype) error{ExecutionFailed}!Built {
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        if (self.modules.getKey(name)) |owned| return self.getLocked(.{ .name = owned, .wgsl = "" }, entry);
+
+        self.generated.ensureUnusedCapacity(self.allocator, 2) catch return error.ExecutionFailed;
+        const owned_name = self.allocator.dupe(u8, name) catch return error.ExecutionFailed;
+        self.generated.appendAssumeCapacity(owned_name);
+        const wgsl = source.render(self.allocator) catch return error.ExecutionFailed;
+        self.generated.appendAssumeCapacity(wgsl);
+        return self.getLocked(.{ .name = owned_name, .wgsl = wgsl }, entry);
+    }
+
+    fn getLocked(self: *Self, kernel: KernelDesc, entry: [:0]const u8) error{ExecutionFailed}!Built {
         var key_buf: [128]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{s}\x00{s}", .{ kernel.name, entry }) catch return error.ExecutionFailed;
         if (self.entries.get(key)) |b| return b;

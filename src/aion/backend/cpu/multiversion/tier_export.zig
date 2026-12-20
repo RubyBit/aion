@@ -31,8 +31,8 @@ const tier_kinds = @import("tier_kinds.zig");
 const lanes: usize = opts.lanes;
 
 /// Which kernels this tier carries, as `build.zig` declared them.
-const quant_gemm: tier_kinds.QuantGemm = @enumFromInt(opts.quant_enc);
-const f32_gemm: tier_kinds.F32Gemm = @enumFromInt(opts.f32_gemm);
+const quant_gemm: tier_kinds.QuantGemm = @fromBackingInt(opts.quant_enc);
+const f32_gemm: tier_kinds.F32Gemm = @fromBackingInt(opts.f32_gemm);
 
 /// The tier's three packed f32 GEMM variants (small/medium/large).
 const matmul_table: [3]matmul_registry.F32Kernels = if (f32_gemm == .sme) .{

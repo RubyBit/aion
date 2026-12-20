@@ -29,7 +29,7 @@ const TensorId = manager_mod.TensorId;
 
 pub const Error = graph_mod.GraphError || file.PackageError;
 
-/// No parameter bound to this value. Matches `api/loaded_model/params.zig`.
+/// No parameter bound to this value. Matches `api/model/params.zig`.
 pub const no_param: TensorId = std.math.maxInt(TensorId);
 
 pub const Template = struct {

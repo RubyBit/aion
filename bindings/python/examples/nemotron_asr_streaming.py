@@ -26,17 +26,11 @@ import os
 
 import numpy as np
 
-import aion
 
 from _common import add_device_args, load_model_with_device, read_aion_metadata
 
 SAMPLE_RATE = 16000
 HOP = 160
-
-
-def _i32(ctx, arr) -> "aion.Tensor":
-    """Bind an i32 tensor."""
-    return aion.Tensor(np.asarray(arr, np.int32).tolist(), ctx=ctx, dtype=aion.int32)
 
 
 def _fit_samples(audio: np.ndarray, n: int) -> np.ndarray:
@@ -50,28 +44,22 @@ def run_offline(model_path: str, md: dict, audio: np.ndarray, threads, args):
 
     The fixed audio window (t_mel) comes from package metadata; audio is
     padded/truncated to it. Decode state is exposed as named Loop carries; only
-    the inputs with a non-zero initial value are bound (audio, the active flag,
-    blank-SOS last_token) — the runtime auto-initializes every unbound input to
-    zeros (LSTM state, frame/sym/count bookkeeping, the token buffer).
+    the inputs with a non-zero start are given (audio, the active flag) and the
+    blank-SOS last_token is set as state — every input not given is zeros (LSTM
+    state, frame/sym/count bookkeeping, the token buffer).
     """
     t_mel = int(md["t_mel"])
     blank = int(md["blank_id"])
     m, dev = load_model_with_device(model_path, args, thread_count=threads)
+    s = m.session()
     print(f"device: {dev}")
-    ctx = m.context
     n = (t_mel - 1) * HOP  # samples whose center-STFT yields t_mel frames
     a = _fit_samples(audio, n).astype(np.float32)
-    m.bind_input("audio", aion.Tensor(a.reshape(n, 1), ctx=ctx))
-    m.bind_input("active_in", _i32(ctx, 1))
-    m.bind_input("last_in", _i32(ctx, blank))
-    m.run()
-    oc = m.output_tensor("out_count")
-    count = int(oc.item())
-    oc.close()
-    ot = m.output_tensor("out_tokens")
-    toks = [int(x) for x in ot.numpy().reshape(-1)]
-    ot.close()
-    return toks[:count]
+    s.set_state("last_in", np.array([blank], np.int32))
+    out = s.run({"audio": a.reshape(n, 1), "active_in": np.ones(1, np.int32)},
+                outputs=("out_count", "out_tokens"))
+    count = int(out["out_count"].reshape(-1)[0])
+    return [int(x) for x in out["out_tokens"].reshape(-1)][:count]
 
 
 def _calc_len(length):
@@ -86,51 +74,26 @@ def run_streaming(model_path: str, md: dict, audio: np.ndarray, sp, threads, arg
     Per chunk (= att_right+1 encoder frames) it slides a left-context audio
     window and threads ALL state — per-layer projected-K/V + conv caches and the
     decode state (last_token + LSTM h/c) — via IoAlias, so it streams
-    indefinitely. All streaming state lives *inside the runtime*: the IoAlias'd
-    inputs start at zero, so they are left UNBOUND and the runtime auto-zeros
-    each once and carries it across runs (LoadModelOptions.auto_init_inputs).
-    Only a few inputs are bound: audio/cache_mask (rewritten in place each
-    chunk) and the per-run decode bookkeeping (frame/sym/count/active/toks),
-    Loop carries re-seeded to their start values each chunk. `last_in` also
-    needs an explicit seed because it starts at the (non-zero) blank SOS token.
+    indefinitely. All streaming state lives *inside the session*: it starts at
+    zero and the session carries it across runs; only `last_in` is set, because
+    it starts at the (non-zero) blank SOS token. Each run is given the chunk's
+    audio and attention mask and the active flag; the other per-run decode
+    bookkeeping (frame/sym/count/toks Loop carries) starts at zero, which is
+    what an input not given is.
     """
     chunk = int(md["chunk"])
     att_left = int(md["att_left"])
     t_kv = int(md["t_kv"])
     wmel = int(md["window_mel"])
-    max_out = int(md["max_out"])
     blank = int(md["blank_id"])
     wsamp = (wmel - 1) * HOP
     step = chunk * 8 * HOP                    # new audio samples per chunk
     pad = int(md["sub_drop"]) * 8 * HOP       # front-pad: chunk c window = buf[c*step : +wsamp]
     m, dev = load_model_with_device(model_path, args, thread_count=threads)
+    s = m.session()
     print(f"device: {dev}")
-    ctx = m.context
-    fn = lambda a: aion.Tensor(a, ctx=ctx)
-
-    # Per-run inputs (rewritten in place each chunk) — bound once.
-    t_audio = fn(np.zeros((wsamp, 1), np.float32))
-    t_mask = fn(np.zeros((chunk, t_kv), np.float32))
-    t_frame, t_sym = _i32(ctx, 0), _i32(ctx, 0)
-    t_count, t_active = _i32(ctx, 0), _i32(ctx, 1)
-
-    # New exports use a rank-1 token buffer. Accept older packages whose
-    # converter emitted the equivalent [max_out, 1] scalar-row representation.
-    toks_index = m.input_names().index("toks_in")
-    toks_rank = m.input_rank(toks_index)
-    if toks_rank not in (1, 2):
-        raise ValueError(f"unsupported toks_in rank: {toks_rank}")
-    toks_shape = (max_out,) if toks_rank == 1 else (max_out, 1)
-    t_toks = aion.Tensor.zeros(toks_shape, ctx=ctx, dtype=aion.int32)
-
-    m.bind_input("audio", t_audio)
-    m.bind_input("cache_mask", t_mask)
-    m.bind_input("frame_in", t_frame)
-    m.bind_input("sym_in", t_sym)
-    m.bind_input("count_in", t_count)
-    m.bind_input("active_in", t_active)
-    m.bind_input("toks_in", t_toks)
-    m.bind_input("last_in", _i32(ctx, blank))
+    s.set_state("last_in", np.array([blank], np.int32))
+    active = np.ones(1, np.int32)
 
     tokens = []
     buf = np.concatenate([np.zeros(pad, np.float32), audio.astype(np.float32)])
@@ -144,20 +107,10 @@ def run_streaming(model_path: str, md: dict, audio: np.ndarray, sp, threads, arg
         thr = max(0, att_left - c * chunk)
         mask = np.full((chunk, t_kv), -1e9, np.float32)
         mask[:, [j for j in range(t_kv) if thr <= j < att_left + real]] = 0.0
-        t_audio.copy_from(w.reshape(wsamp, 1))
-        t_mask.copy_from(mask)
-        t_frame.copy_from(0)
-        t_sym.copy_from(0)
-        t_count.copy_from(0)
-        t_active.copy_from(1)
-        t_toks.copy_from(0)
-        m.run()
-        oc = m.output_tensor("out_count")
-        cnt = int(oc.item())
-        oc.close()
-        ot = m.output_tensor("out_tokens")
-        tokens += [int(x) for x in ot.numpy().reshape(-1)][:cnt]
-        ot.close()
+        out = s.run({"audio": w.reshape(wsamp, 1), "cache_mask": mask, "active_in": active},
+                    outputs=("out_count", "out_tokens"))
+        cnt = int(out["out_count"].reshape(-1)[0])
+        tokens += [int(x) for x in out["out_tokens"].reshape(-1)][:cnt]
         t_ms = (c + 1) * step * 1000 // SAMPLE_RATE
         print(f"[{t_ms:6d}ms] {sp.DecodeIds([int(t) for t in tokens])}")
     return tokens

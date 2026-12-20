@@ -11,6 +11,7 @@ const graph_mod = @import("../graph.zig");
 const infer_mod = @import("../infer.zig");
 const opt_mod = @import("../opt.zig");
 const matmul_rows = @import("matmul_rows.zig");
+const loop_carries = @import("loop_carries.zig");
 const placement = @import("placement.zig");
 const workspace = @import("workspace.zig");
 const allocation = @import("allocation.zig");
@@ -1083,6 +1084,11 @@ pub fn compileGraph(
         for (owned_tensors.items) |tid| mgr.releaseTensorData(tid) catch {};
         owned_tensors.deinit(allocator);
     }
+    var constant_tensors: std.ArrayList(TensorId) = .empty;
+    errdefer {
+        for (constant_tensors.items) |tid| mgr.releaseTensorData(tid) catch {};
+        constant_tensors.deinit(allocator);
+    }
 
     // External bindings.
     for (graph.values.items, 0..) |v, i| {
@@ -1112,7 +1118,20 @@ pub fn compileGraph(
         blocks.deinit(allocator);
     }
 
-    var ctx: allocation.Context = .{ .allocator = allocator, .mgr = mgr, .device = target.device, .value_tensor = value_tensor, .value_has_tensor = value_has_tensor, .value_is_param = value_is_param, .owned_tensors = &owned_tensors };
+    const carries_in_place = try loop_carries.inPlace(allocator, graph);
+    defer allocator.free(carries_in_place);
+
+    var ctx: allocation.Context = .{
+        .allocator = allocator,
+        .mgr = mgr,
+        .device = target.device,
+        .value_tensor = value_tensor,
+        .value_has_tensor = value_has_tensor,
+        .value_is_param = value_is_param,
+        .value_carries_in_place = carries_in_place,
+        .owned_tensors = &owned_tensors,
+        .constant_tensors = &constant_tensors,
+    };
 
     // Lower nodes in order, skipping any whose results nothing asked for.
     const live: []bool = try liveNodes(allocator, graph);
@@ -1132,6 +1151,7 @@ pub fn compileGraph(
     };
     errdefer {
         for (compiled.owned_tensors) |tid| mgr.releaseTensorData(tid) catch {};
+        for (compiled.constant_tensors) |tid| mgr.releaseTensorData(tid) catch {};
         compiled.deinit();
     }
     compiled.blocks = try blocks.toOwnedSlice(allocator);
@@ -1148,6 +1168,7 @@ pub fn compileGraph(
     defer view_alias.deinit();
     try workspace.plan(allocator, mgr, &compiled, owned_tensors.items, &view_alias);
     compiled.owned_tensors = try owned_tensors.toOwnedSlice(allocator);
+    compiled.constant_tensors = try constant_tensors.toOwnedSlice(allocator);
     compiled.validatePlacements() catch return CompileError.InvalidArgument;
     return compiled;
 }
@@ -1196,6 +1217,66 @@ fn lowerRegionBlock(
     const id: executable.BlockId = @intCast(blocks.items.len);
     blocks.append(allocator, .{ .steps = block_steps }) catch return CompileError.OutOfMemory;
     return id;
+}
+
+const LoopBody = struct {
+    block: executable.BlockId,
+    outputs: [executable.MAX_LOOP_CARRIED]TensorId,
+};
+
+/// Lower a loop body whose initial values already name `carried`. After a trip
+/// each carry takes the buffer of the body's matching output (the CPU swaps them,
+/// the GPU copies them in order), which is right only for a buffer the body itself
+/// wrote this trip and no other output uses. A body that returns its own carry
+/// unchanged keeps it; one that returns anything else it did not compute (another
+/// carry, an outer value) gets that copied into a buffer of its own first.
+fn lowerLoopBody(
+    allocator: std.mem.Allocator,
+    graph: *graph_mod.Graph,
+    rows: *const matmul_rows.Rows,
+    region: graph_mod.Region,
+    mgr: *StorageManager,
+    ctx: anytype,
+    blocks: *std.ArrayList(executable.Block),
+    carried: []const TensorId,
+) CompileError!LoopBody {
+    var region_steps: std.ArrayList(PlacedStep) = .empty;
+    errdefer region_steps.deinit(allocator);
+
+    for (region.nodes) |rnode| {
+        try lowerTraced(allocator, graph, rows, rnode, mgr, ctx, &region_steps, blocks);
+    }
+
+    var outputs: [executable.MAX_LOOP_CARRIED]TensorId = @splat(0);
+    for (region.outputs, 0..) |out_value, i| {
+        const tid = try ensureAnyTensor(ctx, @intCast(out_value));
+        const unchanged = tid == carried[i];
+        const computed = regionComputes(region, out_value);
+        const shared = std.mem.indexOfScalar(TensorId, outputs[0..i], tid) != null or
+            std.mem.indexOfScalar(TensorId, carried, tid) != null;
+        if (unchanged or (computed and !shared)) {
+            outputs[i] = tid;
+            continue;
+        }
+        const v = graph.values.items[@intCast(out_value)];
+        outputs[i] = try ctx.allocTensor(v.dtype.?, v.shape);
+        try appendStepChecked(allocator, mgr, &region_steps, .{ .Copy = .{ .dst = outputs[i], .src = tid } });
+    }
+
+    const block_steps: []PlacedStep = try region_steps.toOwnedSlice(allocator);
+    errdefer allocator.free(block_steps);
+    const id: executable.BlockId = @intCast(blocks.items.len);
+    blocks.append(allocator, .{ .steps = block_steps }) catch return CompileError.OutOfMemory;
+    return .{ .block = id, .outputs = outputs };
+}
+
+/// Whether one of `region`'s nodes produces `value`.
+fn regionComputes(region: graph_mod.Region, value: graph_mod.ValueId) bool {
+    for (region.nodes) |rnode| {
+        if (rnode.output == value) return true;
+        if (std.mem.indexOfScalar(graph_mod.ValueId, rnode.extra_outputs, value) != null) return true;
+    }
+    return false;
 }
 
 /// `lowerNode`, reporting which op refused. A rejected `compileRequire` is
@@ -1504,7 +1585,7 @@ fn lowerNode(
             // Specialization-time constants, written once here rather than computed
             // by a runtime kernel.
             const input_v = values[@intCast(node.inputs[0])];
-            const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
+            const out = try ctx.constantValueTensor(out_idx, out_dt, out_shape);
             const count = try elemCount(out_shape);
             const ints = allocator.alloc(i32, count) catch return CompileError.OutOfMemory;
             defer allocator.free(ints);
@@ -1526,7 +1607,7 @@ fn lowerNode(
                 },
                 else => unreachable,
             }
-            try mgr.writeFromPackedScalar(out, std.mem.sliceAsBytes(ints));
+            try mgr.root().writeFromPackedScalar(out, std.mem.sliceAsBytes(ints));
         },
 
         .Gather => |gg| {
@@ -1626,30 +1707,50 @@ fn lowerNode(
             if (n == 0 or n > executable.MAX_LOOP_CARRIED) return CompileError.InvalidArgument;
             if (node.extra_outputs.len + 1 != n or body_region.outputs.len != n) return CompileError.InvalidArgument;
 
+            // The carries are the loop's outputs. Where nothing but this loop reads an
+            // initial value, the loop changes it in place; anywhere else the carry is
+            // a buffer of its own that starts as a copy, so the initial value reads
+            // the same after the loop, another loop may start from it, and it may be
+            // a weight (`loop_carries.zig`).
+            var init_arr: [executable.MAX_LOOP_CARRIED]TensorId = @splat(0);
             var carried_arr: [executable.MAX_LOOP_CARRIED]TensorId = @splat(0);
-            for (0..n) |i| carried_arr[i] = try input(ctx, node, i);
-
-            const body_block = try lowerRegionBlock(allocator, graph, rows, body_region, mgr, ctx, blocks);
-
-            var body_arr: [executable.MAX_LOOP_CARRIED]TensorId = @splat(0);
             for (0..n) |i| {
-                body_arr[i] = try ensureAnyTensor(ctx, @intCast(body_region.outputs[i]));
-                // After the loop the carried tensors hold the final state; map
-                // each loop output (primary + extras) onto its carry buffer.
+                // Inside the body an initial value names its carry, so two carries
+                // cannot start from one value.
+                for (node.inputs[0..i]) |prev| if (prev == node.inputs[i]) return CompileError.InvalidArgument;
+                init_arr[i] = try input(ctx, node, i);
                 const out_value: usize = if (i == 0) out_idx else @intCast(node.extra_outputs[i - 1]);
-                ctx.value_tensor[out_value] = carried_arr[i];
-                ctx.value_has_tensor[out_value] = true;
+                const shared_constant = std.mem.indexOfScalar(TensorId, ctx.constant_tensors.items, init_arr[i]) != null;
+                if (ctx.value_carries_in_place[@intCast(node.inputs[i])] and !shared_constant) {
+                    carried_arr[i] = init_arr[i];
+                    ctx.value_tensor[out_value] = init_arr[i];
+                    ctx.value_has_tensor[out_value] = true;
+                    continue;
+                }
+                const v = values[out_value];
+                carried_arr[i] = try ctx.ensureValueTensor(out_value, v.dtype.?, v.shape);
+                try appendStepChecked(allocator, mgr, steps, .{ .Copy = .{ .dst = carried_arr[i], .src = init_arr[i] } });
             }
+
+            if (traceEnabled()) {
+                var in_place: usize = 0;
+                for (0..n) |i| in_place += @intFromBool(carried_arr[i] == init_arr[i]);
+                std.debug.print("[aion][compile] loop: {d} of {d} carries in place\n", .{ in_place, n });
+            }
+            for (0..n) |i| ctx.value_tensor[@intCast(node.inputs[i])] = carried_arr[i];
+            const lowered = lowerLoopBody(allocator, graph, rows, body_region, mgr, ctx, blocks, carried_arr[0..n]);
+            for (0..n) |i| ctx.value_tensor[@intCast(node.inputs[i])] = init_arr[i];
+            const body = try lowered;
 
             try appendStepChecked(allocator, mgr, steps, .{ .Loop = .{
                 .trip_count = null,
                 .static_max_trip_count = lp.static_max_trip_count,
                 .cond = if (lp.cond_carry) |ci| carried_arr[ci] else null,
                 .check_before = lp.check_before,
-                .body_block = body_block,
+                .body_block = body.block,
                 .carried_count = @intCast(n),
                 .carried = carried_arr,
-                .body_carried_outputs = body_arr,
+                .body_carried_outputs = body.outputs,
             } });
         },
 

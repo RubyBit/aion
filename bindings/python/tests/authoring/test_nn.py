@@ -35,8 +35,9 @@ def b(ctx):
 def run(b, out, feed):
     """Compile `out` and run it once against `feed`."""
     model = b.compile({"y": out})
+    session = model.session()
     try:
-        return model.run_numpy(feed)["y"]
+        return session.run(feed)["y"]
     finally:
         model.close()
 
@@ -151,7 +152,7 @@ def run_q8(w, x, *, rows):
         xi = bb.input(x.shape).rename("x")
         if rows:
             return run(bb, nn.Linear(w, dtype=aion.q8_0)(xi), {"x": x})
-        wi = bb.param_named(np.ascontiguousarray(w.T), "w", dtype=aion.q8_0)
+        wi = bb.param(np.ascontiguousarray(w.T), "w", dtype=aion.q8_0)
         return run(bb, bb.matmul(xi, wi), {"x": x})
 
 
@@ -313,16 +314,45 @@ def test_module_list_registers_indexed_children(b):
 
 
 def test_a_layer_applied_twice_keeps_one_identity(b):
-    """Re-applying a layer must not re-number its scope or rebind its weights."""
-    lin = nn.Linear(np.eye(2, dtype=np.float32))
+    """Re-applying a layer must not rebind its weights."""
+    lin = nn.Linear(np.eye(2, dtype=np.float32), name="fc")
     x = b.input((1, 2))
     y1 = lin(x)
     y2 = lin(y1)
     assert y1.id != y2.id
     # One parameter, bound once.
     assert sum(1 for _ in lin.named_parameters(b)) == 1
-    assert b.has_param_named("Linear#0/weight")
-    assert not b.has_param_named("Linear#1/weight")
+    assert b.has_param_named("fc/weight")
+
+
+def test_an_unnamed_layer_binds_in_its_callers_scope(b):
+    x = b.input((1, 2))
+    with b.scope("block"):
+        nn.Linear(np.eye(2, dtype=np.float32))(x)
+    assert b.has_param_named("block/weight")
+
+
+def test_two_unnamed_layers_in_one_scope_are_refused_not_numbered(b):
+    x = b.input((1, 2))
+    nn.Linear(np.eye(2, dtype=np.float32))(x)
+    with pytest.raises(aion.AionError, match='two different weights are named "weight"') as info:
+        nn.Linear(2 * np.eye(2, dtype=np.float32))(x)
+    assert info.value.diagnostic is not None
+    assert info.value.diagnostic.code == "WeightNameTaken"
+
+
+def test_a_parameter_passed_to_two_layers_is_one_weight(b):
+    embed = nn.Embedding(np.arange(6, dtype=np.float32).reshape(3, 2), name="embed")
+    ids = b.input((1, 2), dtype=aion.int32)
+    embed(ids)
+    # A tied head: the embedding's Parameter, not its array, so one table.
+    head = nn.Linear(embed.weight, name="lm_head")
+    head(b.input((1, 2)))
+    assert b.has_param_named("embed/weight")
+    assert not b.has_param_named("lm_head/weight")
+    tied, table = head.weight.binding(b), embed.weight.binding(b)
+    assert tied is not None and table is not None
+    assert tied.id == table.id
 
 
 def test_cached_attention_reader_layer_has_no_kv_projections(b):
@@ -335,8 +365,8 @@ def test_cached_attention_reader_layer_has_no_kv_projections(b):
             eye, eye, heads=1, kv_heads=1, head_dim=2, scale=1.0, **kw  # type: ignore[arg-type]
         )
 
-    writer = attn(k_proj=eye, v_proj=eye)
-    reader = attn()
+    writer = attn(k_proj=eye, v_proj=eye, name="w")
+    reader = attn(name="r")
 
     x = b.input((1, 1, 2)).rename("x")
     q_w, k_w, v_w = writer.project(x)
@@ -430,8 +460,9 @@ def test_relpos_self_attention_project_then_attend_equals_forward(b):
 
     feed = {"x": np.random.default_rng(1).standard_normal((1, 3, d)).astype(np.float32)}
     model = b.compile({"whole": whole, "split": split})
+    session = model.session()
     try:
-        got = model.run_numpy(feed)
+        got = session.run(feed)
     finally:
         model.close()
     np.testing.assert_array_equal(got["whole"], got["split"])
@@ -455,25 +486,30 @@ def test_relpos_self_attention_infers_head_geometry_from_pos_emb():
 
 @pytest.mark.parametrize("nt", [False, True])
 def test_a_quantized_weight_blocks_the_way_its_reader_contracts(b, nt):
-    # Nothing names an axis: the core picks the one the matmul contracts over,
-    # which must be exactly what an explicit `quant_axis` would have chosen.
+    # Nothing names an axis: the core picks the one the matmul contracts over (K).
+    # Columns of very different magnitude tell: blocked along K, each block holds
+    # one column and keeps it accurate; blocked any other way, the small columns
+    # share a scale with the large ones and round to zero.
     rng = np.random.default_rng(2)
-    w = (rng.standard_normal((64, 64)) * 0.1).astype(np.float32)
-    x = (rng.standard_normal((3, 64)) * 0.5).astype(np.float32)
+    scale = 10.0 ** (np.arange(64) % 4 - 2)  # per output column
+    w = (rng.standard_normal((64, 64)) * scale).astype(np.float32)  # [K, N]
+    x = rng.standard_normal((3, 64)).astype(np.float32)
 
-    def build(builder, **axis):
-        xi = builder.input((3, 64)).rename("x")
-        wi = builder.param_named(w, "w", dtype=aion.q8_0, **axis)
-        return run(builder, builder.matmul(xi, wi.T if nt else wi), {"x": x})
-
-    got = build(b)
-    with aion.Builder(ctx=b._ctx_owner) as b2:
-        want = build(b2, quant_axis=1 if nt else 0)
-    np.testing.assert_array_equal(got, want)
+    xi = b.input((3, 64)).rename("x")
+    if nt:
+        wi = b.param(np.ascontiguousarray(w.T), "w", dtype=aion.q8_0)  # [N, K]
+        y = b.matmul(xi, wi.T)
+    else:
+        wi = b.param(w, "w", dtype=aion.q8_0)
+        y = b.matmul(xi, wi)
+    got = run(b, y, {"x": x})
+    want = x @ w
+    rel = np.abs(got - want).max(axis=0) / np.abs(want).max(axis=0)
+    assert rel.max() < 0.15  # along any other axis the small columns are ~100% off
 
 
 def test_a_quantized_weight_read_along_two_axes_is_rejected(b):
-    w = b.param_named(np.ones((64, 64), dtype=np.float32), "w", dtype=aion.q8_0)
+    w = b.param(np.ones((64, 64), dtype=np.float32), "w", dtype=aion.q8_0)
     x = b.input((1, 64)).rename("x")
     b.matmul(x, w)
     # The first reader fixed the axis, so the second fails where it is added.
@@ -495,11 +531,12 @@ def _layer_outputs(ctx, w, table, x, ids):
     with aion.Builder(ctx=ctx) as bb:
         xi = bb.input(x.shape).rename("x")
         ii = bb.input(ids.shape, dtype=aion.int32).rename("ids")
-        y = nn.Linear(w, dtype=aion.q8_0)(xi)
-        e = nn.Embedding(table, dtype=aion.q8_0)(ii)
+        y = nn.Linear(w, dtype=aion.q8_0, name="fc")(xi)
+        e = nn.Embedding(table, dtype=aion.q8_0, name="embed")(ii)
         model = bb.compile({"y": y, "e": e})
+        session = model.session()
         try:
-            return model.run_numpy({"x": x, "ids": ids})
+            return session.run({"x": x, "ids": ids})
         finally:
             model.close()
 
@@ -556,7 +593,7 @@ def test_the_core_owns_a_viewed_weight_until_it_has_read_it(ctx):
     with aion.Builder(ctx=ctx) as bb:
         src = w.copy()
         alive = weakref.ref(src)
-        wv = bb.param_named(src, "w", dtype=aion.q8_0)
+        wv = bb.param(src, "w", dtype=aion.q8_0)
         del src
         gc.collect()
         assert alive() is not None, "released before it was read"
@@ -564,8 +601,9 @@ def test_the_core_owns_a_viewed_weight_until_it_has_read_it(ctx):
         gc.collect()
         assert alive() is None, "still held after it was quantized"
         model = bb.compile({"y": y})
+        session = model.session()
         try:
-            got = model.run_numpy({"x": x})["y"]
+            got = session.run({"x": x})["y"]
         finally:
             model.close()
     want = _layer_outputs(ctx, w, _exact_in("f16", (4, 64), 1), x, np.zeros((1, 1), np.int32))["y"]
@@ -579,7 +617,7 @@ def test_a_viewed_weight_nothing_reads_is_released_with_the_builder(ctx):
     src = _exact_in("f16", (64, 32), 10)
     alive = weakref.ref(src)
     with aion.Builder(ctx=ctx) as bb:
-        bb.param_named(src, "w", dtype=aion.q8_0)
+        bb.param(src, "w", dtype=aion.q8_0)
         del src
         gc.collect()
         assert alive() is not None

@@ -66,8 +66,78 @@ const compiled_quantized = dispatch_table.quantizedFor(cpu_target.compiled);
 const multiversion_enabled: bool = (builtin.cpu.arch.isX86() or builtin.cpu.arch.isAarch64()) and
     @import("build_options").multiversion;
 
+fn futexIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// One group of the backend's threads, with the scratch its runs use. A run holds
+/// a lane for its whole program, so runs on different lanes execute at the same
+/// time and a lane's buffers need no lock.
+pub const Lane = struct {
+    pool: ?thread_pool.ThreadPool = null,
+    /// Threads this lane runs a step on, the calling thread included.
+    thread_count: usize = 1,
+    /// Per-thread scratch for reductions (sum/mean). Size == thread_count.
+    reduce_scratch_f32: []f32 = &.{},
+    /// Per-thread scratch for matmul packing (A/B panels). Size == thread_count.
+    /// Avoids large per-call stack frames.
+    matmul_scratch_f32: [][]align(32) u8 = &.{},
+    /// Cached real-FFT plan (bit-reversal + twiddles), reused across RFFT/STFT
+    /// steps with the same n_fft to keep plan build off the hot path.
+    fft_plan: ?fft_kernels.Plan = null,
+    conv_scratch: exec_conv.ConvScratch = .{},
+
+    fn init(allocator: std.mem.Allocator, threads: usize, scratch_bytes: usize) !Lane {
+        var lane: Lane = .{ .thread_count = threads };
+        errdefer lane.deinit(allocator);
+        if (threads > 1) lane.pool = try thread_pool.ThreadPool.init(allocator, .{ .thread_count = threads });
+        // Sized to thread_count; for one thread this is still 1 slot (not zero), so
+        // ops don't need a per-call fallback.
+        lane.reduce_scratch_f32 = try allocator.alloc(f32, threads);
+        // Allocated once per thread: single-thread mode used to hit alignedAlloc/free
+        // on every matmul call, a substantial overhead for Q8 decode.
+        const mm = try allocator.alloc([]align(32) u8, threads);
+        @memset(mm, &.{});
+        lane.matmul_scratch_f32 = mm;
+        for (mm) |*buf| buf.* = try allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(32), scratch_bytes);
+        return lane;
+    }
+
+    fn deinit(self: *Lane, allocator: std.mem.Allocator) void {
+        if (self.pool) |*p| p.deinit();
+        if (self.fft_plan) |*p| p.deinit();
+        for (self.matmul_scratch_f32) |buf| allocator.free(buf);
+        allocator.free(self.matmul_scratch_f32);
+        allocator.free(self.reduce_scratch_f32);
+        self.conv_scratch.deinit(allocator);
+        self.* = undefined;
+    }
+
+    fn poolPtr(self: *Lane) ?*thread_pool.ThreadPool {
+        return if (self.pool) |*p| p else null;
+    }
+
+    /// Build-or-reuse the cached real-FFT plan for `n_fft`.
+    fn fftPlanFor(self: *Lane, allocator: std.mem.Allocator, n_fft: usize) ExecuteProgramError!*const fft_kernels.Plan {
+        if (self.fft_plan) |*p| {
+            if (p.n_fft == n_fft) return p;
+            p.deinit();
+            self.fft_plan = null;
+        }
+        self.fft_plan = fft_kernels.Plan.init(allocator, n_fft) catch |e| switch (e) {
+            error.OutOfMemory => return BackendError.ExecutionFailed,
+            else => return BackendError.InvalidArgument,
+        };
+        return &self.fft_plan.?;
+    }
+};
+
 /// CPU Backend implementation.
-/// Owns threading strategy (v0: single-threaded, later: thread pool).
+///
+/// Its threads are split into lanes (see `Lane`): one lane with every thread
+/// gives a run the lowest latency; several narrower lanes let that many runs
+/// execute at once, which serves more requests per second because one run's
+/// steps do not keep every core busy.
 pub const CpuBackend = struct {
     allocator: std.mem.Allocator,
 
@@ -76,18 +146,21 @@ pub const CpuBackend = struct {
     /// L1D as detected at init (the smallest core's), 0 when unknown.
     l1d_bytes: usize = 0,
 
-    pool: ?thread_pool.ThreadPool = null,
+    /// Every thread the backend uses, across its lanes.
     thread_count: usize = 1,
+    lanes: []Lane = &.{},
+    /// Which lanes a run holds, guarded by `lane_lock`. `lane_released` counts
+    /// releases, so a run waiting for a lane sleeps on it without missing one.
+    lane_busy: []bool = &.{},
+    lane_lock: std.Io.Mutex = .init,
+    lane_released: std.atomic.Value(u32) = .init(0),
 
     /// Cached environment-controlled diagnostics (read once at init).
     trace_exec: bool = false,
     profile_config: profile.Config = .{},
 
     /// Internal counter used only to apply the profiler's skip/count window.
-    profile_invocations: u64 = 0,
-
-    // Per-thread scratch for reductions (sum/mean). Size == thread_count.
-    reduce_scratch_f32: []f32 = &[_]f32{},
+    profile_invocations: std.atomic.Value(u64) = .init(0),
 
     matmul_f32: matmul_registry.F32Kernels = matmul_registry.candidates[1].kernels,
 
@@ -105,16 +178,6 @@ pub const CpuBackend = struct {
 
     fft: fft_registry.FftKernels = fft_registry.candidates[1].kernels,
 
-    // Cached real-FFT plan (bit-reversal + twiddles), reused across RFFT/STFT
-    // steps with the same n_fft to keep plan build off the hot path.
-    fft_plan: ?fft_kernels.Plan = null,
-
-    // Per-thread scratch for matmul packing (A/B panels).
-    // Size == thread_count. Avoids large per-call stack frames.
-    matmul_scratch_f32: [][]align(32) u8 = &[_][]align(32) u8{},
-
-    // Future: thread pool handle, SIMD feature flags, scratch buffers
-
     const Self = @This();
 
     fn traceEnabled() bool {
@@ -129,6 +192,10 @@ pub const CpuBackend = struct {
         /// Total threads to use including the calling thread.
         /// Set to 1 to disable parallelism (default).
         thread_count: usize = 1,
+        /// How many runs may execute at once: the threads are split into this
+        /// many lanes, as evenly as they divide. 1 (default) gives every run all
+        /// of them. Capped at `thread_count`.
+        lanes: usize = 1,
     };
 
     pub fn init(allocator: std.mem.Allocator) Self {
@@ -144,7 +211,7 @@ pub const CpuBackend = struct {
     }
 
     pub fn initWithOptions(allocator: std.mem.Allocator, opts: Options) !Self {
-        if (opts.thread_count == 0) return error.InvalidArgument;
+        if (opts.thread_count == 0 or opts.lanes == 0) return error.InvalidArgument;
 
         const hw_threads_raw: usize = std.Thread.getCpuCount() catch opts.thread_count;
         const hw_threads: usize = if (hw_threads_raw == 0) opts.thread_count else hw_threads_raw;
@@ -156,12 +223,9 @@ pub const CpuBackend = struct {
 
         var self: Self = .{
             .allocator = allocator,
-            .pool = null,
-            .thread_count = 1,
+            .thread_count = effective_thread_count,
             .trace_exec = traceEnabled(),
             .profile_config = profile.Config.fromEnv(),
-            .reduce_scratch_f32 = &[_]f32{},
-            .matmul_scratch_f32 = &[_][]align(32) u8{},
         };
 
         // Kernel selection based on CPU (same for single- and multi-threaded).
@@ -200,78 +264,62 @@ pub const CpuBackend = struct {
             self.fft = fft_registry.selectForTarget(target).kernels;
         }
 
-        if (effective_thread_count > 1) {
-            const p = try thread_pool.ThreadPool.init(allocator, .{ .thread_count = effective_thread_count });
-            self.pool = p;
-            self.thread_count = effective_thread_count;
-        }
-
-        // Allocate reduction scratch. Sized to thread_count; for single-thread
-        // this is still 1 slot (not zero), so ops don't need a per-call fallback.
-        self.reduce_scratch_f32 = try allocator.alloc(f32, effective_thread_count);
-        errdefer allocator.free(self.reduce_scratch_f32);
-
-        // Allocate matmul scratch once per thread. Avoids per-call alloc/free in the
-        // sequential fallback (single-thread mode was previously hitting alignedAlloc/free
-        // on every matmul call, a substantial overhead for Q8 decode).
-        var mm: [][]align(32) u8 = try allocator.alloc([]align(32) u8, effective_thread_count);
-        errdefer allocator.free(mm);
-        var i: usize = 0;
-        errdefer {
-            var j: usize = 0;
-            while (j < i) : (j += 1) allocator.free(mm[j]);
-        }
         // Cover the f32 registry maxima, the selected f32 kernel, and every member of
         // the quantized family a view may fall back to.
         const scratch_bytes: usize = @max(
             @max(matmul_registry.maxScratchBytes(), self.matmul_q.scratchBytes()),
             self.matmul_f32.scratch_bytes,
         );
-        while (i < effective_thread_count) : (i += 1) {
-            mm[i] = try allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(32), scratch_bytes);
+        const lane_count = @min(opts.lanes, effective_thread_count);
+        self.lanes = try allocator.alloc(Lane, lane_count);
+        var made: usize = 0;
+        errdefer {
+            for (self.lanes[0..made]) |*lane| lane.deinit(allocator);
+            allocator.free(self.lanes);
         }
-        self.matmul_scratch_f32 = mm;
-
+        for (self.lanes, 0..) |*lane, i| {
+            const threads = effective_thread_count / lane_count + @intFromBool(i < effective_thread_count % lane_count);
+            lane.* = try Lane.init(allocator, threads, scratch_bytes);
+            made += 1;
+        }
+        self.lane_busy = try allocator.alloc(bool, lane_count);
+        @memset(self.lane_busy, false);
         return self;
     }
 
-    /// Build-or-reuse the cached real-FFT plan for `n_fft`.
-    fn fftPlanFor(self: *Self, n_fft: usize) ExecuteProgramError!*const fft_kernels.Plan {
-        if (self.fft_plan) |*p| {
-            if (p.n_fft == n_fft) return p;
-            p.deinit();
-            self.fft_plan = null;
+    /// A free lane, waiting for one if every lane is running a program.
+    fn acquireLane(self: *Self) *Lane {
+        while (true) {
+            std.Io.Threaded.mutexLockUncancelable(&self.lane_lock);
+            for (self.lane_busy, self.lanes) |*busy, *lane| {
+                if (busy.*) continue;
+                busy.* = true;
+                std.Io.Threaded.mutexUnlock(&self.lane_lock);
+                return lane;
+            }
+            // Read under the lock: a release after this changes it, so the wait
+            // below cannot sleep through it.
+            const seen = self.lane_released.load(.monotonic);
+            std.Io.Threaded.mutexUnlock(&self.lane_lock);
+            futexIo().futexWaitUncancelable(u32, &self.lane_released.raw, seen);
         }
-        self.fft_plan = fft_kernels.Plan.init(self.allocator, n_fft) catch |e| switch (e) {
-            error.OutOfMemory => return BackendError.ExecutionFailed,
-            else => return BackendError.InvalidArgument,
-        };
-        return &self.fft_plan.?;
+    }
+
+    fn releaseLane(self: *Self, lane: *Lane) void {
+        const index = (@intFromPtr(lane) - @intFromPtr(self.lanes.ptr)) / @sizeOf(Lane);
+        std.Io.Threaded.mutexLockUncancelable(&self.lane_lock);
+        self.lane_busy[index] = false;
+        _ = self.lane_released.fetchAdd(1, .monotonic);
+        std.Io.Threaded.mutexUnlock(&self.lane_lock);
+        futexIo().futexWake(u32, &self.lane_released.raw, 1);
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.pool) |*p| {
-            p.deinit();
-            self.pool = null;
-        }
-
-        if (self.fft_plan) |*p| {
-            p.deinit();
-            self.fft_plan = null;
-        }
-
-        if (self.matmul_scratch_f32.len != 0) {
-            for (self.matmul_scratch_f32) |buf| {
-                self.allocator.free(buf);
-            }
-            self.allocator.free(self.matmul_scratch_f32);
-            self.matmul_scratch_f32 = &[_][]align(32) u8{};
-        }
-
-        if (self.reduce_scratch_f32.len != 0) {
-            self.allocator.free(self.reduce_scratch_f32);
-            self.reduce_scratch_f32 = &[_]f32{};
-        }
+        for (self.lanes) |*lane| lane.deinit(self.allocator);
+        self.allocator.free(self.lanes);
+        self.allocator.free(self.lane_busy);
+        self.lanes = &.{};
+        self.lane_busy = &.{};
         self.thread_count = 1;
     }
 
@@ -290,19 +338,28 @@ pub const CpuBackend = struct {
         .createSession = createSessionImpl,
     };
 
-    /// CPU has no per-store residency, so a session is just a `(backend, store)`
-    /// pair. `execute` runs a program straight against the bound store.
+    /// The model's shared state: its packed conv weights. A run keeps nothing of
+    /// its own between programs (its scratch belongs to the lane it holds), so
+    /// every `Run` is the session itself.
     const CpuSession = struct {
         cpu: *Self,
-        store: tensor_store.TensorStore,
-        /// Per-store state, as the session contract says: conv weights packed
-        /// for this store's tensor ids, reused across this model's runs.
         conv_cache: exec_conv.ConvCache,
 
-        fn execute(ctx: *anyopaque, prog: *const executable.ExecutableProgram) ExecuteProgramError!void {
+        fn execute(ctx: *anyopaque, prog: *const executable.ExecutableProgram, store: tensor_store.TensorStore) ExecuteProgramError!void {
             const s: *CpuSession = @ptrCast(@alignCast(ctx));
-            const r = s.cpu.runProgram(prog, s.store, &s.conv_cache);
-            return r;
+            return s.cpu.runProgram(prog, store, &s.conv_cache);
+        }
+
+        fn run(s: *CpuSession) backend_mod.Run {
+            return .{ .ctx = @ptrCast(s), .vtable = &run_vtable };
+        }
+
+        fn createRun(ctx: *anyopaque) tensor_store.StoreError!backend_mod.Run {
+            return run(@ptrCast(@alignCast(ctx)));
+        }
+
+        fn ownRun(ctx: *anyopaque) backend_mod.Run {
+            return run(@ptrCast(@alignCast(ctx)));
         }
 
         fn deinitSession(ctx: *anyopaque) void {
@@ -311,19 +368,25 @@ pub const CpuBackend = struct {
             s.cpu.allocator.destroy(s);
         }
 
-        fn retireResources(_: *anyopaque) void {}
+        fn noop(_: *anyopaque) void {}
+
+        const run_vtable = backend_mod.Run.VTable{
+            .execute = execute,
+            .retireResources = noop,
+            .deinit = noop,
+        };
 
         const session_vtable = Session.VTable{
-            .execute = execute,
-            .retireResources = retireResources,
+            .createRun = createRun,
+            .ownRun = ownRun,
             .deinit = deinitSession,
         };
     };
 
-    fn createSessionImpl(ctx: *anyopaque, store: tensor_store.TensorStore) tensor_store.StoreError!Session {
+    fn createSessionImpl(ctx: *anyopaque) tensor_store.StoreError!Session {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const s = self.allocator.create(CpuSession) catch return error.OutOfMemory;
-        s.* = .{ .cpu = self, .store = store, .conv_cache = exec_conv.ConvCache.init(self.allocator) };
+        s.* = .{ .cpu = self, .conv_cache = exec_conv.ConvCache.init(self.allocator) };
         return .{ .ctx = @ptrCast(s), .vtable = &CpuSession.session_vtable };
     }
 
@@ -376,61 +439,62 @@ pub const CpuBackend = struct {
         }
     }
 
-    fn execBlock(self: *Self, prog: *const executable.ExecutableProgram, block_id: executable.BlockId, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
+    fn execBlock(self: *Self, lane: *Lane, prog: *const executable.ExecutableProgram, block_id: executable.BlockId, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
         const idx: usize = @intCast(block_id);
         if (idx >= prog.blocks.len) return error.InvalidArgument;
         for (prog.blocks[idx].steps) |block_step| {
-            self.execStep(prog, block_step.op, store, cache) catch |err| {
+            self.execStep(lane, prog, block_step.op, store, cache) catch |err| {
                 diagnostic.current().recordStep("cpu", block_step, err);
                 return err;
             };
         }
     }
 
-    fn matmulCtx(self: *Self) exec_matmul.MatMulExecCtx {
+    fn matmulCtx(self: *Self, lane: *Lane) exec_matmul.MatMulExecCtx {
         return .{
             .allocator = self.allocator,
-            .pool = if (self.pool) |*p| p else null,
-            .thread_count = self.thread_count,
+            .pool = lane.poolPtr(),
+            .thread_count = lane.thread_count,
             .matmul_f32 = self.matmul_f32,
             .matmul_q = self.matmul_q,
             .matvec = self.matvec,
-            .matmul_scratch = self.matmul_scratch_f32,
+            .matmul_scratch = lane.matmul_scratch_f32,
         };
     }
 
-    fn execStep(self: *Self, prog: *const executable.ExecutableProgram, step: executable.Step, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
+    fn execStep(self: *Self, lane: *Lane, prog: *const executable.ExecutableProgram, step: executable.Step, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
         switch (step) {
             .MatMul => |s| {
-                var mm_ctx = self.matmulCtx();
+                var mm_ctx = self.matmulCtx(lane);
                 try exec_matmul.execMatMul(&mm_ctx, s, store);
             },
 
             .ElemwiseBinary => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try ElemwiseExec.execElemwiseBinary(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try ElemwiseExec.execElemwiseBinary(pool_ptr, lane.thread_count, s, store);
             },
 
             .Unary => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_unary.execUnary(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_unary.execUnary(pool_ptr, lane.thread_count, s, store);
             },
 
             .Softmax => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_softmax.execSoftmax(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_softmax.execSoftmax(pool_ptr, lane.thread_count, s, store);
             },
 
             .Conv1D => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
+                const pool_ptr = lane.poolPtr();
                 var conv_ctx: exec_conv.ConvExecCtx = .{
                     .allocator = self.allocator,
                     .pool = pool_ptr,
-                    .thread_count = self.thread_count,
+                    .thread_count = lane.thread_count,
                     .matmul_f32 = self.matmul_f32,
                     .depthwise_conv2d = self.depthwise_conv2d,
-                    .matmul_scratch = self.matmul_scratch_f32,
+                    .matmul_scratch = lane.matmul_scratch_f32,
                     .cache = cache,
+                    .scratch = &lane.conv_scratch,
                     .l2_bytes = self.l2_bytes,
                 };
                 try exec_conv.execConv1D(&conv_ctx, s, store);
@@ -438,44 +502,45 @@ pub const CpuBackend = struct {
 
             .MaxPool2D => |s| try @import("exec/pool.zig").exec(
                 self.allocator,
-                if (self.pool) |*p| p else null,
-                self.thread_count,
+                lane.poolPtr(),
+                lane.thread_count,
                 s,
                 store,
             ),
             .Conv2D => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
+                const pool_ptr = lane.poolPtr();
                 var conv_ctx: exec_conv.ConvExecCtx = .{
                     .allocator = self.allocator,
                     .pool = pool_ptr,
-                    .thread_count = self.thread_count,
+                    .thread_count = lane.thread_count,
                     .matmul_f32 = self.matmul_f32,
                     .depthwise_conv2d = self.depthwise_conv2d,
-                    .matmul_scratch = self.matmul_scratch_f32,
+                    .matmul_scratch = lane.matmul_scratch_f32,
                     .cache = cache,
+                    .scratch = &lane.conv_scratch,
                     .l2_bytes = self.l2_bytes,
                 };
                 try exec_conv.execConv2D(&conv_ctx, s, store);
             },
 
             .LayerNorm => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_layernorm.execLayerNorm(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_layernorm.execLayerNorm(pool_ptr, lane.thread_count, s, store);
             },
 
             .RMSNorm => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_layernorm.execRMSNorm(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_layernorm.execRMSNorm(pool_ptr, lane.thread_count, s, store);
             },
 
             .Attention => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_attention.execAttention(self.allocator, pool_ptr, self.thread_count, self.attention_kernels, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_attention.execAttention(self.allocator, pool_ptr, lane.thread_count, self.attention_kernels, s, store);
             },
 
             .RelPosMHA => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_relpos_mha.execRelPosMHA(self.allocator, pool_ptr, self.thread_count, self.relpos_mha_kernels, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_relpos_mha.execRelPosMHA(self.allocator, pool_ptr, lane.thread_count, self.relpos_mha_kernels, s, store);
             },
 
             .ArgMax => |s| {
@@ -483,8 +548,8 @@ pub const CpuBackend = struct {
             },
 
             .TopK => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_topk.execTopK(self.allocator, pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_topk.execTopK(self.allocator, pool_ptr, lane.thread_count, s, store);
             },
 
             .ScatterRow => |s| {
@@ -492,25 +557,25 @@ pub const CpuBackend = struct {
             },
 
             .Copy => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try ElemwiseExec.execCopy(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try ElemwiseExec.execCopy(pool_ptr, lane.thread_count, s, store);
             },
 
             .LSTMCellFused => |s| {
-                var mm_ctx = self.matmulCtx();
+                var mm_ctx = self.matmulCtx(lane);
                 try exec_lstm.execLSTMCellFused(&mm_ctx, s, store);
             },
 
             .RFFT => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                const plan = try self.fftPlanFor(s.n_fft);
-                try exec_rfft.execRFFT(self.allocator, pool_ptr, self.thread_count, self.fft, plan, s, store);
+                const pool_ptr = lane.poolPtr();
+                const plan = try lane.fftPlanFor(self.allocator, s.n_fft);
+                try exec_rfft.execRFFT(self.allocator, pool_ptr, lane.thread_count, self.fft, plan, s, store);
             },
 
             .STFT => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                const plan = try self.fftPlanFor(s.n_fft);
-                try exec_stft.execSTFT(self.allocator, pool_ptr, self.thread_count, self.fft, plan, s, store);
+                const pool_ptr = lane.poolPtr();
+                const plan = try lane.fftPlanFor(self.allocator, s.n_fft);
+                try exec_stft.execSTFT(self.allocator, pool_ptr, lane.thread_count, self.fft, plan, s, store);
             },
 
             .If => |s| {
@@ -518,10 +583,10 @@ pub const CpuBackend = struct {
                 const count: usize = @intCast(s.output_count);
                 if (count > executable.MAX_CONTROL_OUTPUTS) return error.InvalidArgument;
                 if (take_then) {
-                    try self.execBlock(prog, s.then_block, store, cache);
+                    try self.execBlock(lane, prog, s.then_block, store, cache);
                     try copyTensorLists(store, s.outputs[0..count], s.then_outputs[0..count]);
                 } else {
-                    try self.execBlock(prog, s.else_block, store, cache);
+                    try self.execBlock(lane, prog, s.else_block, store, cache);
                     try copyTensorLists(store, s.outputs[0..count], s.else_outputs[0..count]);
                 }
             },
@@ -540,7 +605,7 @@ pub const CpuBackend = struct {
                         }
                     }
 
-                    try self.execBlock(prog, s.body_block, store, cache);
+                    try self.execBlock(lane, prog, s.body_block, store, cache);
                     try swapTensorLists(store, s.carried[0..carried_count], s.body_carried_outputs[0..carried_count]);
 
                     if (!s.check_before) {
@@ -558,13 +623,13 @@ pub const CpuBackend = struct {
             },
 
             .ReduceAll => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_utils.reduceAllScalar(pool_ptr, self.thread_count, self.reduce_scratch_f32, s.op, s.out, s.a, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_utils.reduceAllScalar(pool_ptr, lane.thread_count, lane.reduce_scratch_f32, s.op, s.out, s.a, store);
             },
 
             .ReduceAxis => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_utils.reduceAxisScalar(pool_ptr, self.thread_count, s.op, s.out, s.a, s.axis, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_utils.reduceAxisScalar(pool_ptr, lane.thread_count, s.op, s.out, s.a, s.axis, store);
             },
 
             .ConcatScalar => |s| {
@@ -575,8 +640,8 @@ pub const CpuBackend = struct {
                 try exec_utils.reshapeCopyScalar(store, s.dst, s.src);
             },
             .Transpose2DScalar => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_utils.transpose2DCopyScalar(pool_ptr, self.thread_count, store, s.dst, s.src);
+                const pool_ptr = lane.poolPtr();
+                try exec_utils.transpose2DCopyScalar(pool_ptr, lane.thread_count, store, s.dst, s.src);
             },
             .SliceNDScalar => |s| {
                 const rank: usize = @as(usize, s.rank);
@@ -584,47 +649,48 @@ pub const CpuBackend = struct {
             },
 
             .GatherRows => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_gather.execGatherRows(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_gather.execGatherRows(pool_ptr, lane.thread_count, s, store);
             },
             .GatherND => |s| try @import("exec/gather.zig").execGatherND(s, store),
             .Gather => |s| try exec_gather.execGather(s, store),
 
             .RoPE1D => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_rope.execRoPE1D(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_rope.execRoPE1D(pool_ptr, lane.thread_count, s, store);
             },
 
             .SequenceAppend => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_sequence_append.execSequenceAppend(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_sequence_append.execSequenceAppend(pool_ptr, lane.thread_count, s, store);
             },
 
             .Cast => |s| {
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
-                try exec_cast.execCast(pool_ptr, self.thread_count, s, store);
+                const pool_ptr = lane.poolPtr();
+                try exec_cast.execCast(pool_ptr, lane.thread_count, s, store);
             },
 
             .MatMulNT => |s| {
                 if (try exec_matmul.gemmTakesNT(store, s)) {
-                    var mm_ctx = self.matmulCtx();
+                    var mm_ctx = self.matmulCtx(lane);
                     return exec_matmul.execMatMulNT(&mm_ctx, s, store);
                 }
-                const pool_ptr: ?*thread_pool.ThreadPool = if (self.pool) |*p| p else null;
+                const pool_ptr = lane.poolPtr();
                 const nt_ctx: exec_matmul_nt.MatMulNtExecCtx = .{
                     .matmul_nt = self.matmul_nt,
-                    .scratch = if (self.matmul_scratch_f32.len != 0) self.matmul_scratch_f32[0] else &[_]u8{},
+                    .scratch = if (lane.matmul_scratch_f32.len != 0) lane.matmul_scratch_f32[0] else &[_]u8{},
                     .l2_bytes = self.l2_bytes,
                     .l1d_bytes = self.l1d_bytes,
                 };
-                try exec_matmul_nt.execMatMulNT(&nt_ctx, pool_ptr, self.thread_count, s, store);
+                try exec_matmul_nt.execMatMulNT(&nt_ctx, pool_ptr, lane.thread_count, s, store);
             },
         }
     }
 
     fn runProgram(self: *Self, prog: *const executable.ExecutableProgram, store: tensor_store.TensorStore, cache: *exec_conv.ConvCache) ExecuteProgramError!void {
-        const invocation = self.profile_invocations;
-        self.profile_invocations +|= 1;
+        const invocation = self.profile_invocations.fetchAdd(1, .monotonic);
+        const lane = self.acquireLane();
+        defer self.releaseLane(lane);
         const config = self.profile_config;
         const do_profile = config.captures(invocation);
         var profiler: ?profile.Session = if (do_profile) profile.Session.init(self.allocator, config, "CPU program") else null;
@@ -638,7 +704,7 @@ pub const CpuBackend = struct {
             if (trace_exec) {
                 std.debug.print("[aion][exec] step {d}/{d}: {s}\n", .{ step_i, prog.steps.len, @tagName(step.op) });
             }
-            self.execStep(prog, step.op, store, cache) catch |e| {
+            self.execStep(lane, prog, step.op, store, cache) catch |e| {
                 diagnostic.current().recordStep("cpu", step, e);
                 if (trace_exec) {
                     std.debug.print("[aion][exec] step {d} failed: {s} err={s}\n", .{ step_i, @tagName(step.op), @errorName(e) });

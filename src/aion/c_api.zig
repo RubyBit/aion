@@ -12,6 +12,8 @@ const pkg_types = @import("storage/aion_file/types.zig");
 const library_allocator: std.mem.Allocator = std.heap.smp_allocator;
 const diagnostic = @import("diagnostic.zig");
 const enable_gpu = @import("build_options").enable_gpu;
+/// From build.zig.zon's `.version`.
+const version = @import("build_options").version;
 const wgpu = if (enable_gpu) @import("backend/gpu/wgpu.zig") else struct {};
 
 pub const AionStatus = enum(c_int) {
@@ -50,11 +52,6 @@ pub const AionGpuBackend = enum(c_int) {
     AION_GPU_BACKEND_GL = 4,
 };
 
-/// Options for binding a parameter; zero-initialized binds it as is.
-pub const AionParamOptions = extern struct {
-    quantize_to: AionDType = .AION_DTYPE_F32,
-};
-
 /// Per-GPU creation options mirrored from `api.GpuOptions`.
 /// `adapter_index < 0` means "auto" (no explicit adapter).
 pub const AionGpuAdapterKind = enum(c_int) {
@@ -82,52 +79,126 @@ pub const AionGpuOptions = extern struct {
 pub const AionContext = struct {
     allocator: std.mem.Allocator = library_allocator,
     ctx: api.Context = undefined,
+    /// Guards everything a context's objects share: its store (tensors and
+    /// weights), its models' compiled plans, its devices' allocators. Every call
+    /// that reaches them holds it; a session's run lets go of it while its program
+    /// executes, and an output read while it waits on the device, so sessions on
+    /// different threads run at the same time. Calls that touch only one session
+    /// (its position, its state) or a handle's fixed facts (a tensor's shape, a
+    /// model's signature) do not take it: a session is one thread's at a time.
+    lock: std.Io.Mutex = .init,
 
-    fn init(thread_count: usize, gpus: []const api.GpuOptions) !AionContext {
+    fn init(thread_count: usize, lanes: usize, gpus: []const api.GpuOptions) !AionContext {
         var out: AionContext = .{};
-        out.ctx = try api.Context.init(out.allocator, .{ .thread_count = thread_count, .gpus = gpus });
-        out.clearLastError();
+        out.ctx = try api.Context.init(out.allocator, .{ .thread_count = thread_count, .lanes = lanes, .gpus = gpus });
         return out;
+    }
+
+    fn enter(self: *AionContext) void {
+        std.Io.Threaded.mutexLockUncancelable(&self.lock);
+    }
+
+    fn leave(self: *AionContext) void {
+        std.Io.Threaded.mutexUnlock(&self.lock);
     }
 
     fn deinit(self: *AionContext) void {
         self.ctx.deinit();
         self.* = undefined;
     }
-
-    fn clearLastError(_: *AionContext) void {
-        diagnostic.current().clear();
-        last_err_len = 0;
-        last_err_buf[0] = 0;
-    }
-
-    /// Always names the entry point that failed: a diagnostic says what went
-    /// wrong, `prefix` says which call asked. Truncation is not an error here.
-    fn setLastError(_: *AionContext, comptime prefix: []const u8, err: anyerror) void {
-        const d = diagnostic.current();
-        const msg = if (d.phase != .none)
-            std.fmt.bufPrint(&last_err_buf, "{s}: {s}", .{ prefix, d.message() }) catch &last_err_buf
-        else
-            std.fmt.bufPrint(&last_err_buf, "{s}: {s}", .{ prefix, @errorName(err) }) catch &last_err_buf;
-        last_err_len = msg.len;
-        if (last_err_len < last_err_buf.len) last_err_buf[last_err_len] = 0;
-    }
 };
 
-/// Paired with the per-thread diagnostic: the message describes the failure the
-/// calling thread just saw, so it must not be shared across contexts or threads.
+// The calling thread's last error, like errno: one context may be driven from
+// several threads, and a failure belongs to whoever made the call. Every export
+// that returns a status runs between beginCall and endCall, so each call starts
+// with no error and each failure leaves a message that names the call: the
+// detail a failure records (setLastError, fail), or else just its status.
+threadlocal var current_call: []const u8 = "";
 threadlocal var last_err_buf: [1024]u8 = @splat(0);
 threadlocal var last_err_len: usize = 0;
+
+fn beginCall(comptime call: []const u8) void {
+    current_call = call;
+    diagnostic.current().clear();
+    last_err_len = 0;
+    last_err_buf[0] = 0;
+}
+
+fn endCall(status: AionStatus) AionStatus {
+    if (status != .AION_OK and last_err_len == 0) writeLastError("{s}", .{switch (status) {
+        .AION_OK => unreachable,
+        .AION_INVALID_ARGUMENT => "InvalidArgument",
+        .AION_OUT_OF_MEMORY => "OutOfMemory",
+        .AION_UNSUPPORTED => "Unsupported",
+        .AION_INTERNAL_ERROR => "InternalError",
+    }});
+    return status;
+}
+
+/// Record why the current call failed: the diagnostic when one was recorded,
+/// else the error's name.
+fn setLastError(err: anyerror) void {
+    const d = diagnostic.current();
+    if (d.phase != .none) writeLastError("{s}", .{d.message()}) else writeLastError("{s}", .{@errorName(err)});
+}
+
+/// Fail the current call with `status`, saying why.
+fn fail(status: AionStatus, comptime fmt: []const u8, args: anytype) AionStatus {
+    writeLastError(fmt, args);
+    return status;
+}
+
+/// Truncation is not an error here: the call's name and the start of the detail
+/// are the part that matters.
+fn writeLastError(comptime fmt: []const u8, args: anytype) void {
+    const cap = last_err_buf.len - 1;
+    const head = std.fmt.bufPrint(last_err_buf[0..cap], "{s}: ", .{current_call}) catch last_err_buf[0..cap];
+    const tail = std.fmt.bufPrint(last_err_buf[head.len..cap], fmt, args) catch last_err_buf[head.len..cap];
+    last_err_len = head.len + tail.len;
+    last_err_buf[last_err_len] = 0;
+}
 
 pub const AionTensor = struct {
     owner: *AionContext,
     tensor: api.Tensor,
 };
 
-pub const AionLoadedModel = struct {
+/// A model's weights and compiled programs, shared by its sessions. Each session
+/// holds a reference, so the model lives until the last of them and the caller's
+/// own reference (`aion_model_destroy`) are gone.
+pub const AionModel = struct {
     owner: *AionContext,
-    model: api.LoadedModel,
+    model: api.Model,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    fn retain(self: *AionModel) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *AionModel) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.model.deinit();
+        library_allocator.destroy(self);
+    }
 };
+
+/// One request against a model: its inputs, recurrent state, position and outputs.
+pub const AionSession = struct {
+    model: *AionModel,
+    session: api.Session,
+};
+
+fn newModelHandle(ctx: *AionContext, model: api.Model, out_model: *?*AionModel) AionStatus {
+    const handle: *AionModel = library_allocator.create(AionModel) catch {
+        var m = model;
+        m.deinit();
+        setLastError(error.OutOfMemory);
+        return .AION_OUT_OF_MEMORY;
+    };
+    handle.* = .{ .owner = ctx, .model = model };
+    out_model.* = handle;
+    return .AION_OK;
+}
 
 fn mapError(err: anyerror) AionStatus {
     return switch (err) {
@@ -362,6 +433,10 @@ fn viewFromDL(comptime V: type, dl_opt: ?*const DLTensor, dims: ViewDims) ?V {
     return view;
 }
 
+comptime {
+    if (api.host_view_max_rank != 8) @compileError("aion.h promises AION_MAX_RANK 8");
+}
+
 /// Stack room for one call-scoped view's dims.
 const ViewBuf = struct {
     shape: [api.host_view_max_rank]usize = undefined,
@@ -373,15 +448,15 @@ const ViewBuf = struct {
 };
 
 pub export fn aion_version_major() callconv(.c) u32 {
-    return 0;
+    return @intCast(version.major);
 }
 
 pub export fn aion_version_minor() callconv(.c) u32 {
-    return 0;
+    return @intCast(version.minor);
 }
 
 pub export fn aion_version_patch() callconv(.c) u32 {
-    return 1;
+    return @intCast(version.patch);
 }
 
 pub export fn aion_status_string(status: AionStatus) callconv(.c) [*c]const u8 {
@@ -403,37 +478,35 @@ pub const AionDiagnostic = extern struct {
     operation_len: usize,
 };
 
-pub export fn aion_context_last_diagnostic(ctx_opt: ?*const AionContext, out_opt: ?*AionDiagnostic) callconv(.c) AionStatus {
-    _ = ctx_opt orelse return .AION_INVALID_ARGUMENT;
+/// Detail for the calling thread's last failed call; not a call that clears it.
+pub export fn aion_last_diagnostic(out_opt: ?*AionDiagnostic) callconv(.c) AionStatus {
     const out = out_opt orelse return .AION_INVALID_ARGUMENT;
     const d = diagnostic.current();
     out.* = .{ .phase = @backingInt(d.phase), .output_value = d.output, .code = d.code.ptr, .code_len = d.code.len, .operation = d.operation.ptr, .operation_len = d.operation.len };
     return .AION_OK;
 }
 
-pub export fn aion_context_last_error_message(
-    ctx_opt: ?*const AionContext,
-    buf: [*c]u8,
-    cap: usize,
-    out_len: ?*usize,
-) callconv(.c) AionStatus {
-    _ = ctx_opt orelse return .AION_INVALID_ARGUMENT;
+/// The calling thread's last failed call's message; not a call that clears it.
+pub export fn aion_last_error_message(buf: [*c]u8, cap: usize, out_len: ?*usize) callconv(.c) AionStatus {
     copyStringToBuf(last_err_buf[0..last_err_len], buf, cap, out_len);
     return .AION_OK;
 }
 
-pub export fn aion_context_create_cpu(thread_count: usize, out_ctx: ?*?*AionContext) callconv(.c) AionStatus {
+pub export fn aion_context_create_cpu(thread_count: usize, lanes: usize, out_ctx: ?*?*AionContext) callconv(.c) AionStatus {
+    beginCall("context_create_cpu");
+    return endCall(contextCreateCpu(thread_count, lanes, out_ctx));
+}
+
+fn contextCreateCpu(thread_count: usize, lanes: usize, out_ctx: ?*?*AionContext) AionStatus {
     if (out_ctx == null) return .AION_INVALID_ARGUMENT;
     out_ctx.?.* = null;
-    if (thread_count == 0) return .AION_INVALID_ARGUMENT;
+    if (thread_count == 0 or lanes == 0) return fail(.AION_INVALID_ARGUMENT, "thread_count and lanes must be at least 1, not {d} and {d}", .{ thread_count, lanes });
 
     const ctx_ptr: *AionContext = library_allocator.create(AionContext) catch return .AION_OUT_OF_MEMORY;
-    errdefer library_allocator.destroy(ctx_ptr);
-
-    ctx_ptr.* = AionContext.init(thread_count, &.{}) catch |e| {
-        const st = mapError(e);
-        // No context to store the error yet.
-        return st;
+    ctx_ptr.* = AionContext.init(thread_count, lanes, &.{}) catch |e| {
+        library_allocator.destroy(ctx_ptr);
+        setLastError(e);
+        return mapError(e);
     };
 
     out_ctx.?.* = ctx_ptr;
@@ -444,33 +517,41 @@ pub export fn aion_context_create_cpu(thread_count: usize, out_ctx: ?*?*AionCont
 // GPU runtime (see "GPU runtime" in include/aion.h)
 // -----------------------------------------------------------------------------
 
-fn gpuRuntimeStatus(err: anyerror) AionStatus {
+fn gpuRuntimeFail(err: anyerror) AionStatus {
     return switch (err) {
-        error.RuntimeConflict => .AION_INVALID_ARGUMENT,
-        error.LoadFailed => .AION_UNSUPPORTED,
-        else => .AION_INTERNAL_ERROR,
+        error.RuntimeConflict => fail(.AION_INVALID_ARGUMENT, "the GPU runtime was already chosen the other way: call aion_gpu_use_linked or aion_gpu_load, not both", .{}),
+        error.LoadFailed => fail(.AION_UNSUPPORTED, "cannot open it as wgpu-native, or it lacks a function aion calls", .{}),
+        error.NoRuntime => fail(.AION_UNSUPPORTED, "no GPU runtime: call aion_gpu_use_linked or aion_gpu_load first", .{}),
+        else => fail(.AION_INTERNAL_ERROR, "{s}", .{@errorName(err)}),
     };
 }
 
 pub export fn aion_gpu_load(path: ?[*:0]const u8) callconv(.c) AionStatus {
-    if (!enable_gpu) return .AION_UNSUPPORTED;
+    beginCall("gpu_load");
+    return endCall(gpuLoad(path));
+}
+
+fn gpuLoad(path: ?[*:0]const u8) AionStatus {
+    if (!enable_gpu) return fail(.AION_UNSUPPORTED, "aion was built without the GPU backend (-Dgpu=false)", .{});
     const p = path orelse return .AION_INVALID_ARGUMENT;
     const slice = std.mem.span(p);
-    if (slice.len == 0) return .AION_INVALID_ARGUMENT;
-    wgpu.load(slice) catch |e| return gpuRuntimeStatus(e);
+    if (slice.len == 0) return fail(.AION_INVALID_ARGUMENT, "an empty path", .{});
+    wgpu.load(slice) catch |e| return gpuRuntimeFail(e);
     return .AION_OK;
 }
 
 pub export fn aion_gpu_adapters(out: [*c]AionGpuAdapterInfo, cap: usize, out_count: ?*usize) callconv(.c) AionStatus {
+    beginCall("gpu_adapters");
+    return endCall(gpuAdapters(out, cap, out_count));
+}
+
+fn gpuAdapters(out: [*c]AionGpuAdapterInfo, cap: usize, out_count: ?*usize) AionStatus {
     const count = out_count orelse return .AION_INVALID_ARGUMENT;
     count.* = 0;
     if (cap != 0 and out == null) return .AION_INVALID_ARGUMENT;
-    if (!enable_gpu) return .AION_UNSUPPORTED;
+    if (!enable_gpu) return fail(.AION_UNSUPPORTED, "aion was built without the GPU backend (-Dgpu=false)", .{});
     var descs: [wgpu.max_adapters]wgpu.AdapterDesc = undefined;
-    const n = wgpu.enumerateAdapters(&descs) catch |e| return switch (e) {
-        error.NoRuntime => .AION_UNSUPPORTED,
-        else => .AION_INTERNAL_ERROR,
-    };
+    const n = wgpu.enumerateAdapters(&descs) catch |e| return gpuRuntimeFail(e);
     for (descs[0..@min(n, cap)], 0..) |d, i| out[i] = adapterInfoToC(&d);
     count.* = n;
     return .AION_OK;
@@ -505,9 +586,14 @@ fn adapterInfoToC(d: *const wgpu.AdapterDesc) AionGpuAdapterInfo {
 /// Not in aion.h: the entry the archive's `aion_wgpu_linked` object calls from
 /// `aion_gpu_use_linked` (see backend/gpu/wgpu_linked.zig) to hand over its table.
 pub export fn aion_gpu_install_linked(table: ?*const anyopaque) callconv(.c) AionStatus {
-    if (!enable_gpu) return .AION_UNSUPPORTED;
+    beginCall("gpu_use_linked");
+    return endCall(gpuInstallLinked(table));
+}
+
+fn gpuInstallLinked(table: ?*const anyopaque) AionStatus {
+    if (!enable_gpu) return fail(.AION_UNSUPPORTED, "aion was built without the GPU backend (-Dgpu=false)", .{});
     const t: *const wgpu.Procs = @ptrCast(@alignCast(table orelse return .AION_INVALID_ARGUMENT));
-    wgpu.installLinked(t) catch |e| return gpuRuntimeStatus(e);
+    wgpu.installLinked(t) catch |e| return gpuRuntimeFail(e);
     return .AION_OK;
 }
 
@@ -516,14 +602,26 @@ const MAX_GPUS: usize = 16;
 
 pub export fn aion_context_create(
     thread_count: usize,
+    lanes: usize,
     gpus_ptr: [*c]const AionGpuOptions,
     gpu_count: usize,
     out_ctx: ?*?*AionContext,
 ) callconv(.c) AionStatus {
+    beginCall("context_create");
+    return endCall(contextCreate(thread_count, lanes, gpus_ptr, gpu_count, out_ctx));
+}
+
+fn contextCreate(
+    thread_count: usize,
+    lanes: usize,
+    gpus_ptr: [*c]const AionGpuOptions,
+    gpu_count: usize,
+    out_ctx: ?*?*AionContext,
+) AionStatus {
     if (out_ctx == null) return .AION_INVALID_ARGUMENT;
     out_ctx.?.* = null;
-    if (thread_count == 0) return .AION_INVALID_ARGUMENT;
-    if (gpu_count > MAX_GPUS) return .AION_INVALID_ARGUMENT;
+    if (thread_count == 0 or lanes == 0) return fail(.AION_INVALID_ARGUMENT, "thread_count and lanes must be at least 1, not {d} and {d}", .{ thread_count, lanes });
+    if (gpu_count > MAX_GPUS) return fail(.AION_INVALID_ARGUMENT, "at most {d} GPUs, not {d}", .{ MAX_GPUS, gpu_count });
     if (gpu_count != 0 and gpus_ptr == null) return .AION_INVALID_ARGUMENT;
 
     var gpu_buf: [MAX_GPUS]api.GpuOptions = undefined;
@@ -534,10 +632,10 @@ pub export fn aion_context_create(
     const gpus: []const api.GpuOptions = gpu_buf[0..gpu_count];
 
     const ctx_ptr: *AionContext = library_allocator.create(AionContext) catch return .AION_OUT_OF_MEMORY;
-    errdefer library_allocator.destroy(ctx_ptr);
-
-    ctx_ptr.* = AionContext.init(thread_count, gpus) catch |e| {
-        // No context to store the error yet.
+    ctx_ptr.* = AionContext.init(thread_count, lanes, gpus) catch |e| {
+        library_allocator.destroy(ctx_ptr);
+        if (e == error.NoRuntime) return gpuRuntimeFail(e);
+        setLastError(e);
         return mapError(e);
     };
 
@@ -551,86 +649,14 @@ pub export fn aion_context_destroy(ctx_opt: ?*AionContext) callconv(.c) void {
     library_allocator.destroy(ctx);
 }
 
-pub export fn aion_tensor_create(
-    ctx_opt: ?*AionContext,
-    dtype_c: AionDType,
-    rank: usize,
-    shape_ptr: [*c]const usize,
-    out_tensor: ?*?*AionTensor,
-) callconv(.c) AionStatus {
-    const ctx: *AionContext = ctx_opt orelse return .AION_INVALID_ARGUMENT;
-    ctx.clearLastError();
-
-    if (out_tensor == null) return .AION_INVALID_ARGUMENT;
-    out_tensor.?.* = null;
-
-    const shape: []const usize = getShapeSlice(rank, shape_ptr) orelse return .AION_INVALID_ARGUMENT;
-    const dt: types.DType = dtypeFromC(dtype_c) orelse return .AION_INVALID_ARGUMENT;
-
-    const t: api.Tensor = ctx.ctx.tensor(dt, shape) catch |e| {
-        ctx.setLastError("tensor_create", e);
-        return mapError(e);
-    };
-
-    const handle: *AionTensor = library_allocator.create(AionTensor) catch {
-        ctx.setLastError("tensor_handle_alloc", error.OutOfMemory);
-        return .AION_OUT_OF_MEMORY;
-    };
-    handle.* = .{ .owner = ctx, .tensor = t };
-    out_tensor.?.* = handle;
-    return .AION_OK;
-}
-
 pub export fn aion_tensor_destroy(t_opt: ?*AionTensor) callconv(.c) void {
     const t: *AionTensor = t_opt orelse return;
+    const owner = t.owner;
+    owner.enter();
+    defer owner.leave();
     // A handle is one hold; the storage goes with the last (see `Tensor.release`).
     t.tensor.release();
     library_allocator.destroy(t);
-}
-
-/// Migrate a tensor to `(kind, index)`.
-///
-/// Move semantics: the source-device copy is freed. After moving off the CPU,
-/// host `aion_tensor_read`/`aion_tensor_write` fail until migrated back to the
-/// CPU with `aion_tensor_to(t, AION_DEVICE_CPU, 0)`.
-pub export fn aion_tensor_to(
-    t_opt: ?*AionTensor,
-    kind: AionDeviceKind,
-    index: u32,
-) callconv(.c) AionStatus {
-    const t: *AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = t.owner;
-    ctx.clearLastError();
-
-    const sel = deviceFromC(kind, index);
-    t.tensor.to(sel) catch |e| {
-        ctx.setLastError("tensor_to", e);
-        return mapError(e);
-    };
-    return .AION_OK;
-}
-
-/// Report the device a tensor is currently resident on. Either output pointer
-/// may be NULL if that field is not needed.
-pub export fn aion_tensor_device(
-    t_opt: ?*const AionTensor,
-    out_kind: ?*AionDeviceKind,
-    out_index: ?*u32,
-) callconv(.c) AionStatus {
-    const t: *const AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = t.owner;
-    ctx.clearLastError();
-
-    const ref = t.tensor.device() catch |e| {
-        ctx.setLastError("tensor_device", e);
-        return mapError(e);
-    };
-    if (out_kind) |p| p.* = switch (ref.kind) {
-        .cpu => .AION_DEVICE_CPU,
-        .gpu => .AION_DEVICE_GPU,
-    };
-    if (out_index) |p| p.* = @as(u32, ref.index);
-    return .AION_OK;
 }
 
 pub export fn aion_tensor_dtype(t_opt: ?*const AionTensor) callconv(.c) AionDType {
@@ -644,39 +670,35 @@ pub export fn aion_tensor_rank(t_opt: ?*const AionTensor) callconv(.c) usize {
 }
 
 pub export fn aion_tensor_shape(t_opt: ?*const AionTensor, out_dims: [*c]usize, out_rank: usize) callconv(.c) AionStatus {
+    beginCall("tensor_shape");
+    return endCall(tensorShape(t_opt, out_dims, out_rank));
+}
+
+fn tensorShape(t_opt: ?*const AionTensor, out_dims: [*c]usize, out_rank: usize) AionStatus {
     const t: *const AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
     const shape: []const usize = t.tensor.getShape();
-    if (out_rank != shape.len) return .AION_INVALID_ARGUMENT;
+    if (out_rank != shape.len) return fail(.AION_INVALID_ARGUMENT, "out_rank {d}, but the rank is {d}", .{ out_rank, shape.len });
     if (out_dims == null) return .AION_INVALID_ARGUMENT;
     @memcpy(out_dims[0..out_rank], shape);
     return .AION_OK;
 }
 
-/// Copy host memory in: `src`'s shape must equal the tensor's, and its elements
-/// convert to the tensor's dtype (floats among floats, integers among integers when they fit).
-pub export fn aion_tensor_write(t_opt: ?*AionTensor, src: ?*const DLTensor) callconv(.c) AionStatus {
-    const t: *AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = t.owner;
-    ctx.clearLastError();
-    var buf: ViewBuf = .{};
-    const view = viewFromDL(api.HostView, src, buf.dims()) orelse return .AION_INVALID_ARGUMENT;
-    t.tensor.writeView(library_allocator, view) catch |e| {
-        ctx.setLastError("tensor_write", e);
-        return mapError(e);
-    };
-    return .AION_OK;
+/// Copy the tensor out into host memory `dst` of its shape, converting to `dst`'s
+/// element type (floats among floats, integers among integers when they fit).
+pub export fn aion_tensor_read(t_opt: ?*const AionTensor, dst: ?*const DLTensor) callconv(.c) AionStatus {
+    beginCall("tensor_read");
+    return endCall(tensorRead(t_opt, dst));
 }
 
-/// Copy the tensor out into host memory `dst` of the same shape, converting as
-/// `aion_tensor_write` does.
-pub export fn aion_tensor_read(t_opt: ?*const AionTensor, dst: ?*const DLTensor) callconv(.c) AionStatus {
+fn tensorRead(t_opt: ?*const AionTensor, dst: ?*const DLTensor) AionStatus {
     const t: *const AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = t.owner;
-    ctx.clearLastError();
+    const owner = t.owner;
+    owner.enter();
+    defer owner.leave();
     var buf: ViewBuf = .{};
     const view = viewFromDL(api.HostViewMut, dst, buf.dims()) orelse return .AION_INVALID_ARGUMENT;
     t.tensor.readView(library_allocator, view) catch |e| {
-        ctx.setLastError("tensor_read", e);
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
@@ -685,16 +707,22 @@ pub export fn aion_tensor_read(t_opt: ?*const AionTensor, dst: ?*const DLTensor)
 /// Export a host tensor as DLPack, without copying: the export shares the tensor's
 /// bytes and keeps them valid and unchanged until its deleter runs (see aion.h).
 pub export fn aion_tensor_to_dlpack(t_opt: ?*const AionTensor, out: ?*?*DLManagedTensorVersioned) callconv(.c) AionStatus {
+    beginCall("tensor_to_dlpack");
+    return endCall(tensorToDlpack(t_opt, out));
+}
+
+fn tensorToDlpack(t_opt: ?*const AionTensor, out: ?*?*DLManagedTensorVersioned) AionStatus {
     const t: *const AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = t.owner;
-    ctx.clearLastError();
+    const owner = t.owner;
+    owner.enter();
+    defer owner.leave();
     const dst = out orelse return .AION_INVALID_ARGUMENT;
     dst.* = null;
     const dl_type = dlTypeOf(t.tensor.dtype) orelse return .AION_UNSUPPORTED;
     const shape = t.tensor.shape;
-    if (shape.len > api.host_view_max_rank) return .AION_UNSUPPORTED;
+    if (shape.len > api.host_view_max_rank) return fail(.AION_UNSUPPORTED, "rank {d}, above the {d} a host view supports", .{ shape.len, api.host_view_max_rank });
     const bytes = t.tensor.share() catch |e| {
-        ctx.setLastError("tensor_to_dlpack", e);
+        setLastError(e);
         return mapError(e);
     };
     const ex = library_allocator.create(Export) catch {
@@ -722,99 +750,30 @@ pub export fn aion_tensor_to_dlpack(t_opt: ?*const AionTensor, out: ?*?*DLManage
     return .AION_OK;
 }
 
-/// Import a DLPack tensor, owning `src` on success: borrowed without a copy when
-/// it already is what the tensor needs, else copied once (see aion.h).
-pub export fn aion_tensor_from_dlpack(
-    ctx_opt: ?*AionContext,
-    src: ?*DLManagedTensorVersioned,
-    dtype_c: ?*const AionDType,
-    out_tensor: ?*?*AionTensor,
-) callconv(.c) AionStatus {
-    const ctx: *AionContext = ctx_opt orelse return .AION_INVALID_ARGUMENT;
-    ctx.clearLastError();
-    const out = out_tensor orelse return .AION_INVALID_ARGUMENT;
-    out.* = null;
-    const managed = src orelse return .AION_INVALID_ARGUMENT;
-    if (managed.version.major != dlpack_major) return .AION_UNSUPPORTED;
-    var buf: ViewBuf = .{};
-    var view = viewFromDL(api.HostView, &managed.dl_tensor, buf.dims()) orelse return .AION_INVALID_ARGUMENT;
-    const dtype: types.DType = if (dtype_c) |d| dtypeFromC(d.*) orelse return .AION_INVALID_ARGUMENT else viewDType(view.elem);
-    if (dtype.info().is_quantized) return .AION_INVALID_ARGUMENT; // quantize instead
-    // The runtime represents a scalar as shape [1]: the same one element.
-    if (view.shape.len == 0) {
-        buf.shape[0] = 1;
-        view.shape = buf.shape[0..1];
-        view.strides = null;
-    }
-    const elem = api.HostElem.of(dtype).?;
-    // Borrowed only when the bytes already are the tensor's: its dtype, row-major,
-    // aligned to its element. Anything else takes the one converting copy.
-    const borrowable = view.elem == elem and view.isContiguous() and std.mem.isAligned(@intFromPtr(view.data), elem.bytes());
-    const t: api.Tensor = if (borrowable)
-        ctx.ctx.borrow(dtype, view.shape, view.data[0 .. view.count() * elem.bytes()], managed, releaseManaged) catch |e| {
-            ctx.setLastError("tensor_from_dlpack", e);
-            return mapError(e);
-        }
-    else blk: {
-        const copy = ctx.ctx.fromView(dtype, view) catch |e| {
-            ctx.setLastError("tensor_from_dlpack", e);
-            return mapError(e);
-        };
-        releaseManaged(managed); // read once, handed straight back
-        break :blk copy;
-    };
-    const handle: *AionTensor = library_allocator.create(AionTensor) catch {
-        t.release();
-        return .AION_OUT_OF_MEMORY;
-    };
-    handle.* = .{ .owner = ctx, .tensor = t };
-    out.* = handle;
-    return .AION_OK;
-}
-
-/// Set every element of the tensor to zero, wherever it lives.
-pub export fn aion_tensor_zero(t_opt: ?*AionTensor) callconv(.c) AionStatus {
-    const t: *AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = t.owner;
-    ctx.clearLastError();
-    t.tensor.zero() catch |e| {
-        ctx.setLastError("tensor_zero", e);
-        return mapError(e);
-    };
-    return .AION_OK;
-}
-
 fn loadModelImpl(
     ctx_opt: ?*AionContext,
     path: ?[*:0]const u8,
     absolute: bool,
     opts: api.LoadModelOptions,
-    out_model: ?*?*AionLoadedModel,
-    comptime what: []const u8,
+    out_model: ?*?*AionModel,
 ) AionStatus {
     const ctx: *AionContext = ctx_opt orelse return .AION_INVALID_ARGUMENT;
-    ctx.clearLastError();
+    ctx.enter();
+    defer ctx.leave();
 
     if (out_model == null) return .AION_INVALID_ARGUMENT;
     out_model.?.* = null;
     if (path == null) return .AION_INVALID_ARGUMENT;
 
     const p: []const u8 = std.mem.span(path.?);
-    const lm: api.LoadedModel = (if (absolute)
+    const model: api.Model = (if (absolute)
         ctx.ctx.loadModelPathAbsolute(p, opts)
     else
         ctx.ctx.loadModelPath(p, opts)) catch |e| {
-        ctx.setLastError(what, e);
+        setLastError(e);
         return mapError(e);
     };
-
-    const handle: *AionLoadedModel = library_allocator.create(AionLoadedModel) catch {
-        ctx.setLastError("loaded_model_handle_alloc", error.OutOfMemory);
-        return .AION_OUT_OF_MEMORY;
-    };
-    handle.* = .{ .owner = ctx, .model = lm };
-    out_model.?.* = handle;
-    return .AION_OK;
+    return newModelHandle(ctx, model, out_model.?);
 }
 
 /// Load options. Zero-init (or a NULL pointer) means defaults: CPU, auto-init
@@ -862,175 +821,335 @@ fn loadOptionsFromC(c_opts: ?*const AionLoadModelOptions) ?api.LoadModelOptions 
     return opts;
 }
 
-pub export fn aion_loaded_model_load_path(
+pub export fn aion_model_load_path(
     ctx_opt: ?*AionContext,
     path: ?[*:0]const u8,
     opts_opt: ?*const AionLoadModelOptions,
-    out_model: ?*?*AionLoadedModel,
+    out_model: ?*?*AionModel,
 ) callconv(.c) AionStatus {
-    const opts = loadOptionsFromC(opts_opt) orelse return .AION_INVALID_ARGUMENT;
-    return loadModelImpl(ctx_opt, path, false, opts, out_model, "load_model_path");
+    beginCall("model_load_path");
+    return endCall(modelLoadPath(ctx_opt, path, opts_opt, out_model));
 }
 
-pub export fn aion_loaded_model_load_path_absolute(
+fn modelLoadPath(
     ctx_opt: ?*AionContext,
     path: ?[*:0]const u8,
     opts_opt: ?*const AionLoadModelOptions,
-    out_model: ?*?*AionLoadedModel,
-) callconv(.c) AionStatus {
+    out_model: ?*?*AionModel,
+) AionStatus {
     const opts = loadOptionsFromC(opts_opt) orelse return .AION_INVALID_ARGUMENT;
-    return loadModelImpl(ctx_opt, path, true, opts, out_model, "load_model_path_absolute");
+    return loadModelImpl(ctx_opt, path, false, opts, out_model);
 }
 
-pub export fn aion_loaded_model_destroy(m_opt: ?*AionLoadedModel) callconv(.c) void {
-    const m: *AionLoadedModel = m_opt orelse return;
-    m.model.deinit();
-    library_allocator.destroy(m);
+pub export fn aion_model_load_path_absolute(
+    ctx_opt: ?*AionContext,
+    path: ?[*:0]const u8,
+    opts_opt: ?*const AionLoadModelOptions,
+    out_model: ?*?*AionModel,
+) callconv(.c) AionStatus {
+    beginCall("model_load_path_absolute");
+    return endCall(modelLoadPathAbsolute(ctx_opt, path, opts_opt, out_model));
 }
 
-pub export fn aion_loaded_model_input_count(m_opt: ?*const AionLoadedModel) callconv(.c) usize {
-    const m: *const AionLoadedModel = m_opt orelse return 0;
+fn modelLoadPathAbsolute(
+    ctx_opt: ?*AionContext,
+    path: ?[*:0]const u8,
+    opts_opt: ?*const AionLoadModelOptions,
+    out_model: ?*?*AionModel,
+) AionStatus {
+    const opts = loadOptionsFromC(opts_opt) orelse return .AION_INVALID_ARGUMENT;
+    return loadModelImpl(ctx_opt, path, true, opts, out_model);
+}
+
+/// Drop the caller's reference. The model goes once its sessions are gone too.
+pub export fn aion_model_destroy(m_opt: ?*AionModel) callconv(.c) void {
+    const m: *AionModel = m_opt orelse return;
+    const owner = m.owner;
+    owner.enter();
+    defer owner.leave();
+    m.release();
+}
+
+pub export fn aion_model_input_count(m_opt: ?*const AionModel) callconv(.c) usize {
+    const m: *const AionModel = m_opt orelse return 0;
     return m.model.inputNames().len;
 }
 
-pub export fn aion_loaded_model_output_count(m_opt: ?*const AionLoadedModel) callconv(.c) usize {
-    const m: *const AionLoadedModel = m_opt orelse return 0;
+pub export fn aion_model_output_count(m_opt: ?*const AionModel) callconv(.c) usize {
+    const m: *const AionModel = m_opt orelse return 0;
     return m.model.outputNames().len;
 }
 
-pub export fn aion_loaded_model_input_name(
-    m_opt: ?*const AionLoadedModel,
+pub export fn aion_model_input_name(
+    m_opt: ?*const AionModel,
     index: usize,
     buf: [*c]u8,
     cap: usize,
     out_len: ?*usize,
 ) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+    beginCall("model_input_name");
+    return endCall(modelInputName(m_opt, index, buf, cap, out_len));
+}
+
+fn modelInputName(
+    m_opt: ?*const AionModel,
+    index: usize,
+    buf: [*c]u8,
+    cap: usize,
+    out_len: ?*usize,
+) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     const sigs = m.model.inputNames();
-    if (index >= sigs.len) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
     copyStringToBuf(sigs[index].name, buf, cap, out_len);
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_output_name(
-    m_opt: ?*const AionLoadedModel,
+pub export fn aion_model_output_name(
+    m_opt: ?*const AionModel,
     index: usize,
     buf: [*c]u8,
     cap: usize,
     out_len: ?*usize,
 ) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+    beginCall("model_output_name");
+    return endCall(modelOutputName(m_opt, index, buf, cap, out_len));
+}
+
+fn modelOutputName(
+    m_opt: ?*const AionModel,
+    index: usize,
+    buf: [*c]u8,
+    cap: usize,
+    out_len: ?*usize,
+) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     const sigs = m.model.outputNames();
-    if (index >= sigs.len) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
     copyStringToBuf(sigs[index].name, buf, cap, out_len);
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_input_dtype(m_opt: ?*const AionLoadedModel, index: usize, out_dtype: ?*AionDType) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+pub export fn aion_model_input_dtype(m_opt: ?*const AionModel, index: usize, out_dtype: ?*AionDType) callconv(.c) AionStatus {
+    beginCall("model_input_dtype");
+    return endCall(modelInputDtype(m_opt, index, out_dtype));
+}
+
+fn modelInputDtype(m_opt: ?*const AionModel, index: usize, out_dtype: ?*AionDType) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     if (out_dtype == null) return .AION_INVALID_ARGUMENT;
     const sigs = m.model.inputNames();
-    if (index >= sigs.len) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
     out_dtype.?.* = dtypeToC(sigs[index].dtype);
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_input_rank(m_opt: ?*const AionLoadedModel, index: usize, out_rank: ?*usize) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+pub export fn aion_model_input_rank(m_opt: ?*const AionModel, index: usize, out_rank: ?*usize) callconv(.c) AionStatus {
+    beginCall("model_input_rank");
+    return endCall(modelInputRank(m_opt, index, out_rank));
+}
+
+fn modelInputRank(m_opt: ?*const AionModel, index: usize, out_rank: ?*usize) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     if (out_rank == null) return .AION_INVALID_ARGUMENT;
     const sigs = m.model.inputNames();
-    if (index >= sigs.len) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
     out_rank.?.* = @as(usize, sigs[index].rank);
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_output_dtype(m_opt: ?*const AionLoadedModel, index: usize, out_dtype: ?*AionDType) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+pub export fn aion_model_output_dtype(m_opt: ?*const AionModel, index: usize, out_dtype: ?*AionDType) callconv(.c) AionStatus {
+    beginCall("model_output_dtype");
+    return endCall(modelOutputDtype(m_opt, index, out_dtype));
+}
+
+fn modelOutputDtype(m_opt: ?*const AionModel, index: usize, out_dtype: ?*AionDType) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     if (out_dtype == null) return .AION_INVALID_ARGUMENT;
     const sigs = m.model.outputNames();
-    if (index >= sigs.len) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
     out_dtype.?.* = dtypeToC(sigs[index].dtype);
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_output_rank(m_opt: ?*const AionLoadedModel, index: usize, out_rank: ?*usize) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+pub export fn aion_model_output_rank(m_opt: ?*const AionModel, index: usize, out_rank: ?*usize) callconv(.c) AionStatus {
+    beginCall("model_output_rank");
+    return endCall(modelOutputRank(m_opt, index, out_rank));
+}
+
+fn modelOutputRank(m_opt: ?*const AionModel, index: usize, out_rank: ?*usize) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     if (out_rank == null) return .AION_INVALID_ARGUMENT;
     const sigs = m.model.outputNames();
-    if (index >= sigs.len) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
     out_rank.?.* = @as(usize, sigs[index].rank);
-    return .AION_OK;
-}
-
-pub export fn aion_loaded_model_bind_input(
-    m_opt: ?*AionLoadedModel,
-    name: ?[*:0]const u8,
-    t_opt: ?*const AionTensor,
-) callconv(.c) AionStatus {
-    const m: *AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = m.owner;
-    ctx.clearLastError();
-
-    if (name == null) return .AION_INVALID_ARGUMENT;
-    const t: *const AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-
-    const n: []const u8 = std.mem.span(name.?);
-    m.model.bindInput(n, t.tensor) catch |e| {
-        ctx.setLastError("bind_input", e);
-        return mapError(e);
-    };
-    return .AION_OK;
-}
-
-pub export fn aion_loaded_model_run(m_opt: ?*AionLoadedModel) callconv(.c) AionStatus {
-    const m: *AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = m.owner;
-    ctx.clearLastError();
-
-    m.model.run() catch |e| {
-        ctx.setLastError("loaded_model_run", e);
-        return mapError(e);
-    };
-    return .AION_OK;
-}
-
-/// Tokens consumed so far by position auto-management (0 when disabled).
-pub export fn aion_loaded_model_position(m_opt: ?*const AionLoadedModel, out_tokens: ?*u64) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    if (out_tokens == null) return .AION_INVALID_ARGUMENT;
-    out_tokens.?.* = m.model.currentPosition();
-    return .AION_OK;
-}
-
-/// Overwrite the auto-tracked position (session restore / rollback).
-pub export fn aion_loaded_model_set_position(m_opt: ?*AionLoadedModel, tokens: u64) callconv(.c) AionStatus {
-    const m: *AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    m.model.setPosition(tokens);
     return .AION_OK;
 }
 
 /// Whether output `index` is io-aliased recurrent state (a carry the runtime
 /// writes back into its input slot on every run). Lets bindings skip copying
 /// such outputs out by default.
-pub export fn aion_loaded_model_output_is_state(
-    m_opt: ?*const AionLoadedModel,
+pub export fn aion_model_output_is_state(
+    m_opt: ?*const AionModel,
     index: usize,
     out_is_state: ?*u8,
 ) callconv(.c) AionStatus {
-    const m: *const AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+    beginCall("model_output_is_state");
+    return endCall(modelOutputIsState(m_opt, index, out_is_state));
+}
+
+fn modelOutputIsState(
+    m_opt: ?*const AionModel,
+    index: usize,
+    out_is_state: ?*u8,
+) AionStatus {
+    const m: *const AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
     if (out_is_state == null) return .AION_INVALID_ARGUMENT;
-    if (index >= m.model.outputNames().len) return .AION_INVALID_ARGUMENT;
+    if (index >= m.model.outputNames().len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, m.model.outputNames().len });
     out_is_state.?.* = @intFromBool(m.model.outputIsAliasedState(index));
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_reset_state(m_opt: ?*AionLoadedModel) callconv(.c) AionStatus {
-    const m: *AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = m.owner;
-    ctx.clearLastError();
+pub export fn aion_session_create(m_opt: ?*AionModel, out_session: ?*?*AionSession) callconv(.c) AionStatus {
+    beginCall("session_create");
+    return endCall(sessionCreate(m_opt, out_session));
+}
 
-    m.model.resetState() catch |e| {
-        ctx.setLastError("loaded_model_reset_state", e);
+fn sessionCreate(m_opt: ?*AionModel, out_session: ?*?*AionSession) AionStatus {
+    const m: *AionModel = m_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = m.owner;
+    owner.enter();
+    defer owner.leave();
+    if (out_session == null) return .AION_INVALID_ARGUMENT;
+    out_session.?.* = null;
+
+    const handle: *AionSession = library_allocator.create(AionSession) catch {
+        setLastError(error.OutOfMemory);
+        return .AION_OUT_OF_MEMORY;
+    };
+    const session = m.model.createSession() catch |e| {
+        library_allocator.destroy(handle);
+        setLastError(e);
+        return mapError(e);
+    };
+    m.retain();
+    handle.* = .{ .model = m, .session = session };
+    out_session.?.* = handle;
+    return .AION_OK;
+}
+
+pub export fn aion_session_destroy(s_opt: ?*AionSession) callconv(.c) void {
+    const s: *AionSession = s_opt orelse return;
+    const owner = s.model.owner;
+    owner.enter();
+    defer owner.leave();
+    const m = s.model;
+    s.session.deinit();
+    library_allocator.destroy(s);
+    m.release();
+}
+
+/// One input a run is given: a name and a view of the caller's host memory.
+pub const AionInput = extern struct {
+    name: [*c]const u8,
+    view: DLTensor,
+};
+
+/// Views of up to this many inputs convert on the stack; more take one allocation.
+const stack_inputs = 16;
+
+pub export fn aion_session_run(s_opt: ?*AionSession, inputs: [*c]const AionInput, input_count: usize) callconv(.c) AionStatus {
+    beginCall("session_run");
+    return endCall(sessionRun(s_opt, inputs, input_count));
+}
+
+fn sessionRun(s_opt: ?*AionSession, inputs: [*c]const AionInput, input_count: usize) AionStatus {
+    const s: *AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
+    if (input_count != 0 and inputs == null) return fail(.AION_INVALID_ARGUMENT, "{d} inputs but no array", .{input_count});
+    const owner = s.model.owner;
+    owner.enter();
+    defer owner.leave();
+
+    var stack_list: [stack_inputs]api.Input = undefined;
+    var stack_bufs: [stack_inputs]ViewBuf = undefined;
+    const heap = input_count > stack_inputs;
+    const list: []api.Input = if (heap) library_allocator.alloc(api.Input, input_count) catch return .AION_OUT_OF_MEMORY else stack_list[0..input_count];
+    defer if (heap) library_allocator.free(list);
+    const bufs: []ViewBuf = if (heap) library_allocator.alloc(ViewBuf, input_count) catch return .AION_OUT_OF_MEMORY else stack_bufs[0..input_count];
+    defer if (heap) library_allocator.free(bufs);
+
+    for (list, bufs, 0..) |*item, *buf, k| {
+        const in = inputs[k];
+        const name: []const u8 = std.mem.span(in.name orelse return fail(.AION_INVALID_ARGUMENT, "input {d} has no name", .{k}));
+        buf.* = .{};
+        const view = viewFromDL(api.HostView, &in.view, buf.dims()) orelse
+            return fail(.AION_INVALID_ARGUMENT, "input \"{s}\": not a host view aion reads (on the CPU, one lane, a known element type, a valid shape)", .{name});
+        item.* = .{ .name = name, .value = .{ .view = view } };
+    }
+    s.session.runUnlocking(list, &owner.lock) catch |e| {
+        setLastError(e);
+        return mapError(e);
+    };
+    return .AION_OK;
+}
+
+/// Set the value a state input starts the next run from (see aion.h).
+pub export fn aion_session_set_state(s_opt: ?*AionSession, name: ?[*:0]const u8, value: ?*const DLTensor) callconv(.c) AionStatus {
+    beginCall("session_set_state");
+    return endCall(sessionSetState(s_opt, name, value));
+}
+
+fn sessionSetState(s_opt: ?*AionSession, name_opt: ?[*:0]const u8, value: ?*const DLTensor) AionStatus {
+    const s: *AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = s.model.owner;
+    owner.enter();
+    defer owner.leave();
+    const name: []const u8 = std.mem.span(name_opt orelse return .AION_INVALID_ARGUMENT);
+    var buf: ViewBuf = .{};
+    const view = viewFromDL(api.HostView, value, buf.dims()) orelse
+        return fail(.AION_INVALID_ARGUMENT, "\"{s}\": not a host view aion reads (on the CPU, one lane, a known element type, a valid shape)", .{name});
+    s.session.setState(name, .{ .view = view }) catch |e| {
+        setLastError(e);
+        return mapError(e);
+    };
+    return .AION_OK;
+}
+
+/// Tokens consumed so far by position auto-management (0 when disabled).
+pub export fn aion_session_position(s_opt: ?*const AionSession, out_tokens: ?*u64) callconv(.c) AionStatus {
+    beginCall("session_position");
+    return endCall(sessionPosition(s_opt, out_tokens));
+}
+
+fn sessionPosition(s_opt: ?*const AionSession, out_tokens: ?*u64) AionStatus {
+    const s: *const AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
+    if (out_tokens == null) return .AION_INVALID_ARGUMENT;
+    out_tokens.?.* = s.session.currentPosition();
+    return .AION_OK;
+}
+
+/// Overwrite the auto-tracked position (session restore / rollback).
+pub export fn aion_session_set_position(s_opt: ?*AionSession, tokens: u64) callconv(.c) AionStatus {
+    beginCall("session_set_position");
+    return endCall(sessionSetPosition(s_opt, tokens));
+}
+
+fn sessionSetPosition(s_opt: ?*AionSession, tokens: u64) AionStatus {
+    const s: *AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
+    s.session.setPosition(tokens);
+    return .AION_OK;
+}
+
+pub export fn aion_session_reset_state(s_opt: ?*AionSession) callconv(.c) AionStatus {
+    beginCall("session_reset_state");
+    return endCall(sessionResetState(s_opt));
+}
+
+fn sessionResetState(s_opt: ?*AionSession) AionStatus {
+    const s: *AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
+
+    s.session.resetState() catch |e| {
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
@@ -1039,11 +1158,10 @@ pub export fn aion_loaded_model_reset_state(m_opt: ?*AionLoadedModel) callconv(.
 /// Declare a sequence-cache policy for an io-aliased recurrent-state input by
 /// name. `kind`: 0 = none (fixed), 1 = growable, 2 = rolling. Growable uses
 /// `initial_capacity_tokens` / `growth_numerator` / `growth_denominator` /
-/// `max_capacity_tokens`; rolling uses `retained_history_tokens`.
-/// a small initial cache and have the runtime grow its slot on demand up to the
-/// bound (device-resident growth included). Unused fields are ignored per kind.
-pub export fn aion_loaded_model_set_state_input_policy(
-    m_opt: ?*AionLoadedModel,
+/// `max_capacity_tokens`; rolling uses `retained_history_tokens`. Unused fields
+/// are ignored per kind.
+pub export fn aion_session_set_state_input_policy(
+    s_opt: ?*AionSession,
     name: ?[*:0]const u8,
     kind: u32,
     initial_capacity_tokens: u64,
@@ -1052,9 +1170,21 @@ pub export fn aion_loaded_model_set_state_input_policy(
     max_capacity_tokens: u64,
     retained_history_tokens: u64,
 ) callconv(.c) AionStatus {
-    const m: *AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = m.owner;
-    ctx.clearLastError();
+    beginCall("session_set_state_input_policy");
+    return endCall(sessionSetStateInputPolicy(s_opt, name, kind, initial_capacity_tokens, growth_numerator, growth_denominator, max_capacity_tokens, retained_history_tokens));
+}
+
+fn sessionSetStateInputPolicy(
+    s_opt: ?*AionSession,
+    name: ?[*:0]const u8,
+    kind: u32,
+    initial_capacity_tokens: u64,
+    growth_numerator: u64,
+    growth_denominator: u64,
+    max_capacity_tokens: u64,
+    retained_history_tokens: u64,
+) AionStatus {
+    const s: *AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
     if (name == null) return .AION_INVALID_ARGUMENT;
     const n: []const u8 = std.mem.span(name.?);
 
@@ -1068,34 +1198,45 @@ pub export fn aion_loaded_model_set_state_input_policy(
         2 => .{ .rolling = .{ .history_tokens = @intCast(retained_history_tokens) } },
         else => .{ .none = {} },
     };
-    m.model.setStateInputPolicy(n, policy) catch |e| {
-        ctx.setLastError("set_state_input_policy", e);
+    s.session.setStateInputPolicy(n, policy) catch |e| {
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
 }
 
-pub export fn aion_loaded_model_output_tensor(
-    m_opt: ?*AionLoadedModel,
+pub export fn aion_session_output_tensor(
+    s_opt: ?*AionSession,
     name: ?[*:0]const u8,
     out_tensor: ?*?*AionTensor,
 ) callconv(.c) AionStatus {
-    const m: *AionLoadedModel = m_opt orelse return .AION_INVALID_ARGUMENT;
-    const ctx: *AionContext = m.owner;
-    ctx.clearLastError();
+    beginCall("session_output_tensor");
+    return endCall(sessionOutputTensor(s_opt, name, out_tensor));
+}
+
+fn sessionOutputTensor(
+    s_opt: ?*AionSession,
+    name: ?[*:0]const u8,
+    out_tensor: ?*?*AionTensor,
+) AionStatus {
+    const s: *AionSession = s_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = s.model.owner;
+    owner.enter();
+    defer owner.leave();
+    const ctx: *AionContext = s.model.owner;
 
     if (out_tensor == null) return .AION_INVALID_ARGUMENT;
     out_tensor.?.* = null;
     if (name == null) return .AION_INVALID_ARGUMENT;
 
     const n: []const u8 = std.mem.span(name.?);
-    const t: api.Tensor = m.model.outputTensor(n) catch |e| {
-        ctx.setLastError("output_tensor", e);
+    const t: api.Tensor = s.session.outputTensorUnlocking(n, &ctx.lock) catch |e| {
+        setLastError(e);
         return mapError(e);
     };
 
     const handle: *AionTensor = library_allocator.create(AionTensor) catch {
-        ctx.setLastError("tensor_handle_alloc", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     // The handle holds what it names, as every handle does (see `aion_tensor_destroy`).
@@ -1216,7 +1357,7 @@ fn cWindow(w: AionAttentionWindow) graph_mod.AttentionWindow {
 
 /// Per-op attributes. Only the member matching `AionOpSpec.op` is read.
 pub const AionOpAttr = extern union {
-    matmul: extern struct { alpha: f32, beta: f32 },
+    matmul: extern struct { alpha: f32 },
     elemwise: extern struct { op: AionBinaryOp },
     unary: extern struct { op: AionUnaryOp },
     softmax: extern struct { axis: i32 },
@@ -1359,13 +1500,19 @@ fn vref(id: AionValueId) api.TensorRef {
 }
 
 pub export fn aion_builder_create(ctx_opt: ?*AionContext, out_builder: ?*?*AionBuilder) callconv(.c) AionStatus {
+    beginCall("builder_create");
+    return endCall(builderCreate(ctx_opt, out_builder));
+}
+
+fn builderCreate(ctx_opt: ?*AionContext, out_builder: ?*?*AionBuilder) AionStatus {
     const ctx: *AionContext = ctx_opt orelse return .AION_INVALID_ARGUMENT;
-    ctx.clearLastError();
+    ctx.enter();
+    defer ctx.leave();
     if (out_builder == null) return .AION_INVALID_ARGUMENT;
     out_builder.?.* = null;
 
     const b: *AionBuilder = library_allocator.create(AionBuilder) catch {
-        ctx.setLastError("builder_alloc", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     b.* = .{
@@ -1379,6 +1526,9 @@ pub export fn aion_builder_create(ctx_opt: ?*AionContext, out_builder: ?*?*AionB
 
 pub export fn aion_builder_destroy(b_opt: ?*AionBuilder) callconv(.c) void {
     const b: *AionBuilder = b_opt orelse return;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     const a = b.owner.allocator;
     b.outputs.deinit(a);
     b.aliases.deinit(a);
@@ -1396,30 +1546,26 @@ pub export fn aion_builder_input(
     shape_ptr: [*c]const usize,
     out_value: ?*AionValueId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_input");
+    return endCall(builderInput(b_opt, dtype_c, rank, shape_ptr, out_value));
+}
+
+fn builderInput(
+    b_opt: ?*AionBuilder,
+    dtype_c: AionDType,
+    rank: usize,
+    shape_ptr: [*c]const usize,
+    out_value: ?*AionValueId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_value == null) return .AION_INVALID_ARGUMENT;
     const shape: []const usize = getShapeSlice(rank, shape_ptr) orelse return .AION_INVALID_ARGUMENT;
     const dt: types.DType = dtypeFromC(dtype_c) orelse return .AION_INVALID_ARGUMENT;
     const ref = b.builder.input(dt, shape) catch |e| {
-        b.owner.setLastError("builder_input", e);
-        return mapError(e);
-    };
-    out_value.?.* = ref.value;
-    return .AION_OK;
-}
-
-pub export fn aion_builder_param(
-    b_opt: ?*AionBuilder,
-    t_opt: ?*const AionTensor,
-    out_value: ?*AionValueId,
-) callconv(.c) AionStatus {
-    const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
-    if (out_value == null) return .AION_INVALID_ARGUMENT;
-    const t: *const AionTensor = t_opt orelse return .AION_INVALID_ARGUMENT;
-    const ref = b.builder.param(t.tensor) catch |e| {
-        b.owner.setLastError("builder_param", e);
+        setLastError(e);
         return mapError(e);
     };
     out_value.?.* = ref.value;
@@ -1427,25 +1573,25 @@ pub export fn aion_builder_param(
 }
 
 pub export fn aion_builder_name(b_opt: ?*AionBuilder, value: AionValueId, name: ?[*:0]const u8) callconv(.c) AionStatus {
+    beginCall("builder_name");
+    return endCall(builderName(b_opt, value, name));
+}
+
+fn builderName(b_opt: ?*AionBuilder, value: AionValueId, name: ?[*:0]const u8) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (name == null) return .AION_INVALID_ARGUMENT;
     _ = b.builder.name(vref(value), std.mem.span(name.?)) catch |e| {
-        b.owner.setLastError("builder_name", e);
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
 }
 
-/// A weight to bind: an existing `tensor`, or a host `view` whose ownership the
-/// builder takes on success (see `aion.h`).
-pub const AionWeight = extern struct {
-    tensor: ?*const AionTensor = null,
-    view: ?*DLManagedTensorVersioned = null,
-};
-
-/// The dtype a view binds as when it is not quantized: its own, where the core has
-/// it; bf16 and float64 as f32, int64 as i32.
+/// The dtype a view binds as when the caller names none: its own, where the core
+/// has it; bf16 and float64 as f32, int64 as i32.
 fn viewDType(elem: api.HostElem) types.DType {
     return switch (elem) {
         .f64, .f32, .bf16 => .f32,
@@ -1455,61 +1601,110 @@ fn viewDType(elem: api.HostElem) types.DType {
     };
 }
 
-/// Bind a weight under a semantic, scope-qualified name (`layers.3/attn/weight`).
-///
-/// Unlike `aion_builder_param`, whose generated name is positional and shifts when
-/// construction order changes, this produces the stable key that load/swap-by-name
-/// depends on.
-pub export fn aion_builder_param_named(
+/// A borrowed weight's DLPack owner, handed back once the core is done with the
+/// memory. Disarmed when binding fails, since the caller then keeps it.
+const LentWeight = struct {
+    managed: *DLManagedTensorVersioned,
+    armed: bool = true,
+
+    fn release(ctx: *anyopaque) void {
+        const self: *LentWeight = @ptrCast(@alignCast(ctx));
+        if (self.armed) releaseManaged(self.managed);
+        library_allocator.destroy(self);
+    }
+};
+
+/// Bind host memory as a weight (see aion.h): borrowed when it already is the
+/// weight's dtype and layout, else converted once; a quantized one is read when an
+/// op fixes the axis its blocks run along.
+pub export fn aion_builder_param(
     b_opt: ?*AionBuilder,
-    weight_opt: ?*const AionWeight,
+    view_opt: ?*DLManagedTensorVersioned,
+    dtype_c: ?*const AionDType,
     name: ?[*:0]const u8,
-    opts: ?*const AionParamOptions,
     out_value: ?*AionValueId,
 ) callconv(.c) AionStatus {
-    const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
-    const weight: AionWeight = (weight_opt orelse return .AION_INVALID_ARGUMENT).*;
-    if (name == null or out_value == null) return .AION_INVALID_ARGUMENT;
-    if ((weight.tensor == null) == (weight.view == null)) return .AION_INVALID_ARGUMENT;
+    beginCall("builder_param");
+    return endCall(builderParam(b_opt, view_opt, dtype_c, name, out_value));
+}
 
-    const o: AionParamOptions = if (opts) |p| p.* else .{};
-    const quantize: ?types.DType = if (o.quantize_to == .AION_DTYPE_F32) null else dtypeFromC(o.quantize_to) orelse return .AION_INVALID_ARGUMENT;
-    const param_name = std.mem.span(name.?);
-    const ref = blk: {
-        if (weight.tensor) |t| break :blk b.builder.paramNamed(t.tensor, param_name, .{ .quantize = quantize });
-        const managed = weight.view.?;
-        if (managed.version.major != dlpack_major) return .AION_UNSUPPORTED;
-        if (quantize) |dtype| {
-            // Read once an op fixes the blocking axis, so its dims live with the
-            // builder, and its owner hears back only then (or when the builder goes).
-            const arena = b.str_arena.allocator();
-            const dims: ViewDims = .{
-                .shape = arena.alloc(usize, api.host_view_max_rank) catch return .AION_OUT_OF_MEMORY,
-                .strides = arena.alloc(isize, api.host_view_max_rank) catch return .AION_OUT_OF_MEMORY,
-            };
-            const view = viewFromDL(api.HostView, &managed.dl_tensor, dims) orelse return .AION_INVALID_ARGUMENT;
-            break :blk b.builder.paramView(dtype, view, param_name, .{ .ctx = managed, .func = releaseManaged });
-        }
-        // Unquantized: copied in now, as the tensor it binds, and handed straight back.
-        var buf: ViewBuf = .{};
-        const view = viewFromDL(api.HostView, &managed.dl_tensor, buf.dims()) orelse return .AION_INVALID_ARGUMENT;
-        const t = b.owner.ctx.fromView(viewDType(view.elem), view) catch |e| {
-            b.owner.setLastError("builder_param_named", e);
+fn builderParam(
+    b_opt: ?*AionBuilder,
+    view_opt: ?*DLManagedTensorVersioned,
+    dtype_c: ?*const AionDType,
+    name: ?[*:0]const u8,
+    out_value: ?*AionValueId,
+) AionStatus {
+    const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
+    const managed = view_opt orelse return .AION_INVALID_ARGUMENT;
+    const out = out_value orelse return .AION_INVALID_ARGUMENT;
+    if (managed.version.major != dlpack_major) return fail(.AION_UNSUPPORTED, "DLPack major version {d}; aion reads {d}", .{ managed.version.major, dlpack_major });
+    const param_name: ?[]const u8 = if (name) |n| std.mem.span(n) else null;
+    if (param_name) |n| if (n.len == 0) return fail(.AION_INVALID_ARGUMENT, "an empty name; pass NULL for a positional one", .{});
+
+    var buf: ViewBuf = .{};
+    var view = viewFromDL(api.HostView, &managed.dl_tensor, buf.dims()) orelse return .AION_INVALID_ARGUMENT;
+    const dtype: types.DType = if (dtype_c) |d| dtypeFromC(d.*) orelse return .AION_INVALID_ARGUMENT else viewDType(view.elem);
+
+    // Each call is a new weight: memory has no identity aion can trust once its
+    // owner may free it, so binding one twice is the caller's to avoid.
+    if (dtype.info().is_quantized) {
+        if (!view.elem.convertsTo(.f32)) return fail(.AION_INVALID_ARGUMENT, "{s} quantizes float memory, not {s}", .{ @tagName(dtype), @tagName(view.elem) });
+        // Read once an op fixes the blocking axis, so its dims live with the
+        // builder, and its owner hears back only then (or when the builder goes).
+        const arena = b.str_arena.allocator();
+        const dims: ViewDims = .{
+            .shape = arena.alloc(usize, api.host_view_max_rank) catch return .AION_OUT_OF_MEMORY,
+            .strides = arena.alloc(isize, api.host_view_max_rank) catch return .AION_OUT_OF_MEMORY,
+        };
+        const held = viewFromDL(api.HostView, &managed.dl_tensor, dims).?;
+        const ref = b.builder.paramView(dtype, held, param_name, .{ .ctx = managed, .func = releaseManaged }) catch |e| {
+            setLastError(e);
             return mapError(e);
         };
-        defer t.release();
-        const ref = b.builder.paramNamed(t, param_name, .{}) catch |e| {
-            b.owner.setLastError("builder_param_named", e);
+        out.* = ref.value;
+        return .AION_OK;
+    }
+
+    // The runtime represents a scalar as shape [1]: the same one element.
+    if (view.shape.len == 0) {
+        buf.shape[0] = 1;
+        view.shape = buf.shape[0..1];
+        view.strides = null;
+    }
+    const elem = api.HostElem.of(dtype).?;
+    // Borrowed only when the bytes already are the weight's: its dtype, row-major,
+    // aligned to its element. Anything else takes the one converting copy.
+    const borrowable = view.elem == elem and view.isContiguous() and std.mem.isAligned(@intFromPtr(view.data), elem.bytes());
+    var lent: ?*LentWeight = null;
+    const t: api.Tensor = if (borrowable) blk: {
+        const l = library_allocator.create(LentWeight) catch return .AION_OUT_OF_MEMORY;
+        l.* = .{ .managed = managed };
+        lent = l;
+        break :blk owner.ctx.borrow(dtype, view.shape, view.data[0 .. view.count() * elem.bytes()], l, LentWeight.release) catch |e| {
+            library_allocator.destroy(l);
+            setLastError(e);
             return mapError(e);
         };
-        releaseManaged(managed);
-        break :blk ref;
-    } catch |e| {
-        b.owner.setLastError("builder_param_named", e);
+    } else owner.ctx.fromView(dtype, view) catch |e| {
+        setLastError(e);
         return mapError(e);
     };
-    out_value.?.* = ref.value;
+    // The builder holds the weight from here; this handle's hold goes either way.
+    const bound = if (param_name) |n| b.builder.paramNamed(t, n, .{}) else b.builder.param(t);
+    const ref = bound catch |e| {
+        if (lent) |l| l.armed = false; // a failed call leaves `view` with the caller
+        t.release();
+        setLastError(e);
+        return mapError(e);
+    };
+    t.release();
+    // Converted: the copy is the weight, so the caller's memory is done with.
+    if (lent == null) releaseManaged(managed);
+    out.* = ref.value;
     return .AION_OK;
 }
 
@@ -1523,43 +1718,39 @@ pub export fn aion_builder_begin_scope(
     name: ?[*:0]const u8,
     out_depth: ?*usize,
 ) callconv(.c) AionStatus {
+    beginCall("builder_begin_scope");
+    return endCall(builderBeginScope(b_opt, name, out_depth));
+}
+
+fn builderBeginScope(
+    b_opt: ?*AionBuilder,
+    name: ?[*:0]const u8,
+    out_depth: ?*usize,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (name == null) return .AION_INVALID_ARGUMENT;
 
     const scope = b.builder.beginScope(std.mem.span(name.?)) catch |e| {
-        b.owner.setLastError("builder_begin_scope", e);
+        setLastError(e);
         return mapError(e);
     };
     if (out_depth) |o| o.* = scope.depth;
-    return .AION_OK;
-}
-
-/// Open a scope named `{base}#{n}`, numbered per parent scope. The resolved
-/// segment is written to `buf` when provided.
-pub export fn aion_builder_begin_auto_scope(
-    b_opt: ?*AionBuilder,
-    base: ?[*:0]const u8,
-    out_depth: ?*usize,
-    buf: [*c]u8,
-    cap: usize,
-    out_len: ?*usize,
-) callconv(.c) AionStatus {
-    const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
-    if (base == null) return .AION_INVALID_ARGUMENT;
-
-    const scope = b.builder.beginAutoScope(std.mem.span(base.?)) catch |e| {
-        b.owner.setLastError("builder_begin_auto_scope", e);
-        return mapError(e);
-    };
-    if (out_depth) |o| o.* = scope.depth;
-    copyStringToBuf(scope.name, buf, cap, out_len);
     return .AION_OK;
 }
 
 pub export fn aion_builder_end_scope(b_opt: ?*AionBuilder, depth: usize) callconv(.c) AionStatus {
+    beginCall("builder_end_scope");
+    return endCall(builderEndScope(b_opt, depth));
+}
+
+fn builderEndScope(b_opt: ?*AionBuilder, depth: usize) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     b.builder.endScopeAtDepth(depth);
     return .AION_OK;
 }
@@ -1570,7 +1761,20 @@ pub export fn aion_builder_scope_path(
     cap: usize,
     out_len: ?*usize,
 ) callconv(.c) AionStatus {
+    beginCall("builder_scope_path");
+    return endCall(builderScopePath(b_opt, buf, cap, out_len));
+}
+
+fn builderScopePath(
+    b_opt: ?*const AionBuilder,
+    buf: [*c]u8,
+    cap: usize,
+    out_len: ?*usize,
+) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     copyStringToBuf(b.builder.scopePath(), buf, cap, out_len);
     return .AION_OK;
 }
@@ -1586,12 +1790,23 @@ pub export fn aion_builder_constant(
     value: f32,
     out_value: ?*AionValueId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_constant");
+    return endCall(builderConstant(b_opt, value, out_value));
+}
+
+fn builderConstant(
+    b_opt: ?*AionBuilder,
+    value: f32,
+    out_value: ?*AionValueId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_value == null) return .AION_INVALID_ARGUMENT;
 
     const ref = b.builder.constant(value) catch |e| {
-        b.owner.setLastError("builder_constant", e);
+        setLastError(e);
         return mapError(e);
     };
     out_value.?.* = ref.value;
@@ -1606,15 +1821,27 @@ pub export fn aion_builder_filled_vec(
     fill: f32,
     out_value: ?*AionValueId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_filled_vec");
+    return endCall(builderFilledVec(b_opt, dim, fill, out_value));
+}
+
+fn builderFilledVec(
+    b_opt: ?*AionBuilder,
+    dim: usize,
+    fill: f32,
+    out_value: ?*AionValueId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_value == null) return .AION_INVALID_ARGUMENT;
 
     const ref = (if (fill == 0.0) b.builder.zeros(dim) else if (fill == 1.0) b.builder.ones(dim) else {
-        b.owner.setLastError("builder_filled_vec", error.InvalidArgument);
+        setLastError(error.InvalidArgument);
         return .AION_INVALID_ARGUMENT;
     }) catch |e| {
-        b.owner.setLastError("builder_filled_vec", e);
+        setLastError(e);
         return mapError(e);
     };
     out_value.?.* = ref.value;
@@ -1628,7 +1855,19 @@ pub export fn aion_builder_param_kind(
     value: AionValueId,
     out_kind: ?*u32,
 ) callconv(.c) AionStatus {
+    beginCall("builder_param_kind");
+    return endCall(builderParamKind(b_opt, value, out_kind));
+}
+
+fn builderParamKind(
+    b_opt: ?*const AionBuilder,
+    value: AionValueId,
+    out_kind: ?*u32,
+) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_kind == null) return .AION_INVALID_ARGUMENT;
     out_kind.?.* = switch (b.builder.paramKind(vref(value)) orelse {
         out_kind.?.* = 0;
@@ -1652,7 +1891,21 @@ pub export fn aion_builder_value_name(
     cap: usize,
     out_len: ?*usize,
 ) callconv(.c) AionStatus {
+    beginCall("builder_value_name");
+    return endCall(builderValueName(b_opt, value, buf, cap, out_len));
+}
+
+fn builderValueName(
+    b_opt: ?*const AionBuilder,
+    value: AionValueId,
+    buf: [*c]u8,
+    cap: usize,
+    out_len: ?*usize,
+) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     copyStringToBuf(b.builder.valueName(vref(value)) orelse "", buf, cap, out_len);
     return .AION_OK;
 }
@@ -1663,7 +1916,19 @@ pub export fn aion_builder_has_param_named(
     name: ?[*:0]const u8,
     out_found: ?*u8,
 ) callconv(.c) AionStatus {
+    beginCall("builder_has_param_named");
+    return endCall(builderHasParamNamed(b_opt, name, out_found));
+}
+
+fn builderHasParamNamed(
+    b_opt: ?*const AionBuilder,
+    name: ?[*:0]const u8,
+    out_found: ?*u8,
+) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (name == null or out_found == null) return .AION_INVALID_ARGUMENT;
     out_found.?.* = if (b.builder.hasParamNamed(std.mem.span(name.?))) 1 else 0;
     return .AION_OK;
@@ -1674,7 +1939,15 @@ pub export fn aion_builder_has_param_named(
 /// dynamic reports the size it was declared with, propagated through derived
 /// values. Mirrors the tensor rank/shape/dtype readers.
 pub export fn aion_builder_value_rank(b_opt: ?*const AionBuilder, value: AionValueId, out_rank: ?*usize) callconv(.c) AionStatus {
+    beginCall("builder_value_rank");
+    return endCall(builderValueRank(b_opt, value, out_rank));
+}
+
+fn builderValueRank(b_opt: ?*const AionBuilder, value: AionValueId, out_rank: ?*usize) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_rank == null) return .AION_INVALID_ARGUMENT;
     const shape = b.builder.knownShape(vref(value)) orelse return .AION_INVALID_ARGUMENT;
     out_rank.?.* = shape.len;
@@ -1682,10 +1955,18 @@ pub export fn aion_builder_value_rank(b_opt: ?*const AionBuilder, value: AionVal
 }
 
 pub export fn aion_builder_value_shape(b_opt: ?*const AionBuilder, value: AionValueId, out_dims: [*c]usize, out_rank: usize) callconv(.c) AionStatus {
+    beginCall("builder_value_shape");
+    return endCall(builderValueShape(b_opt, value, out_dims, out_rank));
+}
+
+fn builderValueShape(b_opt: ?*const AionBuilder, value: AionValueId, out_dims: [*c]usize, out_rank: usize) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_dims == null) return .AION_INVALID_ARGUMENT;
     const shape = b.builder.knownShape(vref(value)) orelse return .AION_INVALID_ARGUMENT;
-    if (out_rank != shape.len) return .AION_INVALID_ARGUMENT;
+    if (out_rank != shape.len) return fail(.AION_INVALID_ARGUMENT, "out_rank {d}, but the rank is {d}", .{ out_rank, shape.len });
     @memcpy(out_dims[0..out_rank], shape);
     return .AION_OK;
 }
@@ -1706,7 +1987,22 @@ pub export fn aion_builder_value_dim_symbol(
     cap: usize,
     out_len: ?*usize,
 ) callconv(.c) AionStatus {
+    beginCall("builder_value_dim_symbol");
+    return endCall(builderValueDimSymbol(b_opt, value, axis, buf, cap, out_len));
+}
+
+fn builderValueDimSymbol(
+    b_opt: ?*const AionBuilder,
+    value: AionValueId,
+    axis: usize,
+    buf: [*c]u8,
+    cap: usize,
+    out_len: ?*usize,
+) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     const dim = b.builder.dimAt(vref(value), axis) catch return .AION_INVALID_ARGUMENT;
     copyStringToBuf(switch (dim) {
         .size => "",
@@ -1725,7 +2021,19 @@ pub export fn aion_builder_symbol_size(
     name: ?[*:0]const u8,
     out_size: ?*usize,
 ) callconv(.c) AionStatus {
+    beginCall("builder_symbol_size");
+    return endCall(builderSymbolSize(b_opt, name, out_size));
+}
+
+fn builderSymbolSize(
+    b_opt: ?*const AionBuilder,
+    name: ?[*:0]const u8,
+    out_size: ?*usize,
+) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (name == null or out_size == null) return .AION_INVALID_ARGUMENT;
     // Undeclared is a caller error, same as it is on the Zig side.
     out_size.?.* = b.builder.symbolSize(std.mem.span(name.?)) orelse return .AION_INVALID_ARGUMENT;
@@ -1733,7 +2041,15 @@ pub export fn aion_builder_symbol_size(
 }
 
 pub export fn aion_builder_value_dtype(b_opt: ?*const AionBuilder, value: AionValueId, out_dtype: ?*AionDType) callconv(.c) AionStatus {
+    beginCall("builder_value_dtype");
+    return endCall(builderValueDtype(b_opt, value, out_dtype));
+}
+
+fn builderValueDtype(b_opt: ?*const AionBuilder, value: AionValueId, out_dtype: ?*AionDType) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_dtype == null) return .AION_INVALID_ARGUMENT;
     const dt = b.builder.dtypeOf(vref(value)) orelse return .AION_INVALID_ARGUMENT;
     out_dtype.?.* = dtypeToC(dt);
@@ -1758,7 +2074,7 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
     const out: api.TensorRef = switch (spec.op) {
         .AION_OP_MATMUL => blk: {
             try need(n, 2, spec.inputs);
-            break :blk try bld.matmul(in(spec, 0), in(spec, 1), spec.attr.matmul.alpha, spec.attr.matmul.beta);
+            break :blk try bld.matmul(in(spec, 0), in(spec, 1), spec.attr.matmul.alpha);
         },
         .AION_OP_ELEMWISE => blk: {
             try need(n, 2, spec.inputs);
@@ -1978,12 +2294,19 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
 }
 
 pub export fn aion_builder_op(b_opt: ?*AionBuilder, spec_opt: ?*const AionOpSpec, out_value: ?*AionValueId) callconv(.c) AionStatus {
+    beginCall("builder_op");
+    return endCall(builderOp(b_opt, spec_opt, out_value));
+}
+
+fn builderOp(b_opt: ?*AionBuilder, spec_opt: ?*const AionOpSpec, out_value: ?*AionValueId) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_value == null) return .AION_INVALID_ARGUMENT;
     const spec: *const AionOpSpec = spec_opt orelse return .AION_INVALID_ARGUMENT;
     const vid = builderOpImpl(b, spec) catch |e| {
-        b.owner.setLastError("builder_op", e);
+        setLastError(e);
         return mapError(e);
     };
     out_value.?.* = vid;
@@ -1994,10 +2317,17 @@ pub export fn aion_builder_op(b_opt: ?*AionBuilder, spec_opt: ?*const AionOpSpec
 pub const AionRegionId = u32;
 
 pub export fn aion_builder_begin_region(b_opt: ?*AionBuilder) callconv(.c) AionStatus {
+    beginCall("builder_begin_region");
+    return endCall(builderBeginRegion(b_opt));
+}
+
+fn builderBeginRegion(b_opt: ?*AionBuilder) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     b.builder.beginRegion() catch |e| {
-        b.owner.setLastError("begin_region", e);
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
@@ -2009,8 +2339,20 @@ pub export fn aion_builder_end_region(
     outputs_len: usize,
     out_region: ?*AionRegionId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_end_region");
+    return endCall(builderEndRegion(b_opt, outputs_ptr, outputs_len, out_region));
+}
+
+fn builderEndRegion(
+    b_opt: ?*AionBuilder,
+    outputs_ptr: [*c]const AionValueId,
+    outputs_len: usize,
+    out_region: ?*AionRegionId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_region == null) return .AION_INVALID_ARGUMENT;
     if (outputs_len == 0 or outputs_len > 16 or outputs_ptr == null) return .AION_INVALID_ARGUMENT;
 
@@ -2018,7 +2360,7 @@ pub export fn aion_builder_end_region(
     var i: usize = 0;
     while (i < outputs_len) : (i += 1) refs[i] = vref(outputs_ptr[i]);
     const rid = b.builder.endRegion(refs[0..outputs_len]) catch |e| {
-        b.owner.setLastError("end_region", e);
+        setLastError(e);
         return mapError(e);
     };
     out_region.?.* = rid;
@@ -2032,11 +2374,24 @@ pub export fn aion_builder_if(
     else_region: AionRegionId,
     out_value: ?*AionValueId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_if");
+    return endCall(builderIf(b_opt, cond, then_region, else_region, out_value));
+}
+
+fn builderIf(
+    b_opt: ?*AionBuilder,
+    cond: AionValueId,
+    then_region: AionRegionId,
+    else_region: AionRegionId,
+    out_value: ?*AionValueId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_value == null) return .AION_INVALID_ARGUMENT;
     const ref = b.builder.ifThenElse(vref(cond), then_region, else_region) catch |e| {
-        b.owner.setLastError("builder_if", e);
+        setLastError(e);
         return mapError(e);
     };
     out_value.?.* = ref.value;
@@ -2059,11 +2414,26 @@ pub export fn aion_builder_topk(
     out_values: [*c]AionValueId,
     out_indices: [*c]AionValueId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_topk");
+    return endCall(builderTopk(b_opt, x, k, axis, largest, out_values, out_indices));
+}
+
+fn builderTopk(
+    b_opt: ?*AionBuilder,
+    x: AionValueId,
+    k: usize,
+    axis: i32,
+    largest: u8,
+    out_values: [*c]AionValueId,
+    out_indices: [*c]AionValueId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (out_values == null or out_indices == null) return .AION_INVALID_ARGUMENT;
     const top = b.builder.topk(vref(x), k, axis, largest != 0) catch |e| {
-        b.owner.setLastError("builder_topk", e);
+        setLastError(e);
         return mapError(e);
     };
     out_values[0] = top.values.value;
@@ -2082,10 +2452,27 @@ pub export fn aion_builder_loop(
     check_before: u8,
     out_values: [*c]AionValueId,
 ) callconv(.c) AionStatus {
+    beginCall("builder_loop");
+    return endCall(builderLoop(b_opt, carried_ptr, carried_len, body_region, trip, cond_carry, has_cond_carry, check_before, out_values));
+}
+
+fn builderLoop(
+    b_opt: ?*AionBuilder,
+    carried_ptr: [*c]const AionValueId,
+    carried_len: usize,
+    body_region: AionRegionId,
+    trip: usize,
+    cond_carry: usize,
+    has_cond_carry: u8,
+    check_before: u8,
+    out_values: [*c]AionValueId,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (carried_ptr == null or out_values == null) return .AION_INVALID_ARGUMENT;
-    if (carried_len == 0 or carried_len > 16) return .AION_INVALID_ARGUMENT;
+    if (carried_len == 0 or carried_len > 16) return fail(.AION_INVALID_ARGUMENT, "1 to 16 carried values, not {d}", .{carried_len});
 
     var inits: [16]api.TensorRef = undefined;
     var outs: [16]api.TensorRef = undefined;
@@ -2094,7 +2481,7 @@ pub export fn aion_builder_loop(
 
     const cc: ?usize = if (has_cond_carry != 0) cond_carry else null;
     b.builder.loopMulti(inits[0..carried_len], body_region, trip, cc, check_before != 0, outs[0..carried_len]) catch |e| {
-        b.owner.setLastError("builder_loop", e);
+        setLastError(e);
         return mapError(e);
     };
     i = 0;
@@ -2103,21 +2490,28 @@ pub export fn aion_builder_loop(
 }
 
 pub export fn aion_builder_mark_output(b_opt: ?*AionBuilder, value: AionValueId, name: ?[*:0]const u8) callconv(.c) AionStatus {
+    beginCall("builder_mark_output");
+    return endCall(builderMarkOutput(b_opt, value, name));
+}
+
+fn builderMarkOutput(b_opt: ?*AionBuilder, value: AionValueId, name: ?[*:0]const u8) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (name == null) return .AION_INVALID_ARGUMENT;
     // Attach the name so `compile` (which reads names off the builder) sees it,
     // and record a NamedTensorRef (reusing the builder's duped name) for export.
     _ = b.builder.name(vref(value), std.mem.span(name.?)) catch |e| {
-        b.owner.setLastError("mark_output", e);
+        setLastError(e);
         return mapError(e);
     };
     const stored = b.builder.valueName(vref(value)) orelse {
-        b.owner.setLastError("mark_output", error.InvalidArgument);
+        setLastError(error.InvalidArgument);
         return .AION_INTERNAL_ERROR;
     };
     b.outputs.append(b.alloc(), .{ .name = stored, .tensor = vref(value) }) catch {
-        b.owner.setLastError("mark_output", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     return .AION_OK;
@@ -2131,17 +2525,31 @@ pub export fn aion_builder_mark_output(b_opt: ?*AionBuilder, value: AionValueId,
 /// also what lets a single value be compiled and evaluated on a builder that is
 /// still being authored.
 pub export fn aion_builder_clear_outputs(b_opt: ?*AionBuilder) callconv(.c) AionStatus {
+    beginCall("builder_clear_outputs");
+    return endCall(builderClearOutputs(b_opt));
+}
+
+fn builderClearOutputs(b_opt: ?*AionBuilder) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     b.outputs.clearRetainingCapacity();
     return .AION_OK;
 }
 
 pub export fn aion_builder_add_output_alias(b_opt: ?*AionBuilder, input_value: AionValueId, output_value: AionValueId) callconv(.c) AionStatus {
+    beginCall("builder_add_output_alias");
+    return endCall(builderAddOutputAlias(b_opt, input_value, output_value));
+}
+
+fn builderAddOutputAlias(b_opt: ?*AionBuilder, input_value: AionValueId, output_value: AionValueId) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     b.aliases.append(b.alloc(), .{ .input = vref(input_value), .output = vref(output_value) }) catch {
-        b.owner.setLastError("add_output_alias", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     return .AION_OK;
@@ -2158,10 +2566,27 @@ pub export fn aion_builder_add_input_role(
     allow_growable: u8,
     retained_history_tokens: u32,
 ) callconv(.c) AionStatus {
+    beginCall("builder_add_input_role");
+    return endCall(builderAddInputRole(b_opt, value, kind, axis, has_axis, capacity_symbol, zero_init, allow_growable, retained_history_tokens));
+}
+
+fn builderAddInputRole(
+    b_opt: ?*AionBuilder,
+    value: AionValueId,
+    kind: AionInputRoleKind,
+    axis: i32,
+    has_axis: u8,
+    capacity_symbol: ?[*:0]const u8,
+    zero_init: u8,
+    allow_growable: u8,
+    retained_history_tokens: u32,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     const sym: ?[]const u8 = if (capacity_symbol) |s| (b.dupeStr(std.mem.span(s)) catch {
-        b.owner.setLastError("add_input_role", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     }) else null;
     b.roles.append(b.alloc(), .{
@@ -2173,32 +2598,46 @@ pub export fn aion_builder_add_input_role(
         .allow_growable = allow_growable != 0,
         .retained_history_tokens = retained_history_tokens,
     }) catch {
-        b.owner.setLastError("add_input_role", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     return .AION_OK;
 }
 
 pub export fn aion_builder_add_dim_symbol(b_opt: ?*AionBuilder, value: AionValueId, axis: usize, name: ?[*:0]const u8) callconv(.c) AionStatus {
+    beginCall("builder_add_dim_symbol");
+    return endCall(builderAddDimSymbol(b_opt, value, axis, name));
+}
+
+fn builderAddDimSymbol(b_opt: ?*AionBuilder, value: AionValueId, axis: usize, name: ?[*:0]const u8) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (name == null) return .AION_INVALID_ARGUMENT;
     // The builder owns the declaration (and dupes the name into its graph arena).
     b.builder.symbolicDim(vref(value), axis, std.mem.span(name.?)) catch |e| {
-        b.owner.setLastError("add_dim_symbol", e);
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
 }
 
 pub export fn aion_builder_add_metadata(b_opt: ?*AionBuilder, key: ?[*:0]const u8, value: ?[*:0]const u8) callconv(.c) AionStatus {
+    beginCall("builder_add_metadata");
+    return endCall(builderAddMetadata(b_opt, key, value));
+}
+
+fn builderAddMetadata(b_opt: ?*AionBuilder, key: ?[*:0]const u8, value: ?[*:0]const u8) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
-    b.owner.clearLastError();
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     if (key == null or value == null) return .AION_INVALID_ARGUMENT;
     const k = b.dupeStr(std.mem.span(key.?)) catch return .AION_OUT_OF_MEMORY;
     const v = b.dupeStr(std.mem.span(value.?)) catch return .AION_OUT_OF_MEMORY;
     b.metadata.append(b.alloc(), .{ .key = k, .value = v }) catch {
-        b.owner.setLastError("add_metadata", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     return .AION_OK;
@@ -2215,17 +2654,29 @@ pub export fn aion_builder_compile(
     b_opt: ?*AionBuilder,
     device_kind: AionDeviceKind,
     device_index: u32,
-    out_model: ?*?*AionLoadedModel,
+    out_model: ?*?*AionModel,
 ) callconv(.c) AionStatus {
+    beginCall("builder_compile");
+    return endCall(builderCompile(b_opt, device_kind, device_index, out_model));
+}
+
+fn builderCompile(
+    b_opt: ?*AionBuilder,
+    device_kind: AionDeviceKind,
+    device_index: u32,
+    out_model: ?*?*AionModel,
+) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     const ctx = b.owner;
-    ctx.clearLastError();
     if (out_model == null) return .AION_INVALID_ARGUMENT;
     out_model.?.* = null;
-    if (b.outputs.items.len == 0) return .AION_INVALID_ARGUMENT;
+    if (b.outputs.items.len == 0) return fail(.AION_INVALID_ARGUMENT, "no outputs marked", .{});
 
     const refs = collectOutputRefs(b) catch {
-        ctx.setLastError("builder_compile", error.OutOfMemory);
+        setLastError(error.OutOfMemory);
         return .AION_OUT_OF_MEMORY;
     };
     defer b.alloc().free(refs);
@@ -2238,24 +2689,17 @@ pub export fn aion_builder_compile(
         .input_roles = b.roles.items,
     };
     const model = ctx.ctx.compileOn(deviceFromC(device_kind, device_index), &b.builder, refs, opts) catch |e| {
-        ctx.setLastError("builder_compile", e);
+        setLastError(e);
         return mapError(e);
     };
 
-    const handle: *AionLoadedModel = library_allocator.create(AionLoadedModel) catch {
-        ctx.setLastError("loaded_model_handle_alloc", error.OutOfMemory);
-        return .AION_OUT_OF_MEMORY;
-    };
-    handle.* = .{ .owner = ctx, .model = model };
-    out_model.?.* = handle;
-    return .AION_OK;
+    return newModelHandle(ctx, model, out_model.?);
 }
 
 fn builderExportImpl(b: *AionBuilder, path: ?[*:0]const u8, absolute: bool) AionStatus {
     const ctx = b.owner;
-    ctx.clearLastError();
     if (path == null) return .AION_INVALID_ARGUMENT;
-    if (b.outputs.items.len == 0) return .AION_INVALID_ARGUMENT;
+    if (b.outputs.items.len == 0) return fail(.AION_INVALID_ARGUMENT, "no outputs marked", .{});
 
     const opts: api.ExportModelOptions = .{
         .metadata = b.metadata.items,
@@ -2267,86 +2711,36 @@ fn builderExportImpl(b: *AionBuilder, path: ?[*:0]const u8, absolute: bool) Aion
         ctx.ctx.exportModelPathAbsolute(p, &b.builder, b.outputs.items, opts)
     else
         ctx.ctx.exportModelPath(p, &b.builder, b.outputs.items, opts)) catch |e| {
-        ctx.setLastError("builder_export", e);
+        setLastError(e);
         return mapError(e);
     };
     return .AION_OK;
 }
 
 pub export fn aion_builder_export_path(b_opt: ?*AionBuilder, path: ?[*:0]const u8) callconv(.c) AionStatus {
+    beginCall("builder_export_path");
+    return endCall(builderExportPath(b_opt, path));
+}
+
+fn builderExportPath(b_opt: ?*AionBuilder, path: ?[*:0]const u8) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     return builderExportImpl(b, path, false);
 }
 
 pub export fn aion_builder_export_path_absolute(b_opt: ?*AionBuilder, path: ?[*:0]const u8) callconv(.c) AionStatus {
+    beginCall("builder_export_path_absolute");
+    return endCall(builderExportPathAbsolute(b_opt, path));
+}
+
+fn builderExportPathAbsolute(b_opt: ?*AionBuilder, path: ?[*:0]const u8) AionStatus {
     const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
     return builderExportImpl(b, path, true);
-}
-
-/// Quantize host memory `src` into a new `dtype` tensor of its shape, blocking along
-/// `quant_axis`; `src` converts to f32 as it is read, a chunk at a time.
-pub export fn aion_tensor_quantize(
-    ctx_opt: ?*AionContext,
-    dtype_c: AionDType,
-    quant_axis: usize,
-    src: ?*const DLTensor,
-    out_tensor: ?*?*AionTensor,
-) callconv(.c) AionStatus {
-    const ctx: *AionContext = ctx_opt orelse return .AION_INVALID_ARGUMENT;
-    ctx.clearLastError();
-    if (out_tensor == null) return .AION_INVALID_ARGUMENT;
-    out_tensor.?.* = null;
-    const dt: types.DType = dtypeFromC(dtype_c) orelse return .AION_INVALID_ARGUMENT;
-    var buf: ViewBuf = .{};
-    const view = viewFromDL(api.HostView, src, buf.dims()) orelse return .AION_INVALID_ARGUMENT;
-
-    const t: api.Tensor = ctx.ctx.quantize(dt, view.shape, quant_axis, .{ .view = view }) catch |e| {
-        ctx.setLastError("tensor_quantize", e);
-        return mapError(e);
-    };
-    const handle: *AionTensor = library_allocator.create(AionTensor) catch {
-        t.release();
-        ctx.setLastError("tensor_handle_alloc", error.OutOfMemory);
-        return .AION_OUT_OF_MEMORY;
-    };
-    handle.* = .{ .owner = ctx, .tensor = t };
-    out_tensor.?.* = handle;
-    return .AION_OK;
-}
-
-/// Create a quantized tensor directly from pre-packed quant bytes.
-pub export fn aion_tensor_create_quant(
-    ctx_opt: ?*AionContext,
-    dtype_c: AionDType,
-    rank: usize,
-    shape_ptr: [*c]const usize,
-    quant_axis: usize,
-    packed_ptr: [*c]const u8,
-    packed_len: usize,
-    out_tensor: ?*?*AionTensor,
-) callconv(.c) AionStatus {
-    const ctx: *AionContext = ctx_opt orelse return .AION_INVALID_ARGUMENT;
-    ctx.clearLastError();
-    if (out_tensor == null) return .AION_INVALID_ARGUMENT;
-    out_tensor.?.* = null;
-    if (packed_ptr == null) return .AION_INVALID_ARGUMENT;
-
-    const shape: []const usize = getShapeSlice(rank, shape_ptr) orelse return .AION_INVALID_ARGUMENT;
-    const dt: types.DType = dtypeFromC(dtype_c) orelse return .AION_INVALID_ARGUMENT;
-    if (!dt.info().is_quantized) return .AION_INVALID_ARGUMENT;
-    const packed_bytes: []const u8 = packed_ptr[0..packed_len];
-
-    const t: api.Tensor = ctx.ctx.fromPackedQuant(dt, shape, quant_axis, packed_bytes) catch |e| {
-        ctx.setLastError("tensor_create_quant", e);
-        return mapError(e);
-    };
-    const handle: *AionTensor = library_allocator.create(AionTensor) catch {
-        ctx.setLastError("tensor_handle_alloc", error.OutOfMemory);
-        return .AION_OUT_OF_MEMORY;
-    };
-    handle.* = .{ .owner = ctx, .tensor = t };
-    out_tensor.?.* = handle;
-    return .AION_OK;
 }
 
 comptime {

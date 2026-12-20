@@ -32,16 +32,11 @@ import os
 
 import numpy as np
 
-import aion
 
 from _common import add_device_args, load_model_with_device, read_aion_metadata
 
 SR = 16000
 HOP = 160
-
-
-def _i32(ctx, v, shape):
-    return aion.Tensor(np.full(shape, v, np.int32).tolist(), ctx=ctx, dtype=aion.int32)
 
 
 # ---------------- record-then-transcribe (offline model) ----------------
@@ -66,16 +61,15 @@ def transcribe_offline(model_path, md, audio, sp, threads, args):
     n = (t_mel - 1) * HOP
     a = (np.concatenate([audio, np.zeros(n - len(audio), np.float32)]) if len(audio) < n else audio[:n])
     m, dev = load_model_with_device(model_path, args, thread_count=threads)
+    s = m.session()
     print(f"device: {dev}")
-    ctx = m.context
-    # Only non-zero-seed inputs need binding: the runtime auto-initializes every
-    # unbound input to zeros (LSTM state, frame/sym/count bookkeeping, toks_in).
-    m.bind_input("audio", aion.Tensor(a.reshape(n, 1), ctx=ctx))
-    m.bind_input("active_in", _i32(ctx, 1, (1,)))
-    m.bind_input("last_in", _i32(ctx, blank, (1,)))
-    m.run()
-    oc = m.output_tensor("out_count"); count = int(oc.item()); oc.close()
-    ot = m.output_tensor("out_tokens"); toks = [int(x) for x in ot.numpy().reshape(-1)][:count]; ot.close()
+    # Every input not given is zeros (LSTM state, frame/sym/count bookkeeping,
+    # toks_in); only the blank-SOS last token is set, and it is state.
+    s.set_state("last_in", np.array([blank], np.int32))
+    out = s.run({"audio": a.reshape(n, 1), "active_in": np.ones(1, np.int32)},
+                outputs=("out_count", "out_tokens"))
+    count = int(out["out_count"].reshape(-1)[0])
+    toks = [int(x) for x in out["out_tokens"].reshape(-1)][:count]
     return sp.DecodeIds(toks)
 
 
@@ -84,88 +78,41 @@ def transcribe_offline(model_path, md, audio, sp, threads, args):
 class StreamFull:
     """Drives the streaming .aion: one run per audio window (chunk).
 
-    Streaming state is threaded *inside the runtime*, not in Python. The 24 attn
+    Streaming state is threaded *inside the session*, not in Python. The 24 attn
     + 24 conv caches and the persistent decode state (last token + LSTM h/c) are
-    IoAlias'd output->input in the graph and tagged with `state` roles, so they
-    are left UNBOUND: the runtime auto-allocates each once, zeros it, and carries
-    it across runs. Only `last_in` needs an explicit bind (non-zero blank-SOS seed).
+    IoAlias'd output->input in the graph and tagged with `state` roles: the
+    session allocates each once, zeros it, and carries it across runs. Only
+    `last_in` is set, because it starts at the (non-zero) blank SOS token.
 
-    Only the per-run inputs change each step: the audio window and chunked mask
-    (rewritten in place), and the per-run decode bookkeeping (frame/sym/count/
-    active/toks) which are Loop carries that must be re-seeded to their start
-    values each chunk. Those are bound once and rewritten in place — per-step
-    allocation stays zero (Context-owned tensor storage is never freed by handle
-    close, so fresh per-chunk tensors would leak)."""
+    Each run is given the audio window, the chunked mask and the active flag. The
+    other per-run decode bookkeeping (frame/sym/count/toks Loop carries) starts
+    at zero, which is what an input not given is."""
 
     def __init__(self, model_path, md, sp, threads, args):
         self.m, dev = load_model_with_device(model_path, args, thread_count=threads)
         print(f"device: {dev}")
-        self.ctx = self.m.context
+        self.s = self.m.session()
         self.sp = sp
         self.att_left = int(md["att_left"])
         self.chunk = int(md["chunk"])
         self.t_kv = int(md["t_kv"])
         self.wsamp = (int(md["window_mel"]) - 1) * HOP
-        self.max_out = int(md["max_out"])
-        blank = int(md["blank_id"])
         self.tokens = []
         self.c = 0  # chunk index
-        ctx, m = self.ctx, self.m
-        fn = lambda a: aion.Tensor(a, ctx=ctx)
-
-        # Per-run inputs (rewritten in place each step) — bound once.
-        self.t_audio = fn(np.zeros((self.wsamp, 1), np.float32))
-        self.t_mask = fn(np.zeros((self.chunk, self.t_kv), np.float32))
-        self.t_frame = _i32(ctx, 0, (1,))
-        self.t_sym = _i32(ctx, 0, (1,))
-        self.t_count = _i32(ctx, 0, (1,))
-        self.t_active = _i32(ctx, 1, (1,))
-
-        # New exports use a rank-1 token buffer. Accept older packages whose
-        # converter emitted the equivalent [max_out, 1] scalar-row representation.
-        toks_index = m.input_names().index("toks_in")
-        toks_rank = m.input_rank(toks_index)
-        if toks_rank not in (1, 2):
-            raise ValueError(f"unsupported toks_in rank: {toks_rank}")
-        toks_shape = (self.max_out,) if toks_rank == 1 else (self.max_out, 1)
-        self.t_toks = aion.Tensor.zeros(toks_shape, ctx=ctx, dtype=aion.int32)
-
-        m.bind_input("audio", self.t_audio)
-        m.bind_input("cache_mask", self.t_mask)
-        m.bind_input("frame_in", self.t_frame)
-        m.bind_input("sym_in", self.t_sym)
-        m.bind_input("count_in", self.t_count)
-        m.bind_input("active_in", self.t_active)
-        m.bind_input("toks_in", self.t_toks)
-
-        # Persistent state (IoAlias'd, zero-init) — the caches and LSTM h/c are
-        # left UNBOUND; the runtime auto-zeros each once and carries it across
-        # runs. Only the non-zero blank-SOS seed needs an explicit bind.
-        m.bind_input("last_in", _i32(ctx, blank, (1,)))
+        self.active = np.ones(1, np.int32)
+        self.s.set_state("last_in", np.array([int(md["blank_id"])], np.int32))
 
     def step(self, window: np.ndarray, real: int):
         """Process one window; `real` = valid new frames (<=chunk)."""
-        m = self.m
+        s = self.s
         chunk, t_kv, att_left = self.chunk, self.t_kv, self.att_left
         thr = max(0, att_left - self.c * chunk)
         mask = np.full((chunk, t_kv), -1e9, np.float32)
         mask[:, [j for j in range(t_kv) if thr <= j < att_left + real]] = 0.0
-        # Rewrite the per-run inputs in place (no new tensors -> no leak).
-        self.t_audio.copy_from(window.reshape(self.wsamp, 1))
-        self.t_mask.copy_from(mask)
-        # Re-seed the per-run decode carries (the Loop leaves final values here).
-        self.t_frame.copy_from(0)
-        self.t_sym.copy_from(0)
-        self.t_count.copy_from(0)
-        self.t_active.copy_from(1)
-        self.t_toks.copy_from(0)
-        m.run()
-        oc = m.output_tensor("out_count")
-        cnt = int(oc.item())
-        oc.close()
-        ot = m.output_tensor("out_tokens")
-        self.tokens += [int(x) for x in ot.numpy().reshape(-1)][:cnt]
-        ot.close()
+        out = s.run({"audio": window.reshape(self.wsamp, 1), "cache_mask": mask, "active_in": self.active},
+                    outputs=("out_count", "out_tokens"))
+        cnt = int(out["out_count"].reshape(-1)[0])
+        self.tokens += [int(x) for x in out["out_tokens"].reshape(-1)][:cnt]
         self.c += 1
 
     def text(self):

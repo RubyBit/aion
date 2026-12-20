@@ -69,6 +69,10 @@ const ROUNDS: usize = 4;
 
 pub const Tuner = struct {
     choices: std.AutoHashMap(Key, usize),
+    /// Concurrent runs share the choices. A run that has to time a problem holds
+    /// it for the trials: tuning happens once per problem class, and two runs
+    /// timing at once would only skew each other's numbers.
+    mutex: std.Io.Mutex = .init,
     /// A candidate `pick` returns untimed wherever it is eligible: tests pin each
     /// in turn to check every kernel of a menu, not only the one this device
     /// times fastest.
@@ -84,6 +88,9 @@ pub const Tuner = struct {
 
     /// Problems tuned so far in `family`.
     pub fn count(self: *const Tuner, family: Family) usize {
+        const mutex = @constCast(&self.mutex);
+        std.Io.Threaded.mutexLockUncancelable(mutex);
+        defer std.Io.Threaded.mutexUnlock(mutex);
         var n: usize = 0;
         var it = self.choices.keyIterator();
         while (it.next()) |key| n += @intFromBool(key.family == family);
@@ -102,6 +109,8 @@ pub const Tuner = struct {
     pub fn pick(self: *Tuner, ctx: Ctx, frame: *Frame, problem: Key, candidates: usize, cand: anytype) ExecuteProgramError!?usize {
         std.debug.assert(candidates <= @bitSizeOf(u64));
         if (self.pinned) |idx| if (idx < candidates and cand.eligible(idx)) return idx;
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
         var key = problem;
         var only: ?usize = null;
         var eligible: usize = 0;

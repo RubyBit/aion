@@ -8,7 +8,6 @@ from pathlib import Path
 
 import numpy as np
 
-import aion
 
 from _common import add_device_args, load_model_with_device
 
@@ -52,49 +51,36 @@ def main() -> None:
     chunk_input_len = args.context_size + args.num_samples
 
     model, device_str = load_model_with_device(str(model_path), args, thread_count=args.thread_count)
+    session = model.session()
     print(f"device: {device_str}")
     with model:
         # Matches the model exported by examples/silero_vad.zig. The LSTM state
-        # (h, c) is io-aliased to its outputs (next_h, next_c) in the .aion, so we
-        # never bind it: the runtime auto-initializes h/c to zeros on the first run
-        # and carries them across chunks by itself. We only bind the real input `x`.
+        # (h, c) is io-aliased to its outputs (next_h, next_c) in the .aion, so it
+        # is never given: the session starts h/c at zeros and carries them across
+        # chunks by itself. Each run is given only the real input `x`.
         x_name = "x"
         prob_name = "prob"
 
-        ctx = model.context
-
-        x_t = aion.Tensor.empty(ctx, (1, chunk_input_len), dtype=aion.float32)
-
         probs = np.zeros(args.chunks, dtype=np.float32)
 
-        try:
-            t0 = time.perf_counter_ns()
-            for _ in range(args.bench_iters):
-                # Each pass is an independent stream: clear the carried LSTM state.
-                model.reset_state()
+        t0 = time.perf_counter_ns()
+        for _ in range(args.bench_iters):
+            # Each pass is an independent stream: clear the carried LSTM state.
+            session.reset_state()
 
-                for chunk_idx in range(args.chunks):
-                    start = chunk_idx * args.num_samples
-                    end = start + chunk_input_len
-                    x = signal[start:end].reshape(1, chunk_input_len)
+            for chunk_idx in range(args.chunks):
+                start = chunk_idx * args.num_samples
+                end = start + chunk_input_len
+                x = signal[start:end].reshape(1, chunk_input_len)
 
-                    x_t.copy_from(x)
-                    model.bind_input(x_name, x_t)
-                    model.run()
+                out = session.run({x_name: x}, outputs=(prob_name,))
+                probs[chunk_idx] = float(out[prob_name].reshape(-1)[0])
 
-                    # An output handle is a snapshot of one run: fetch it again
-                    # after every run.
-                    prob_t = model.output_tensor(prob_name)
-                    probs[chunk_idx] = prob_t.item()
-                    prob_t.close()
+                if args.print_probs:
+                    t_ms = (chunk_idx * args.num_samples * 1000.0) / 16_000.0
+                    print(f"chunk={chunk_idx:03d} t={t_ms:8.1f}ms prob={probs[chunk_idx]:.6f}")
 
-                    if args.print_probs:
-                        t_ms = (chunk_idx * args.num_samples * 1000.0) / 16_000.0
-                        print(f"chunk={chunk_idx:03d} t={t_ms:8.1f}ms prob={probs[chunk_idx]:.6f}")
-
-            t1 = time.perf_counter_ns()
-        finally:
-            x_t.close()
+        t1 = time.perf_counter_ns()
 
     total_chunks = args.chunks * args.bench_iters
     elapsed_ns = max(1, t1 - t0)

@@ -34,7 +34,12 @@ def _load_cdef_text() -> str:
 ffibuilder = FFI()
 ffibuilder.cdef(_load_cdef_text())
 # Binding glue compiled into the extension, not part of the Aion C ABI.
-ffibuilder.cdef("void aionpy_dlpack_capsule_destructor(void* capsule);")
+ffibuilder.cdef("""
+void aionpy_dlpack_capsule_destructor(void* capsule);
+DLManagedTensorVersioned* aionpy_owned_managed(const DLTensor* dl, uintptr_t key);
+void aionpy_owned_discard(DLManagedTensorVersioned* m);
+extern "Python" void aionpy_release_owner(uintptr_t key);
+""")
 
 # The destructor of a DLPack capsule this binding exports (`_ffi/dlpack.py`): a
 # capsule no consumer took over (still named `dltensor_versioned`) runs its
@@ -49,6 +54,33 @@ void aionpy_dlpack_capsule_destructor(void* capsule) {
         if (m != NULL && m->deleter != NULL) m->deleter(m);
     }
     PyErr_Restore(type, value, traceback);
+}
+
+/* Host memory this binding hands the core (`HostView.transfer`) as a managed
+   tensor with a real deleter: `key` names the Python object that keeps the memory
+   alive (`_ffi/dlpack.py`), and the deleter lets it go, from whichever thread the
+   core finishes on. So what the core borrows lives exactly as long as it needs. */
+static void aionpy_release_owner(uintptr_t key);
+
+static void aionpy_owned_delete(DLManagedTensorVersioned* m) {
+    aionpy_release_owner((uintptr_t)m->manager_ctx);
+    free(m);
+}
+
+DLManagedTensorVersioned* aionpy_owned_managed(const DLTensor* dl, uintptr_t key) {
+    DLManagedTensorVersioned* m = (DLManagedTensorVersioned*)calloc(1, sizeof *m);
+    if (m == NULL) return NULL;
+    m->version.major = 1;
+    m->version.minor = 3;
+    m->manager_ctx = (void*)key;
+    m->deleter = aionpy_owned_delete;
+    m->dl_tensor = *dl;
+    return m;
+}
+
+/* A call that failed did not take `m`: free the wrapper only. */
+void aionpy_owned_discard(DLManagedTensorVersioned* m) {
+    free(m);
 }
 '''
 
@@ -93,7 +125,7 @@ if os.name == "nt":
 
 ffibuilder.set_source(
     "aion._aion_cffi",
-    '#include <stdint.h>\n#include <stddef.h>\n#include "aion.h"\n' + _GLUE,
+    '#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include "aion.h"\n' + _GLUE,
     include_dirs=include_dirs,
     extra_objects=extra_objects,
     extra_compile_args=extra_compile_args,

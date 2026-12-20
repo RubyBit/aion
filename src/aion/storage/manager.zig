@@ -11,6 +11,7 @@ const derived_mod = @import("derived.zig");
 const store_view = @import("manager/store_view.zig");
 const fold = @import("manager/fold.zig");
 const grow = @import("manager/grow.zig");
+const stable_list = @import("../runtime/stable_list.zig");
 
 pub const StorageError = storage_mod.StorageError;
 pub const Tensor = storage_mod.Tensor;
@@ -28,13 +29,43 @@ pub const Derived = derived_mod;
 ///
 /// Stable across internal resizes because it is an index into a pointer table.
 pub const TensorId = u32;
+/// Most axes a tensor has.
+pub const max_rank = storage_mod.INLINE_RANK;
+
+/// Which kind of store a tensor id belongs to. Ids are split into fixed ranges so
+/// the stores of one run never collide: a model's weights, a session's inputs, state
+/// and outputs, and one compiled plan's activations.
+pub const IdRange = enum(u2) {
+    model = 0,
+    session = 1,
+    plan = 2,
+    /// No store hands these out.
+    none = 3,
+
+    pub const size: TensorId = 1 << 30;
+
+    pub fn base(self: IdRange) TensorId {
+        return @as(TensorId, @backingInt(self)) * size;
+    }
+
+    pub fn of(id: TensorId) IdRange {
+        return @fromBackingInt(@intCast(id / size));
+    }
+};
 
 /// RAM-only storage manager.
 ///
-/// This owns all `Tensor` allocations for a context.
+/// Owns `Tensor` allocations, with ids in one `IdRange`. A store can be layered on a
+/// `parent`, which answers for every id outside its own range. That is how a model's
+/// weights stay in one shared store while what a session or a plan adds does not,
+/// with every lookup still going through one store handle.
 pub const StorageManager = struct {
     allocator: std.mem.Allocator,
-    tensors: std.ArrayList(*Tensor) = .empty,
+    /// Never moves an entry, so a running program may look tensors up while the
+    /// holder of the context's lock adds more (see `runtime/stable_list.zig`).
+    tensors: stable_list.StableList(*Tensor) = .empty,
+    range: IdRange = .model,
+    parent: ?*StorageManager = null,
     cache: ?Cache = null,
 
     /// Weights an optimization pass derived from other weights (see `derived.zig`).
@@ -79,6 +110,46 @@ pub const StorageManager = struct {
         return .{ .allocator = allocator };
     }
 
+    /// A store of `range` ids layered on `parent`, which answers for any other id.
+    pub fn initChild(allocator: std.mem.Allocator, range: IdRange, parent: *StorageManager) Self {
+        return .{ .allocator = allocator, .range = range, .parent = parent, .device_registry = parent.device_registry, .bulk_threads = parent.bulk_threads };
+    }
+
+    /// Whether `id` is one of this store's own tensors (not its parent's).
+    pub fn ownsId(self: *const Self, id: TensorId) bool {
+        return IdRange.of(id) == self.range and id - self.range.base() < self.tensors.count();
+    }
+
+    /// `id`'s position among this store's own tensors: what per-tensor tables (the
+    /// cache's policies) are indexed by. `id` must be one of them.
+    pub fn localIndex(self: *const Self, id: TensorId) u32 {
+        std.debug.assert(IdRange.of(id) == self.range);
+        return id - self.range.base();
+    }
+
+    /// The bottom of the parent chain: the store that owns weights and what is
+    /// derived from them.
+    pub fn root(self: *Self) *Self {
+        var cur = self;
+        while (cur.parent) |p| cur = p;
+        return cur;
+    }
+
+    /// The store in the chain that holds `id` itself.
+    pub fn ownerOf(self: *Self, id: TensorId) ?*Self {
+        var cur: ?*Self = self;
+        while (cur) |s| : (cur = s.parent) {
+            if (IdRange.of(id) == s.range) return if (id - s.range.base() < s.tensors.count()) s else null;
+        }
+        return null;
+    }
+
+    pub fn rootConst(self: *const Self) *const Self {
+        var cur = self;
+        while (cur.parent) |p| cur = p;
+        return cur;
+    }
+
     pub fn initWithCache(allocator: std.mem.Allocator, cfg: CacheConfig) StorageError!Self {
         var out: Self = .{ .allocator = allocator };
         out.cache = cache_mod.Cache.init(allocator, cfg) catch |e| return mapCacheError(e);
@@ -88,7 +159,8 @@ pub const StorageManager = struct {
     pub fn deinit(self: *Self) void {
         if (self.cache) |*c| c.deinit();
         self.derived.deinit(self.allocator);
-        for (self.tensors.items) |t| {
+        for (0..self.tensors.count()) |i| {
+            const t = self.tensors.get(i);
             t.deinit();
             self.allocator.destroy(t);
         }
@@ -96,40 +168,44 @@ pub const StorageManager = struct {
         self.* = undefined;
     }
 
+    // Derived weights are weights: they and their table live in the root store,
+    // whichever layer a compile reaches them through.
+
     /// A weight already derived from `source` in `order` on `device`.
     pub fn derivedFind(self: *const Self, order: types.QuantBlockOrder, device: DeviceRef, source: TensorId) ?TensorId {
-        return self.derived.find(order, device, source);
+        return self.rootConst().derived.find(order, device, source);
     }
 
     /// Record `result` as derived from `source`. A source no program reads gives its
     /// bytes up now rather than at the next lease, so deriving never holds a weight twice.
     pub fn derivedRecord(self: *Self, device: DeviceRef, result: TensorId, source: TensorId, view: derived_mod.View) StorageError!void {
-        try self.derived.record(self.allocator, device, result, source, view);
-        if (self.tensorProgramRefs(source) == 0) self.releaseTensorData(source) catch {};
+        const r = self.root();
+        try r.derived.record(r.allocator, device, result, source, view);
+        if (r.tensorProgramRefs(source) == 0) r.releaseTensorData(source) catch {};
     }
 
     /// Where `id`'s bytes live, if a pass folded it into a derived weight.
     pub fn derivedLocate(self: *const Self, id: TensorId) ?derived_mod.Located {
-        return self.derived.locate(id);
+        return self.rootConst().derived.locate(id);
     }
 
     // Operations over the derived table live in `manager/fold.zig`; these keep them
     // reachable as `mgr.<op>` because that is how every caller reads.
 
     pub fn writeDerivedSource(self: *Self, id: TensorId, src: TensorId) StorageError!void {
-        return fold.writeDerivedSource(self, id, src);
+        return fold.writeDerivedSource(self.root(), id, src);
     }
 
     pub fn readDerivedSource(self: *Self, id: TensorId, dst: TensorId) StorageError!void {
-        return fold.readDerivedSource(self, id, dst);
+        return fold.readDerivedSource(self.root(), id, dst);
     }
 
     pub fn unfoldTensor(self: *Self, id: TensorId) StorageError!void {
-        return fold.unfoldTensor(self, id);
+        return fold.unfoldTensor(self.root(), id);
     }
 
     pub fn collectDerived(self: *Self) void {
-        return fold.collectDerived(self);
+        return fold.collectDerived(self.root());
     }
 
     /// Give `id` its physical backing on `target`.
@@ -215,15 +291,16 @@ pub const StorageManager = struct {
     }
 
     pub fn registerSequenceCachePolicy(self: *Self, id: TensorId, policy: SequenceCachePolicy) StorageError!void {
-        _ = try self.getConst(id);
+        if (!self.ownsId(id)) return (self.ownerOf(id) orelse return StorageError.InvalidArgument).registerSequenceCachePolicy(id, policy);
         var cache_ptr: *Cache = if (self.cache) |*c| c else return StorageError.InvalidArgument;
-        cache_ptr.registerTensorPolicy(id, policy) catch |e| return mapCacheError(e);
+        cache_ptr.registerTensorPolicy(self.localIndex(id), policy) catch |e| return mapCacheError(e);
     }
 
     /// Grow `id`'s axis `axis` to at least `min_size`, following its cache policy.
     /// Executed in `manager/grow.zig`.
     pub fn ensureTensorAxisCapacity(self: *Self, id: TensorId, axis: usize, min_size: usize) StorageError!void {
-        return grow.ensureTensorAxisCapacity(self, id, axis, min_size);
+        const owner = self.ownerOf(id) orelse return StorageError.InvalidArgument;
+        return grow.ensureTensorAxisCapacity(owner, id, axis, min_size);
     }
 
     /// Grow a rank-4 rolling cache and remap its retained logical rows from the
@@ -235,16 +312,19 @@ pub const StorageManager = struct {
         retained_history: usize,
         logical_ends: []const usize,
     ) StorageError!void {
-        return grow.ensureRollingCacheCapacity(self, id, min_size, retained_history, logical_ends);
+        const owner = self.ownerOf(id) orelse return StorageError.InvalidArgument;
+        return grow.ensureRollingCacheCapacity(owner, id, min_size, retained_history, logical_ends);
     }
 
     pub fn sequenceCachePolicy(self: *const Self, id: TensorId) SequenceCachePolicy {
-        if (self.cache) |*c| return c.tensorPolicy(id);
+        if (!self.ownsId(id)) return if (self.parent) |p| p.sequenceCachePolicy(id) else .{ .none = {} };
+        if (self.cache) |*c| return c.tensorPolicy(self.localIndex(id));
         return .{ .none = {} };
     }
 
     pub fn sequenceCachePolicyInfo(self: *const Self, id: TensorId) SequenceCachePolicyInfo {
-        if (self.cache) |*c| return c.tensorPolicyInfo(id);
+        if (!self.ownsId(id)) return if (self.parent) |p| p.sequenceCachePolicyInfo(id) else .{};
+        if (self.cache) |*c| return c.tensorPolicyInfo(self.localIndex(id));
         return .{};
     }
 
@@ -256,9 +336,15 @@ pub const StorageManager = struct {
         try t.init(self.allocator, dtype, shape, opts);
         errdefer t.deinit();
 
-        const idx_usize: usize = self.tensors.items.len;
-        self.tensors.append(self.allocator, t) catch return StorageError.OutOfMemory;
-        return @intCast(idx_usize);
+        return self.appendTensor(t);
+    }
+
+    fn appendTensor(self: *Self, t: *Tensor) StorageError!TensorId {
+        const n = self.tensors.count();
+        if (n >= IdRange.size) return StorageError.OutOfMemory;
+        const id = self.range.base() + @as(TensorId, @intCast(n));
+        _ = self.tensors.append(self.allocator, t) catch return StorageError.OutOfMemory;
+        return id;
     }
 
     /// A host tensor whose bytes are `bytes` of `shared`, used in place (see
@@ -269,9 +355,7 @@ pub const StorageManager = struct {
         errdefer self.allocator.destroy(t);
         try t.initShared(self.allocator, dtype, shape, bytes, shared, opts);
         errdefer t.deinit();
-        const idx: usize = self.tensors.items.len;
-        self.tensors.append(self.allocator, t) catch return StorageError.OutOfMemory;
-        return @intCast(idx);
+        return self.appendTensor(t);
     }
 
     /// Create only a tensor's geometry. Compiler workspace values do not need
@@ -300,16 +384,152 @@ pub const StorageManager = struct {
         return id;
     }
 
+    /// Give `id` new geometry in place, keeping the id (and so its place in every
+    /// program naming it). Its bytes are dropped; `opts` says what it gets instead.
+    pub fn reshapeTensor(self: *Self, id: TensorId, dtype: DType, shape: []const usize, opts: Tensor.InitOptions) StorageError!void {
+        const t = try self.getMut(id);
+        if (shape.len == 0 or shape.len > storage_mod.INLINE_RANK) return StorageError.InvalidArgument;
+        var dims: [storage_mod.INLINE_RANK]usize = undefined;
+        @memcpy(dims[0..shape.len], shape);
+        const allocator = t.allocator;
+        // Who holds the id is about the id, not its geometry.
+        const holders = t.holders;
+        const program_refs = t.program_refs;
+        t.deinit();
+        try t.init(allocator, dtype, dims[0..shape.len], opts);
+        t.holders = holders;
+        t.program_refs = program_refs;
+    }
+
+    /// Let `dst` read `src`'s host bytes in place until `releaseTensorData(dst)`.
+    /// No reference is taken: the caller keeps `src` alive and unchanged meanwhile
+    /// (a session does, for the length of one run, through its hold on what it
+    /// bound). `dst` must have `src`'s byte length and no bytes of its own.
+    pub fn lendHostBytes(self: *Self, dst_id: TensorId, src_id: TensorId) StorageError!void {
+        const len = try (try self.getConst(src_id)).byteLen();
+        const src = try self.backingConst(src_id);
+        const dst = try self.getMut(dst_id);
+        if (src.device.kind != .cpu or src.data.len < len) return StorageError.InvalidArgument;
+        if (dst.backing_owner != null or dst.device.kind != .cpu or try dst.byteLen() != len) return StorageError.InvalidArgument;
+        dst.releaseData();
+        dst.data = @constCast(src.data[0..len]);
+        dst.owns_data = false;
+        dst.shared = null;
+        dst.backing_bytes = len;
+    }
+
+    /// Make caller-owned `bytes` the host bytes of `id`, zero copy, until
+    /// `releaseTensorData`: for memory valid only during a call, which whoever lent
+    /// it takes back before returning. Never written through.
+    pub fn lendExternalBytes(self: *Self, id: TensorId, bytes: []u8) StorageError!void {
+        const dst = try self.getMut(id);
+        if (dst.backing_owner != null or dst.device.kind != .cpu or try dst.byteLen() != bytes.len) return StorageError.InvalidArgument;
+        dst.releaseData();
+        dst.data = bytes;
+        dst.owns_data = false;
+        dst.shared = null;
+        dst.backing_bytes = bytes.len;
+    }
+
+    /// Make `bytes` of `shared` the bytes of `id`, zero copy (see `Tensor.viewShared`).
+    pub fn viewShared(self: *Self, id: TensorId, bytes: []const u8, shared: *SharedBytes) StorageError!void {
+        return (try self.getMut(id)).viewShared(bytes, shared);
+    }
+
+    /// Move `src`'s bytes to `dst` without copying, where both have the same
+    /// geometry and own their backing (no workspace alias). `src` keeps a buffer of
+    /// the same capacity: `dst`'s old one when nothing else can see it, a fresh one
+    /// otherwise. False, changing nothing, when the bytes cannot move; the caller
+    /// copies instead. This is how a run's output leaves its frame: the frame keeps
+    /// a buffer for the next run, and one an export of an earlier output still
+    /// reads is never handed back to be written.
+    pub fn moveBacking(self: *Self, dst_id: TensorId, src_id: TensorId) StorageError!bool {
+        const dst = try self.getMut(dst_id);
+        const src = try self.getMut(src_id);
+        if (dst == src or dst.backing_owner != null or src.backing_owner != null) return false;
+        if (src.dtype != dst.dtype or src.quant_axis != dst.quant_axis or src.chunk_rows != dst.chunk_rows or
+            !std.mem.eql(usize, src.shape, dst.shape)) return false;
+        const on_device = src.device.kind != .cpu;
+        if (on_device and src.chunk_handles.len == 0) return false;
+        if (!on_device and src.data.len == 0) return false;
+
+        const dst_reusable = dst.device.eql(src.device) and dst.backing_bytes == src.backing_bytes and
+            (if (on_device) dst.chunk_handles.len == src.chunk_handles.len else if (dst.shared) |sh| sh.soleHolder() else dst.owns_data and dst.data.len != 0);
+        if (dst_reusable) {
+            std.mem.swap([]u8, &dst.data, &src.data);
+            std.mem.swap(bool, &dst.owns_data, &src.owns_data);
+            std.mem.swap(?*SharedBytes, &dst.shared, &src.shared);
+            std.mem.swap([]dm.DeviceHandle, &dst.chunk_handles, &src.chunk_handles);
+            std.mem.swap(?dm.DeviceMemory, &dst.dev, &src.dev);
+            return true;
+        }
+
+        // `src` needs a buffer of its own capacity before it gives its bytes away.
+        var fresh: Tensor = src.*;
+        if (on_device) {
+            if (src.chunk_handles.len != 1) return false;
+            const d = src.dev orelse return false;
+            var caps = [_]usize{src.backing_bytes};
+            fresh.chunk_handles = &.{};
+            try allocateDeviceChunks(self.allocator, &fresh, src.device, d, &caps);
+        } else {
+            fresh.data = self.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(64), src.backing_bytes) catch return StorageError.OutOfMemory;
+            fresh.owns_data = true;
+            fresh.shared = null;
+        }
+        dst.releaseData();
+        dst.data = src.data;
+        dst.owns_data = src.owns_data;
+        dst.shared = src.shared;
+        dst.device = src.device;
+        dst.chunk_handles = src.chunk_handles;
+        dst.dev = src.dev;
+        dst.backing_bytes = src.backing_bytes;
+        src.data = fresh.data;
+        src.owns_data = fresh.owns_data;
+        src.shared = fresh.shared;
+        src.chunk_handles = fresh.chunk_handles;
+        return true;
+    }
+
+    /// Give `id` the geometry of `like` and no bytes: what `moveBacking` and
+    /// `copyTensorData` then fill.
+    pub fn reshapeLike(self: *Self, id: TensorId, like: TensorId) StorageError!void {
+        const l = try self.getConst(like);
+        const t = try self.getConst(id);
+        if (t.dtype == l.dtype and t.quant_axis == l.quant_axis and t.chunk_rows == l.chunk_rows and std.mem.eql(usize, t.shape, l.shape)) return;
+        var dims: [storage_mod.INLINE_RANK]usize = undefined;
+        @memcpy(dims[0..l.shape.len], l.shape);
+        return self.reshapeTensor(id, l.dtype, dims[0..l.shape.len], .{ .quant_axis = l.quant_axis, .block_order = l.block_order, .host_data = false, .chunk_rows = l.chunk_rows });
+    }
+
+    /// Allocate device buffers for `id`, which has no bytes: split the way
+    /// `target` takes it, contents undefined until written.
+    pub fn allocateOnDevice(self: *Self, id: TensorId, target: DeviceRef) StorageError!void {
+        const d = self.deviceMemoryFor(target) orelse return StorageError.InvalidArgument;
+        const t = try self.getMut(id);
+        if (t.data.len != 0 or t.chunk_handles.len != 0 or t.backing_owner != null) return StorageError.InvalidArgument;
+        const rows = layout.chunkRows(t.dtype, t.shape, t.quant_axis, d.maxBindingBytes());
+        if (rows != t.chunk_rows) {
+            var dims: [storage_mod.INLINE_RANK]usize = undefined;
+            @memcpy(dims[0..t.shape.len], t.shape);
+            try self.reshapeTensor(id, t.dtype, dims[0..t.shape.len], .{ .quant_axis = t.quant_axis, .block_order = t.block_order, .host_data = false, .chunk_rows = rows });
+        }
+        try allocateDeviceChunks(self.allocator, try self.getMut(id), target, d, null);
+    }
+
     pub fn getConst(self: *const Self, id: TensorId) StorageError!*const Tensor {
-        const idx: usize = @intCast(id);
-        if (idx >= self.tensors.items.len) return StorageError.InvalidArgument;
-        return self.tensors.items[idx];
+        if (IdRange.of(id) != self.range) return (self.parent orelse return StorageError.InvalidArgument).getConst(id);
+        const idx: usize = id - self.range.base();
+        if (idx >= self.tensors.count()) return StorageError.InvalidArgument;
+        return self.tensors.get(idx);
     }
 
     pub fn getMut(self: *Self, id: TensorId) StorageError!*Tensor {
-        const idx: usize = @intCast(id);
-        if (idx >= self.tensors.items.len) return StorageError.InvalidArgument;
-        return self.tensors.items[idx];
+        if (IdRange.of(id) != self.range) return (self.parent orelse return StorageError.InvalidArgument).getMut(id);
+        const idx: usize = id - self.range.base();
+        if (idx >= self.tensors.count()) return StorageError.InvalidArgument;
+        return self.tensors.get(idx);
     }
 
     fn backingId(self: *const Self, id: TensorId) StorageError!TensorId {
@@ -458,7 +678,7 @@ pub const StorageManager = struct {
     /// Read `id` into the device-independent packed layout wherever it lives,
     /// staging D2H when it is device-resident. The `readToPacked*`/
     /// `writeFromPacked*` pair above stays host-only on purpose: they back
-    /// `Tensor.read`/`write`, whose move semantics require `.to(.cpu)` first.
+    /// `Tensor.read`/`write`, which read and write the host tensors callers hold.
     /// This pair is for internals that must reach a value at its actual
     /// placement — weight write-through being the motivating case.
     ///
@@ -564,11 +784,14 @@ pub const StorageManager = struct {
     /// from a run's output into its slot, and to mirror device state back to a host
     /// tensor for reads.
     pub fn copyTensorData(self: *Self, dst_id: TensorId, src_id: TensorId) StorageError!void {
-        const src: *const Tensor = try self.getConst(src_id);
+        const logical: *const Tensor = try self.getConst(src_id);
         const dst: *Tensor = try self.getMut(dst_id);
-        if (src.dtype != dst.dtype or !std.mem.eql(usize, src.shape, dst.shape)) return StorageError.InvalidArgument;
+        if (logical.dtype != dst.dtype or !std.mem.eql(usize, logical.shape, dst.shape)) return StorageError.InvalidArgument;
+        if (dst.backing_owner != null) return StorageError.InvalidArgument;
+        // A workspace alias reads its owner's bytes, a prefix of them.
+        const src: *const Tensor = try self.backingConst(src_id);
 
-        const len: usize = try src.byteLen();
+        const len: usize = try logical.byteLen();
         if (src.device.kind == .cpu) return writeBytesAtPlacement(dst, 0, src.data[0..len]);
         if (try copyOnDevice(dst, src, len)) return;
         const buf: []u8 = self.allocator.alloc(u8, len) catch return StorageError.OutOfMemory;

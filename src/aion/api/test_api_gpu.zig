@@ -30,14 +30,16 @@ fn runSmallModel(
 
     const A = try bld.param(a_t);
     const B = try bld.param(b_t);
-    const C = try bld.matmul(A, B, 1.0, 0.0);
+    const C = try bld.matmul(A, B, 1.0);
     const E = try bld.relu(C);
     const Out = try bld.reduce(.mean, E);
 
     var model = try ctx.compileOn(dev, &bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     return out_t.readScalar(f32);
 }
 
@@ -77,12 +79,14 @@ fn runBatchedMatmul(
 
     const A = try bld.param(a_t); // [batch=2, seq=3, k=8]
     const B = try bld.param(b_t); // [k=8, n=4], broadcast over batch/seq
-    const C = try bld.matmul(A, B, 1.0, 0.0);
+    const C = try bld.matmul(A, B, 1.0);
 
     var model = try ctx.compileOn(dev, &bld, &[_]api.TensorRef{C}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out = try model.runOutputTensor(0);
+    const out = try session.runOutputTensor(&.{}, 0);
     var vals: [24]f32 = undefined;
     try out.read(&vals);
     return vals;
@@ -128,10 +132,12 @@ fn runKvCacheSteps(ctx: *api.Context, dev: api.DeviceSelector) ![8]f32 {
         .output_aliases = &[_]api.OutputAlias{.{ .input = Cache, .output = Out }},
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // Seed the cache once with zeros; the io-alias then carries it across runs.
     const cache0 = try ctx.fromF32(&[_]usize{ 1, 4, 1, 2 }, &@as([8]f32, @splat(0)));
-    try model.bindInput("cache", cache0);
+    try session.setState("cache", .{ .tensor = cache0 });
 
     const steps = [_]struct { end: i32, kv: [2]f32 }{
         .{ .end = 0, .kv = .{ 10.0, 11.0 } }, // -> cache[0]
@@ -140,17 +146,15 @@ fn runKvCacheSteps(ctx: *api.Context, dev: api.DeviceSelector) ![8]f32 {
     for (steps) |st| {
         const kv_t = try ctx.fromArray([1][1][1][2]f32{.{.{.{ st.kv[0], st.kv[1] }}}});
         const end_t = try ctx.fromArray([1]i32{st.end});
-        try model.bindInput("new_kv", kv_t);
-        try model.bindInput("end", end_t);
-        try model.run();
+        try session.run(&.{ .{ .name = "new_kv", .value = .{ .tensor = kv_t } }, .{ .name = "end", .value = .{ .tensor = end_t } } });
     }
 
     // The cache slot is device-exclusive on a (discrete) GPU and host-backed on
     // CPU — i.e. migration actually happened, not a silent staged no-op.
     const on_gpu = std.meta.activeTag(dev) != .cpu;
-    try std.testing.expectEqual(on_gpu, model.stateInputOnDevice("cache"));
+    try std.testing.expectEqual(on_gpu, session.stateInputOnDevice("cache"));
 
-    const out_t = try model.outputTensorAt(0);
+    const out_t = try session.outputTensorAt(0);
     var vals: [8]f32 = undefined;
     try out_t.read(&vals);
     return vals;
@@ -187,17 +191,18 @@ fn runNonInPlaceStateSteps(ctx: *api.Context, dev: api.DeviceSelector) ![4]f32 {
         .input_roles = &[_]api.InputRoleDecl{.{ .input = State, .kind = .state }},
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // State is deliberately unbound: the runtime allocates and zeroes it once.
     const delta = try ctx.fromArray([4]f32{ 1, 2, 3, 4 });
-    try model.bindInput("delta", delta);
-    try model.run();
-    try model.run();
+    try session.run(&.{.{ .name = "delta", .value = .{ .tensor = delta } }});
+    try session.run(&.{.{ .name = "delta", .value = .{ .tensor = delta } }});
 
     const on_gpu = std.meta.activeTag(dev) != .cpu;
-    try std.testing.expectEqual(on_gpu, model.stateInputOnDevice("state"));
+    try std.testing.expectEqual(on_gpu, session.stateInputOnDevice("state"));
 
-    const out = try model.outputTensorAt(0);
+    const out = try session.outputTensorAt(0);
     var vals: [4]f32 = undefined;
     try out.read(&vals);
     return vals;
@@ -231,8 +236,10 @@ fn runGrowableDecode(ctx: *api.Context, dev: api.DeviceSelector) ![8]f32 {
         .output_aliases = &[_]api.OutputAlias{.{ .input = Cache, .output = Out }},
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    try model.setStateInputPolicy("cache", .{ .growable = .{
+    try session.setStateInputPolicy("cache", .{ .growable = .{
         .initial_capacity_tokens = 2,
         .growth_numerator = 2,
         .growth_denominator = 1,
@@ -240,22 +247,21 @@ fn runGrowableDecode(ctx: *api.Context, dev: api.DeviceSelector) ![8]f32 {
     } });
 
     const cache0 = try ctx.fromF32(&[_]usize{ 1, 2, 1, 1 }, &@as([2]f32, @splat(0)));
-    try model.bindInput("cache", cache0);
+
+    try session.setState("cache", .{ .tensor = cache0 });
 
     var pos: i32 = 0;
     while (pos < 5) : (pos += 1) {
         const new_t = try ctx.fromArray([1][1][1][1]f32{.{.{.{@as(f32, @floatFromInt(pos + 1))}}}});
         const end_t = try ctx.fromArray([1]i32{pos});
-        try model.bindInput("new", new_t);
-        try model.bindInput("end", end_t);
-        try model.run();
+        try session.run(&.{ .{ .name = "new", .value = .{ .tensor = new_t } }, .{ .name = "end", .value = .{ .tensor = end_t } } });
     }
 
     // Still device-exclusive after growth (the round-trip re-migrates to the device).
     const on_gpu = std.meta.activeTag(dev) != .cpu;
-    try std.testing.expectEqual(on_gpu, model.stateInputOnDevice("cache"));
+    try std.testing.expectEqual(on_gpu, session.stateInputOnDevice("cache"));
 
-    const out = try model.outputTensorAt(0);
+    const out = try session.outputTensorAt(0);
     var vals: [8]f32 = undefined;
     try out.read(&vals);
     return vals;
@@ -299,8 +305,10 @@ test "api: device growth is frame-safe with an in-frame cache read" {
         .output_aliases = &[_]api.OutputAlias{.{ .input = Cache, .output = Out }},
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    try model.setStateInputPolicy("cache", .{ .growable = .{
+    try session.setStateInputPolicy("cache", .{ .growable = .{
         .initial_capacity_tokens = 2,
         .growth_numerator = 2,
         .growth_denominator = 1,
@@ -308,46 +316,20 @@ test "api: device growth is frame-safe with an in-frame cache read" {
     } });
 
     const cache0 = try ctx.fromF32(&[_]usize{ 1, 2, 1, 1 }, &@as([2]f32, @splat(0)));
-    try model.bindInput("cache", cache0);
+
+    try session.setState("cache", .{ .tensor = cache0 });
 
     var pos: i32 = 0;
     while (pos < 5) : (pos += 1) {
         const new_t = try ctx.fromArray([1][1][1][1]f32{.{.{.{@as(f32, @floatFromInt(pos + 1))}}}});
         const end_t = try ctx.fromArray([1]i32{pos});
-        try model.bindInput("new", new_t);
-        try model.bindInput("end", end_t);
-        try model.run();
+        try session.run(&.{ .{ .name = "new", .value = .{ .tensor = new_t } }, .{ .name = "end", .value = .{ .tensor = end_t } } });
     }
 
-    const out = try model.outputTensorAt(0); // cache_out
+    const out = try session.outputTensorAt(0); // cache_out
     var vals: [8]f32 = undefined;
     try out.read(&vals);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 2, 3, 4, 5, 0, 0, 0 }, &vals);
-}
-
-test "api: tensor.to round-trips cpu -> gpu -> cpu (move semantics)" {
-    const alloc = std.testing.allocator;
-
-    var ctx = try gpuContext(alloc);
-    defer ctx.deinit();
-
-    const n: usize = 64;
-    var vals: [n]f32 = undefined;
-    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 30)) * 0.125;
-
-    var t = try ctx.fromF32(&[_]usize{n}, &vals);
-
-    // Migrate onto the GPU: the host copy is freed and bytes live in device buffers.
-    try t.to(.{ .gpu = 0 });
-    // Host reads are not allowed while device-resident.
-    var scratch: [n]f32 = undefined;
-    try std.testing.expectError(error.InvalidArgument, t.readF32(&scratch));
-
-    // Migrate back and confirm the bytes survived the H2D + D2H round-trip.
-    try t.to(.cpu);
-    const got = try t.readF32Alloc(alloc);
-    defer alloc.free(got);
-    try std.testing.expectEqualSlices(f32, &vals, got);
 }
 
 /// A rolling KV cache driven through a wide prefill and a few decode steps on
@@ -364,6 +346,8 @@ fn runRollingCacheSchedule(
 ) !void {
     var model = try ctx.loadModel(file, .{ .device = dev });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // The last chunk is a prefill that wraps the cache.
     const chunks = [_]usize{ 20, 1, 1, 1, 1, 1, 5, 1, 1, 12 };
@@ -379,12 +363,12 @@ fn runRollingCacheSchedule(
                 qkv[s * head_dim + d] = @as(f32, @floatFromInt(((pos + s) * 7 + d * 3) % 23)) * 0.05 - 0.5;
             }
         }
-        try model.bindInput("tokens", try ctx.from(&.{ 1, width }, tokens));
-        try model.bindInput("q", try ctx.fromF32(&.{ 1, width, 1, head_dim }, qkv));
-        try model.bindInput("kv", try ctx.fromF32(&.{ 1, width, 1, head_dim }, qkv));
-        try model.run();
+        const given_1 = try ctx.from(&.{ 1, width }, tokens);
+        const given_2 = try ctx.fromF32(&.{ 1, width, 1, head_dim }, qkv);
+        const given_3 = try ctx.fromF32(&.{ 1, width, 1, head_dim }, qkv);
+        try session.run(&.{ .{ .name = "tokens", .value = .{ .tensor = given_1 } }, .{ .name = "q", .value = .{ .tensor = given_2 } }, .{ .name = "kv", .value = .{ .tensor = given_3 } } });
 
-        const got = try model.outputTensor("out");
+        const got = try session.outputTensor("out");
         const values = try alloc.alloc(f32, width * head_dim);
         defer alloc.free(values);
         try got.read(values);
@@ -486,11 +470,13 @@ fn runTopK(ctx: *api.Context, dev: api.DeviceSelector, vals: []const f32, k: usi
     const top = try bld.topk(try bld.param(src), k, -1, largest);
     var model = try ctx.compileOn(dev, &bld, &[_]api.TensorRef{ top.values, top.indices }, .{});
     defer model.deinit();
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    try session.run(&.{});
 
     var out: TopKOut = .{ .v = @splat(0), .i = @splat(0) };
-    try (try model.outputTensorAt(0)).read(out.v[0..k]);
-    try (try model.outputTensorAt(1)).read(out.i[0..k]);
+    try (try session.outputTensorAt(0)).read(out.v[0..k]);
+    try (try session.outputTensorAt(1)).read(out.i[0..k]);
     return out;
 }
 
@@ -532,9 +518,11 @@ test "api: topk matches between gpu and cpu, values and indices" {
 fn runBranchModel(ctx: *api.Context, file: std.Io.File, dev: api.DeviceSelector, x: []const f32, out: []f32) !void {
     var model = try ctx.loadModel(file, .{ .device = dev });
     defer model.deinit();
-    try model.bindInput("x", try ctx.fromF32(&.{ 1, 4, 64 }, x));
-    try model.run();
-    try (try model.outputTensor("out")).read(out);
+    var session = try model.createSession();
+    defer session.deinit();
+    const given_4 = try ctx.fromF32(&.{ 1, 4, 64 }, x);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_4 } }});
+    try (try session.outputTensor("out")).read(out);
 }
 
 // Weights load where the model runs, so on a GPU the `If` predicate below starts on
@@ -558,7 +546,7 @@ test "api: a loaded weight read by the host as a predicate matches cpu on gpu" {
         const cond = try bld.paramNamed(try ctx.from(&.{1}, &[_]i32{1}), "cond", .{});
         const w = try bld.paramNamed(try ctx.fromF32(&.{ 64, 64 }, &w_v), "w", .{ .quantize = .q8_0 });
         try bld.beginRegion();
-        const then_r = try bld.endRegion(&.{try bld.matmul(x, try bld.transpose2d(w), 1.0, 0.0)});
+        const then_r = try bld.endRegion(&.{try bld.matmul(x, try bld.transpose2d(w), 1.0)});
         try bld.beginRegion();
         const else_r = try bld.endRegion(&.{x});
         const out = try bld.ifThenElse(cond, then_r, else_r);
@@ -603,7 +591,7 @@ test "api: a gpu load uploads each weight once, as its kernel reads it" {
         const x = try bld.name(try bld.input(.f32, &.{ 4, k }), "x");
         const w = try bld.paramNamed(try ctx.fromF32(&.{ k, n }, &w_v), "w", .{ .quantize = .q8_0 });
         const b = try bld.paramNamed(try ctx.fromF32(&.{n}, &b_v), "b", .{});
-        const y = try bld.add(try bld.matmul(x, w, 1.0, 0.0), b);
+        const y = try bld.add(try bld.matmul(x, w, 1.0), b);
         try ctx.exportModel(file, &bld, &.{.{ .name = "y", .tensor = y }}, .{});
     }
 
@@ -613,13 +601,17 @@ test "api: a gpu load uploads each weight once, as its kernel reads it" {
     {
         var cpu_model = try ctx.loadModel(file, .{});
         defer cpu_model.deinit();
-        try cpu_model.bindInput("x", try ctx.fromF32(&.{ 4, k }, &x_v));
-        try cpu_model.run();
-        try (try cpu_model.outputTensor("y")).read(&want);
+        var cpu_model_session = try cpu_model.createSession();
+        defer cpu_model_session.deinit();
+        const given_5 = try ctx.fromF32(&.{ 4, k }, &x_v);
+        try cpu_model_session.run(&.{.{ .name = "x", .value = .{ .tensor = given_5 } }});
+        try (try cpu_model_session.outputTensor("y")).read(&want);
     }
 
     var model = try ctx.loadModel(file, .{ .device = .{ .gpu = 0 } });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
     const w_id = (try model.initializerTensorByDebugName("w")).tensorId();
     const b_id = (try model.initializerTensorByDebugName("b")).tensorId();
     // Loaded: both weights are views of the file on the host, nothing uploaded.
@@ -628,10 +620,10 @@ test "api: a gpu load uploads each weight once, as its kernel reads it" {
         try std.testing.expect((try ctx.store.getConst(id)).shared != null);
     }
 
-    try model.bindInput("x", try ctx.fromF32(&.{ 4, k }, &x_v));
-    try model.run();
+    const given_6 = try ctx.fromF32(&.{ 4, k }, &x_v);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_6 } }});
     var got: [4 * n]f32 = undefined;
-    try (try model.outputTensor("y")).read(&got);
+    try (try session.outputTensor("y")).read(&got);
     // The cpu rounds x to int8 for a q8 matmul and the gpu keeps it f32.
     for (want, got) |c, g| try std.testing.expectApproxEqAbs(c, g, 3e-2);
 
@@ -648,11 +640,13 @@ test "api: a gpu load uploads each weight once, as its kernel reads it" {
 fn runTiedModel(ctx: *api.Context, file: std.Io.File, dev: api.DeviceSelector, ids: []const i32, x: []const f32, rows: []f32, prod: []f32) !void {
     var model = try ctx.loadModel(file, .{ .device = dev });
     defer model.deinit();
-    try model.bindInput("ids", try ctx.from(&.{ 1, ids.len }, ids));
-    try model.bindInput("x", try ctx.fromF32(&.{ 2, 64 }, x));
-    try model.run();
-    try (try model.outputTensor("rows")).read(rows);
-    try (try model.outputTensor("prod")).read(prod);
+    var session = try model.createSession();
+    defer session.deinit();
+    const given_7 = try ctx.from(&.{ 1, ids.len }, ids);
+    const given_8 = try ctx.fromF32(&.{ 2, 64 }, x);
+    try session.run(&.{ .{ .name = "ids", .value = .{ .tensor = given_7 } }, .{ .name = "x", .value = .{ .tensor = given_8 } } });
+    try (try session.outputTensor("rows")).read(rows);
+    try (try session.outputTensor("prod")).read(prod);
 }
 
 // A table both looked up and contracted is re-laid once and read in that order by
@@ -678,7 +672,7 @@ test "api: a tied q8 table looks up the same rows on gpu and cpu" {
         const x = try bld.name(try bld.input(.f32, &.{ 2, 64 }), "x");
         const table = try bld.paramNamed(try ctx.fromF32(&.{ n, 64 }, &t_v), "table", .{ .quantize = .q8_0 });
         const rows = try bld.gather(table, ids, 0, 0);
-        const prod = try bld.matmul(x, try bld.transpose2d(table), 1.0, 0.0);
+        const prod = try bld.matmul(x, try bld.transpose2d(table), 1.0);
         try ctx.exportModel(file, &bld, &.{ .{ .name = "rows", .tensor = rows }, .{ .name = "prod", .tensor = prod } }, .{});
     }
 
@@ -730,7 +724,7 @@ test "api: a table only looked up by an input stays on the host on gpu" {
         const only = try bld.paramNamed(try ctx.fromF32(&.{ n, 64 }, &only_v), "only", .{ .quantize = .q8_0 });
         const tied = try bld.paramNamed(try ctx.fromF32(&.{ n, 64 }, &tied_v), "tied", .{ .quantize = .q8_0 });
         const rows = try bld.add(try bld.gather(only, ids, 0, 0), try bld.gather(tied, ids, 0, 0));
-        const prod = try bld.matmul(x, try bld.transpose2d(tied), 1.0, 0.0);
+        const prod = try bld.matmul(x, try bld.transpose2d(tied), 1.0);
         try ctx.exportModel(file, &bld, &.{ .{ .name = "rows", .tensor = rows }, .{ .name = "prod", .tensor = prod } }, .{});
     }
 
@@ -742,11 +736,13 @@ test "api: a table only looked up by an input stays on the host on gpu" {
     for ([_]api.DeviceSelector{ .cpu, .{ .gpu = 0 } }, &rows) |dev, *dev_rows| {
         var model = try ctx.loadModel(file, .{ .device = dev });
         defer model.deinit();
-        try model.bindInput("x", try ctx.fromF32(&.{ 2, 64 }, &x_v));
+        var session = try model.createSession();
+        defer session.deinit();
+        const given_9 = try ctx.fromF32(&.{ 2, 64 }, &x_v);
         for (id_sets, dev_rows) |ids, *out| {
-            try model.bindInput("ids", try ctx.from(&.{ 1, 4 }, &ids));
-            try model.run();
-            try (try model.outputTensor("rows")).read(out);
+            const given_10 = try ctx.from(&.{ 1, 4 }, &ids);
+            try session.run(&.{ .{ .name = "x", .value = .{ .tensor = given_9 } }, .{ .name = "ids", .value = .{ .tensor = given_10 } } });
+            try (try session.outputTensor("rows")).read(out);
         }
         if (dev == .cpu) continue;
         const only_id = (try model.initializerTensorByDebugName("only")).tensorId();
@@ -755,4 +751,93 @@ test "api: a table only looked up by an input stays on the host on gpu" {
     }
     for (rows[0], rows[1]) |cpu, gpu| try std.testing.expectEqualSlices(f32, &cpu, &gpu);
     try std.testing.expect(!std.mem.eql(f32, &rows[1][0], &rows[1][1]));
+}
+
+/// Runs one GPU session `runs` times the way the C ABI does (holding the
+/// context's lock, which the run lets go of while its program executes and the
+/// output read while it waits on the device), checking the carried state after
+/// every run: `2 * (run + 1) * scale` in every feature.
+const GpuRunner = struct {
+    session: *api.Session,
+    x: api.Tensor,
+    lock: *std.Io.Mutex,
+    runs: usize,
+    scale: f32,
+    got: []f32,
+    failure: ?anyerror = null,
+
+    fn main(self: *GpuRunner) void {
+        self.loop() catch |e| {
+            self.failure = e;
+        };
+    }
+
+    fn loop(self: *GpuRunner) !void {
+        for (0..self.runs) |r| {
+            std.Io.Threaded.mutexLockUncancelable(self.lock);
+            defer std.Io.Threaded.mutexUnlock(self.lock);
+            try self.session.runUnlocking(&.{.{ .name = "x", .value = .{ .tensor = self.x } }}, self.lock);
+            const out = try self.session.outputTensorUnlocking("state_out", self.lock);
+            try out.read(self.got);
+            const want = 2.0 * @as(f32, @floatFromInt(r + 1)) * self.scale;
+            for (self.got) |v| if (v != want) return error.TestUnexpectedResult;
+        }
+    }
+};
+
+// Sessions of one GPU model on several threads at once: each records into its
+// own instance and reads back its own state, and none sees another's.
+test "api: gpu sessions run on several threads at once" {
+    const alloc = std.testing.allocator;
+    var ctx = try gpuContext(alloc);
+    defer ctx.deinit();
+
+    const width = 256;
+    const threads = 4;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "wide.aion", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+    {
+        var bld = api.Builder.init(&ctx);
+        defer bld.deinit();
+        const w = try alloc.alloc(f32, width * width);
+        defer alloc.free(w);
+        @memset(w, 0);
+        for (0..width) |i| w[i * width + i] = 2.0;
+        const w_t = try ctx.fromF32(&.{ width, width }, w);
+        const X = try bld.name(try bld.input(.f32, &.{ 1, width }), "x");
+        const StateIn = try bld.name(try bld.input(.f32, &.{ 1, width }), "state_in");
+        const W = try bld.name(try bld.param(w_t), "w");
+        const StateOut = try bld.add(StateIn, try bld.matmul(X, W, 1.0));
+        try ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
+            .{ .name = "state_out", .tensor = StateOut },
+        }, .{ .output_aliases = &[_]api.OutputAlias{.{ .input = StateIn, .output = StateOut }} });
+    }
+
+    var model = try ctx.loadModel(file, .{ .device = .{ .gpu = 0 } });
+    defer model.deinit();
+    var lock: std.Io.Mutex = .init;
+
+    var sessions: [threads]api.Session = undefined;
+    var made: usize = 0;
+    defer for (sessions[0..made]) |*s| s.deinit();
+    var bufs: [threads][width]f32 = undefined;
+    var runners: [threads]GpuRunner = undefined;
+    for (&sessions, &runners, &bufs, 0..) |*s, *r, *buf, i| {
+        s.* = try model.createSession();
+        made += 1;
+        const scale: f32 = @floatFromInt(i + 1);
+        @memset(buf, scale);
+        const x = try ctx.fromF32(&.{ 1, width }, buf);
+        r.* = .{ .session = s, .x = x, .lock = &lock, .runs = 50, .scale = scale, .got = buf };
+    }
+    var handles: [threads]std.Thread = undefined;
+    for (&handles, &runners) |*h, *r| h.* = try std.Thread.spawn(.{}, GpuRunner.main, .{r});
+    for (handles) |h| h.join();
+    for (runners) |r| if (r.failure) |e| return e;
+
+    const stats = model.planCacheStats();
+    try std.testing.expectEqual(@as(usize, 1), stats.entries);
+    try std.testing.expectEqual(@as(u64, stats.instances), stats.builds);
 }

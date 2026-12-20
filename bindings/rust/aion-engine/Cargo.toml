@@ -1,0 +1,25 @@
+[package]
+name = "aion-engine"
+version = "0.0.5" # = build.zig.zon `.version`
+edition = "2024"
+rust-version = "1.85"
+description = "Run aion models, a tensor and inference engine, on CPUs and GPUs"
+license = "EPL-2.0 OR GPL-2.0-or-later"
+repository = "https://github.com/RubyBit/aion"
+readme = "README.md"
+keywords = ["inference", "machine-learning", "gpu", "webgpu"]
+categories = ["science", "api-bindings"]
+
+[features]
+# The GPU backend: wgpu-native, linked as a shared library (see aion-engine-sys).
+gpu = ["aion-engine-sys/gpu"]
+# `half::f16` and `half::bf16` as elements.
+half = ["dep:half"]
+# `ndarray` arrays and views as inputs.
+ndarray = ["dep:ndarray"]
+
+[dependencies]
+aion-engine-sys = { version = "=0.0.5", path = "../../.." }
+thiserror = "2"
+half = { version = "2", optional = true }
+ndarray = { version = "0.17", optional = true, default-features = false }

@@ -17,13 +17,13 @@ import aion
 from _common import add_device_args, load_model_with_device
 
 
-def _read_next_token(model) -> int:
+def _read_next_token(session) -> int:
     """Greedy token id from the model's device-side `next_token` output.
 
     The graph selects the final sequence row before the tied head, so this is
     `[B, 1]` for both prefill and decode: the only row is the one to sample.
     """
-    t = model.output_tensor("next_token")
+    t = session.output_tensor("next_token")
     try:
         return int(t.numpy()[0, -1])
     finally:
@@ -66,15 +66,15 @@ class Sampler:
         self._suppressed = np.fromiter(self.SUPPRESSED, dtype=np.int64)
 
     @staticmethod
-    def _read(model, name: str) -> np.ndarray:
-        t = model.output_tensor(name)
+    def _read(session, name: str) -> np.ndarray:
+        t = session.output_tensor(name)
         try:
             return np.asarray(t.numpy()).reshape(-1)
         finally:
             t.close()
 
-    def __call__(self, model) -> int:
-        ids = self._read(model, "topk_indices")
+    def __call__(self, session) -> int:
+        ids = self._read(session, "topk_indices")
         keep = ~np.isin(ids, self._suppressed)
         if not keep.any():
             keep = np.ones_like(keep)  # every candidate suppressed: emit anyway
@@ -85,7 +85,7 @@ class Sampler:
         if self.temperature == 0.0:
             return int(ids[0])
 
-        values = self._read(model, "topk_values").astype(np.float64)[keep]
+        values = self._read(session, "topk_values").astype(np.float64)[keep]
 
         if 0 < self.top_k < values.size:
             values = values[: self.top_k]
@@ -436,7 +436,7 @@ def _prepare_multimodal(args) -> tuple[List[int], _Tokenizer, dict[str, np.ndarr
     llm_ids = original_ids.copy()
     llm_ids[multimodal] = 0
 
-    bindings: dict[str, np.ndarray] = {
+    inputs: dict[str, np.ndarray] = {
         "has_image": np.array([int(args.image is not None)], np.int32),
         "has_audio": np.array([int(args.audio is not None)], np.int32),
         "text_embedding_mask": (~multimodal)[..., None].astype(np.float32),
@@ -450,7 +450,7 @@ def _prepare_multimodal(args) -> tuple[List[int], _Tokenizer, dict[str, np.ndarr
             raise SystemExit(f"image soft-token mismatch: prompt={len(image_slots)}, tower={valid_count}")
         place = np.zeros((1, seq, pool.shape[1]), np.float32)
         place[0, image_slots, np.flatnonzero(valid_groups)] = 1.0
-        bindings.update({
+        inputs.update({
             "pixel_values": pixels,
             "image_position_x": np.maximum(pos[..., 0], 0),
             "image_position_y": np.maximum(pos[..., 1], 0),
@@ -459,7 +459,7 @@ def _prepare_multimodal(args) -> tuple[List[int], _Tokenizer, dict[str, np.ndarr
             "image_embed_map": place,
         })
     else:
-        bindings.update({
+        inputs.update({
             "pixel_values": np.zeros((1, 9, 768), np.float32),
             "image_position_x": np.zeros((1, 9), np.int32),
             "image_position_y": np.zeros((1, 9), np.int32),
@@ -478,7 +478,7 @@ def _prepare_multimodal(args) -> tuple[List[int], _Tokenizer, dict[str, np.ndarr
         place = np.zeros((1, seq, mask2.shape[1]), np.float32)
         place[0, audio_slots, np.flatnonzero(valid)] = 1.0
         additive = np.where(valid[None, :], 0.0, -1.0e9).astype(np.float32)
-        bindings.update({
+        inputs.update({
             "input_features": features,
             "input_features_mask": mask0[..., None],
             "audio_subsample1_mask": mask1[..., None, None],
@@ -486,14 +486,14 @@ def _prepare_multimodal(args) -> tuple[List[int], _Tokenizer, dict[str, np.ndarr
             "audio_embed_map": place,
         })
     else:
-        bindings.update({
+        inputs.update({
             "input_features": np.zeros((1, 4, 128), np.float32),
             "input_features_mask": np.ones((1, 4, 1), np.float32),
             "audio_subsample1_mask": np.ones((1, 2, 1, 1), np.float32),
             "audio_attention_mask": np.zeros((1, 1), np.float32),
             "audio_embed_map": np.zeros((1, seq, 1), np.float32),
         })
-    return llm_ids[0].tolist(), tokenizer, bindings
+    return llm_ids[0].tolist(), tokenizer, inputs
 
 
 def main() -> None:
@@ -642,9 +642,9 @@ def main() -> None:
     t0_all_ns = time.perf_counter_ns()
 
     t0_tok_ns = time.perf_counter_ns()
-    mm_bindings: dict[str, np.ndarray] = {}
+    mm_inputs: dict[str, np.ndarray] = {}
     if args.image is not None or args.audio is not None:
-        prompt_ids, tokenizer, mm_bindings = _prepare_multimodal(args)
+        prompt_ids, tokenizer, mm_inputs = _prepare_multimodal(args)
     elif args.chat:
         if tokenizer is None:
             raise SystemExit("--chat requires a tokenizer")
@@ -658,7 +658,7 @@ def main() -> None:
         prompt_ids = _encode_prompt(tokenizer, args.prompt, add_bos=bool(args.add_bos), add_eos=bool(args.add_eos))
     if args.image is None and args.audio is None:
         seq = len(prompt_ids)
-        mm_bindings = {
+        mm_inputs = {
             "has_image": np.array([0], np.int32),
             "has_audio": np.array([0], np.int32),
             "text_embedding_mask": np.ones((1, seq, 1), np.float32),
@@ -711,8 +711,8 @@ def main() -> None:
     # and zeroed by the runtime — sized by `cache_capacity`, optionally starting
     # small and growing on demand with `growable` — and the index/position
     # inputs (cache_write_index / cache_visible_end / positions) are fed from
-    # the runtime-tracked position, which advances by the bound `tokens`
-    # sequence length each run. The only input this example binds is `tokens`.
+    # the runtime-tracked position, which advances by the given `tokens`
+    # sequence length each run. Each run is given `tokens` and the modality inputs.
     model, device_str = load_model_with_device(
         str(model_path),
         args,
@@ -722,174 +722,151 @@ def main() -> None:
         initial_cache_capacity=args.initial_cache_capacity,
     )
     print(f"device: {device_str}")
-    with model:
-        ctx = model.context
-
-        # Prefill tokens [1, S]; decode-step tensor [1, 1] rewritten in place.
-        tokens_prefill = aion.Tensor([prompt_ids], ctx=ctx, dtype=aion.int32)
-        tokens_step = aion.Tensor([[0]], ctx=ctx, dtype=aion.int32)
-        modality_tensors = {
-            name: aion.Tensor(value, ctx=ctx, dtype=aion.int32 if value.dtype == np.int32 else aion.float32)
-            for name, value in mm_bindings.items()
+    with model, model.session() as session:
+        # Prefill gets the prompt [1, S]; a decode step one token [1, 1] and
+        # text-only modality inputs.
+        prefill_inputs = {"tokens": np.array([prompt_ids], np.int32), **mm_inputs}
+        step_tokens = np.zeros((1, 1), np.int32)
+        step_inputs = {
+            "tokens": step_tokens,
+            **mm_inputs,
+            "has_image": np.array([0], np.int32),
+            "has_audio": np.array([0], np.int32),
+            "text_embedding_mask": np.ones((1, 1, 1), np.float32),
+            "image_embed_map": np.zeros((1, 1, mm_inputs["image_embed_map"].shape[2]), np.float32),
+            "audio_embed_map": np.zeros((1, 1, mm_inputs["audio_embed_map"].shape[2]), np.float32),
         }
 
-        try:
-            # ---- Prefill ----
-            model.bind_input("tokens", tokens_prefill)
-            for name, tensor in modality_tensors.items():
-                model.bind_input(name, tensor)
+        # ---- Prefill ----
+        print(f"prefill: tokens={s0}")
+        t0_prefill_run_ns = time.perf_counter_ns()
+        session.run(prefill_inputs, outputs=())
+        prefill_run_ns = time.perf_counter_ns() - t0_prefill_run_ns
 
-            print(f"prefill: tokens={s0}")
-            t0_prefill_run_ns = time.perf_counter_ns()
-            model.run()
-            prefill_run_ns = time.perf_counter_ns() - t0_prefill_run_ns
+        # No cache bookkeeping: the shared aliased slots already hold prefill's
+        # K/V and carry it into the decode loop automatically.
 
-            # No cache bookkeeping: the shared aliased slots already hold prefill's
-            # K/V and carry it into the decode loop automatically.
+        # Greedy next token from the last position, picked on the execution
+        # device. Outputs are mirrored to the host lazily, so leaving the
+        # [1, S, vocab] logits unread is what skips copying them back.
+        t0_argmax_ns = time.perf_counter_ns()
+        next_id = sampler(session)
+        argmax_ns = time.perf_counter_ns() - t0_argmax_ns
 
-            # Greedy next token from the last position, picked on the execution
-            # device. Outputs are mirrored to the host lazily, so leaving the
-            # [1, S, vocab] logits unread is what skips copying them back.
-            t0_argmax_ns = time.perf_counter_ns()
-            next_id = sampler(model)
-            argmax_ns = time.perf_counter_ns() - t0_argmax_ns
+        # Generated token ids (excluding stop tokens for readability).
+        generated: List[int] = []
+        stopped_by: Optional[int] = None
+        if tokenizer is not None and (next_id in stop_tokens):
+            stopped_by = next_id
+        else:
+            generated.append(next_id)
 
-            # Generated token ids (excluding stop tokens for readability).
-            generated: List[int] = []
-            stopped_by: Optional[int] = None
+        print(f"next_token_id={next_id}")
+        if tokenizer is not None:
+            print(f"next_token_text={_decode_ids(tokenizer, [next_id])!r}")
+        if stopped_by is not None:
+            print(f"stop_token_id={stopped_by}")
+
+        # Decode-only view for readability (prompt + first token).
+        if tokenizer is not None:
+            try:
+                print(f"prompt_text={args.prompt!r}")
+                print(f"prompt_tokens={s0}  decoded_prompt={_decode_ids(tokenizer, prompt_ids)!r}")
+            except Exception:
+                # Keep example resilient if tokenizer backend can't roundtrip perfectly.
+                pass
+
+        # ---- Decode loop (optional) ----
+        # Decode steps give a [1, 1] token; the runtime keeps feeding
+        # indices/positions from its tracked position.
+        decode_total_run_ns: int = 0
+        decode_total_argmax_ns: int = 0
+        decode_steps_executed: int = 0
+        for _ in range(args.max_new_tokens - 1):
+            if stopped_by is not None:
+                break
+
+            step_tokens[0, 0] = next_id
+
+            t0_step_run_ns = time.perf_counter_ns()
+            session.run(step_inputs, outputs=())
+            decode_steps_executed += 1
+            decode_total_run_ns += time.perf_counter_ns() - t0_step_run_ns
+
+            t0_step_argmax_ns = time.perf_counter_ns()
+            next_id = sampler(session)
+            decode_total_argmax_ns += time.perf_counter_ns() - t0_step_argmax_ns
+
             if tokenizer is not None and (next_id in stop_tokens):
                 stopped_by = next_id
-            else:
-                generated.append(next_id)
+                break
 
-            print(f"next_token_id={next_id}")
-            if tokenizer is not None:
-                print(f"next_token_text={_decode_ids(tokenizer, [next_id])!r}")
-            if stopped_by is not None:
-                print(f"stop_token_id={stopped_by}")
+            generated.append(next_id)
 
-            # Decode-only view for readability (prompt + first token).
-            if tokenizer is not None:
-                try:
-                    print(f"prompt_text={args.prompt!r}")
-                    print(f"prompt_tokens={s0}  decoded_prompt={_decode_ids(tokenizer, prompt_ids)!r}")
-                except Exception:
-                    # Keep example resilient if tokenizer backend can't roundtrip perfectly.
-                    pass
+        if tokenizer is not None:
+            print(f"generated_text={_decode_ids(tokenizer, generated)!r}")
+        else:
+            print(f"generated_ids={generated}")
 
-            # ---- Decode loop (optional) ----
-            # Switch bindings once: decode steps use a [1,1] tokens tensor. The
-            # runtime keeps feeding indices/positions from its tracked position.
-            model.bind_input("tokens", tokens_step)
-            modality_tensors["has_image"].copy_from(np.array([0], np.int32))
-            modality_tensors["has_audio"].copy_from(np.array([0], np.int32))
-            decode_bindings = {
-                "text_embedding_mask": np.ones((1, 1, 1), np.float32),
-                "image_embed_map": np.zeros((1, 1, mm_bindings["image_embed_map"].shape[2]), np.float32),
-                "audio_embed_map": np.zeros((1, 1, mm_bindings["audio_embed_map"].shape[2]), np.float32),
-            }
-            for name, value in decode_bindings.items():
-                previous = modality_tensors[name]
-                replacement = aion.Tensor(value, ctx=ctx, dtype=aion.float32)
-                modality_tensors[name] = replacement
-                model.bind_input(name, replacement)
-                previous.close()
+        if args.timing or args.timing_json:
+            t_all_ns = time.perf_counter_ns() - t0_all_ns
+            prefill_new: int = 1
+            decode_new: int = int(decode_steps_executed)
+            total_new: int = int(prefill_new + decode_new)
+            kept_new: int = int(len(generated))
 
-            decode_total_run_ns: int = 0
-            decode_total_argmax_ns: int = 0
-            decode_steps_executed: int = 0
-            for _ in range(args.max_new_tokens - 1):
+            decode_tps = 0.0
+            if decode_steps_executed > 0 and decode_total_run_ns > 0:
+                decode_tps = decode_steps_executed / (float(decode_total_run_ns) / 1.0e9)
+
+            # `session.run()` submits without waiting, so on a device backend the
+            # token is not ready when it returns — reading it is where the GPU
+            # wait lands. Tokens/s therefore has to count run + read, or it
+            # reports the rate at which steps are ISSUED, not tokens produced.
+            decode_e2e_ns = decode_total_run_ns + decode_total_argmax_ns
+            decode_e2e_tps = 0.0
+            if decode_steps_executed > 0 and decode_e2e_ns > 0:
+                decode_e2e_tps = decode_steps_executed / (float(decode_e2e_ns) / 1.0e9)
+
+            if args.timing:
+                print("\n--- timing ---")
+                print(f"tokenize:          {_ns_to_ms(tok_ns):9.3f} ms  (prompt_tokens={s0})")
+                print(f"prefill.run:       {_ns_to_ms(prefill_run_ns):9.3f} ms")
+                print(f"prefill.argmax:    {_ns_to_ms(argmax_ns):9.3f} ms")
+                print(f"generated kept:    {kept_new:9d} tok")
                 if stopped_by is not None:
-                    break
+                    print(f"stopped by token:  {stopped_by:9d}")
 
-                tokens_step.copy_from(next_id)
+                if decode_steps_executed > 0:
+                    print(f"decode.run total:  {_ns_to_ms(decode_total_run_ns):9.3f} ms  ({decode_steps_executed} steps)")
+                    print(f"decode.argmax tot: {_ns_to_ms(decode_total_argmax_ns):9.3f} ms")
+                    print(f"decode throughput: {decode_tps:9.2f} tok/s (session.run only)")
+                    print(f"decode e2e:        {decode_e2e_tps:9.2f} tok/s (run + token read)")
+                print(f"total wall:        {_ns_to_ms(t_all_ns):9.3f} ms")
 
-                t0_step_run_ns = time.perf_counter_ns()
-                model.run()
-                decode_steps_executed += 1
-                decode_total_run_ns += time.perf_counter_ns() - t0_step_run_ns
-
-                t0_step_argmax_ns = time.perf_counter_ns()
-                next_id = sampler(model)
-                decode_total_argmax_ns += time.perf_counter_ns() - t0_step_argmax_ns
-
-                if tokenizer is not None and (next_id in stop_tokens):
-                    stopped_by = next_id
-                    break
-
-                generated.append(next_id)
-
-            if tokenizer is not None:
-                print(f"generated_text={_decode_ids(tokenizer, generated)!r}")
-            else:
-                print(f"generated_ids={generated}")
-
-            if args.timing or args.timing_json:
-                t_all_ns = time.perf_counter_ns() - t0_all_ns
-                prefill_new: int = 1
-                decode_new: int = int(decode_steps_executed)
-                total_new: int = int(prefill_new + decode_new)
-                kept_new: int = int(len(generated))
-
-                decode_tps = 0.0
-                if decode_steps_executed > 0 and decode_total_run_ns > 0:
-                    decode_tps = decode_steps_executed / (float(decode_total_run_ns) / 1.0e9)
-
-                # `model.run()` submits without waiting, so on a device backend the
-                # token is not ready when it returns — reading it is where the GPU
-                # wait lands. Tokens/s therefore has to count run + read, or it
-                # reports the rate at which steps are ISSUED, not tokens produced.
-                decode_e2e_ns = decode_total_run_ns + decode_total_argmax_ns
-                decode_e2e_tps = 0.0
-                if decode_steps_executed > 0 and decode_e2e_ns > 0:
-                    decode_e2e_tps = decode_steps_executed / (float(decode_e2e_ns) / 1.0e9)
-
-                if args.timing:
-                    print("\n--- timing ---")
-                    print(f"tokenize:          {_ns_to_ms(tok_ns):9.3f} ms  (prompt_tokens={s0})")
-                    print(f"prefill.run:       {_ns_to_ms(prefill_run_ns):9.3f} ms")
-                    print(f"prefill.argmax:    {_ns_to_ms(argmax_ns):9.3f} ms")
-                    print(f"generated kept:    {kept_new:9d} tok")
-                    if stopped_by is not None:
-                        print(f"stopped by token:  {stopped_by:9d}")
-
-                    if decode_steps_executed > 0:
-                        print(f"decode.run total:  {_ns_to_ms(decode_total_run_ns):9.3f} ms  ({decode_steps_executed} steps)")
-                        print(f"decode.argmax tot: {_ns_to_ms(decode_total_argmax_ns):9.3f} ms")
-                        print(f"decode throughput: {decode_tps:9.2f} tok/s (model.run only)")
-                        print(f"decode e2e:        {decode_e2e_tps:9.2f} tok/s (run + token read)")
-                    print(f"total wall:        {_ns_to_ms(t_all_ns):9.3f} ms")
-
-                if args.timing_json:
-                    timing_record = {
-                        "schema": "aion.model_timing.v1",
-                        "model": str(model_path),
-                        "device": device_str,
-                        "prompt_tokens": s0,
-                        "generated_tokens": kept_new,
-                        "decode_steps": decode_steps_executed,
-                        "tokenize_ns": tok_ns,
-                        "prefill_run_ns": prefill_run_ns,
-                        "prefill_argmax_ns": argmax_ns,
-                        "decode_run_ns": decode_total_run_ns,
-                        "decode_argmax_ns": decode_total_argmax_ns,
-                        "decode_tokens_per_second": decode_tps,
-                        "decode_e2e_tokens_per_second": decode_e2e_tps,
-                        "total_wall_ns": t_all_ns,
-                        "instrumentation": [
-                            name
-                            for name in ("AION_PROFILE",)
-                            if os.environ.get(name)
-                        ],
-                    }
-                    print(f"[aion-perf-json] {json.dumps(timing_record, separators=(',', ':'))}")
-        finally:
-            # Close tensors (best-effort).
-            for t in [tokens_prefill, tokens_step, *modality_tensors.values()]:
-                try:
-                    t.close()
-                except Exception:
-                    pass
+            if args.timing_json:
+                timing_record = {
+                    "schema": "aion.model_timing.v1",
+                    "model": str(model_path),
+                    "device": device_str,
+                    "prompt_tokens": s0,
+                    "generated_tokens": kept_new,
+                    "decode_steps": decode_steps_executed,
+                    "tokenize_ns": tok_ns,
+                    "prefill_run_ns": prefill_run_ns,
+                    "prefill_argmax_ns": argmax_ns,
+                    "decode_run_ns": decode_total_run_ns,
+                    "decode_argmax_ns": decode_total_argmax_ns,
+                    "decode_tokens_per_second": decode_tps,
+                    "decode_e2e_tokens_per_second": decode_e2e_tps,
+                    "total_wall_ns": t_all_ns,
+                    "instrumentation": [
+                        name
+                        for name in ("AION_PROFILE",)
+                        if os.environ.get(name)
+                    ],
+                }
+                print(f"[aion-perf-json] {json.dumps(timing_record, separators=(',', ':'))}")
 
 
 if __name__ == "__main__":

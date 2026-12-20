@@ -60,7 +60,7 @@ pub const Diagnostic = struct {
         if (self.phase != .none) return;
         self.phase = .validation;
         self.code = m.code;
-        self.operation = "bind_input";
+        self.operation = "input";
         self.output = std.math.maxInt(u32);
         self.message_len = 0;
         self.appendDetail("validation: input \"{s}\": {s}; expected dtype={s} rank={d}", .{ m.name, m.code, m.want_dtype, m.want_rank });
@@ -79,10 +79,27 @@ pub const Diagnostic = struct {
         if (self.phase != .none) return;
         self.phase = .validation;
         self.code = "UnknownInput";
-        self.operation = "bind_input";
+        self.operation = "input";
         self.output = std.math.maxInt(u32);
         self.message_len = 0;
         self.appendDetail("validation: no input named \"{s}\"", .{name});
+    }
+
+    /// A package that breaks a rule of the format an author can break: a role or a
+    /// state output declared wrongly. Recorded at export and at load alike.
+    pub fn recordPackage(self: *Diagnostic, code: []const u8, comptime fmt: []const u8, args: anytype) void {
+        self.recordRule("package", code, fmt, args);
+    }
+
+    /// A rule of `operation` the caller broke, said in `fmt`.
+    pub fn recordRule(self: *Diagnostic, operation: []const u8, code: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (self.phase != .none) return;
+        self.phase = .validation;
+        self.code = code;
+        self.operation = operation;
+        self.output = std.math.maxInt(u32);
+        self.message_len = 0;
+        self.appendDetail("validation: " ++ fmt, args);
     }
 
     /// Append context to whatever was just recorded. Truncation is silent: a

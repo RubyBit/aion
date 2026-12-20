@@ -4,6 +4,7 @@ export and driven by the runtime's auto-init / io-alias write-back."""
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import aion
 from aion import Builder
@@ -28,15 +29,16 @@ def test_state_role_and_alias_roundtrip(tmp_path):
     assert path.exists() and path.stat().st_size > 0
 
     model = aion.load_model(str(path), thread_count=1)
+    session = model.session()
     # Zero-init state, then io-alias write-back must accumulate across runs.
-    r1 = model.run({}, outputs=["next_state"])["next_state"]
-    r2 = model.run({}, outputs=["next_state"])["next_state"]
-    r3 = model.run({}, outputs=["next_state"])["next_state"]
+    r1 = session.run({}, outputs=["next_state"])["next_state"]
+    r2 = session.run({}, outputs=["next_state"])["next_state"]
+    r3 = session.run({}, outputs=["next_state"])["next_state"]
     assert np.allclose(r1, 1.0) and np.allclose(r2, 2.0) and np.allclose(r3, 3.0)
 
     # reset_state returns the aliased state to its zero-init value.
-    model.reset_state()
-    r4 = model.run({}, outputs=["next_state"])["next_state"]
+    session.reset_state()
+    r4 = session.run({}, outputs=["next_state"])["next_state"]
     assert np.allclose(r4, 1.0)
 
 
@@ -46,3 +48,32 @@ def test_state_output_flagged_as_state(tmp_path):
     model = aion.load_model(str(path), thread_count=1)
     assert model.output_names() == ["next_state"]
     assert model.output_is_state(0) is True
+
+
+def test_set_state_seeds_the_next_run_and_is_never_a_run_input(tmp_path):
+    path = tmp_path / "counter3.aion"
+    _build_counter(path)
+    model = aion.load_model(str(path), thread_count=1)
+    a, b = model.session(), model.session()
+
+    # Seed a, run it twice; b shares the model but none of its state.
+    seed = np.full((1, 4), 10.0, np.float32)
+    a.set_state("state", seed)
+    seed[:] = 0.0  # copied in: the caller's array is free again
+    a.run(outputs=())
+    out = a.run(outputs=["next_state"])["next_state"]
+    assert np.allclose(out, 12.0)
+    assert np.allclose(b.run(outputs=["next_state"])["next_state"], 1.0)
+
+    # Carry a's state over to b: a state output is a valid starting value.
+    b.set_state("state", out)
+    assert np.allclose(b.run(outputs=["next_state"])["next_state"], 13.0)
+
+    # reset_state drops a value set and not yet run from.
+    a.set_state("state", np.full((1, 4), 5.0, np.float32))
+    a.reset_state()
+    assert np.allclose(a.run(outputs=["next_state"])["next_state"], 1.0)
+
+    with pytest.raises(aion.AionError) as info:
+        a.run({"state": np.zeros((1, 4), np.float32)})
+    assert info.value.diagnostic is not None and info.value.diagnostic.code == "StateInput"

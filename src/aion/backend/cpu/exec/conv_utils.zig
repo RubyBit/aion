@@ -35,6 +35,8 @@ pub const ConvExecCtx = struct {
 
     /// Packed weights for this backend, reused across runs of the same model.
     cache: *ConvCache,
+    /// The running lane's buffers.
+    scratch: *ConvScratch,
 };
 
 pub const PackedWeightKey = struct {
@@ -113,15 +115,11 @@ pub fn addBiasRowsF32(
 /// allocator hands back fresh pages every time, and the kernel zero-fills them:
 /// on VGG-19 that was tens of megabytes of page faults per inference, more than
 /// the arithmetic they feed.
+/// A model's packed conv weights, shared by its concurrent runs (hence the lock).
 pub const ConvCache = struct {
     mutex: std.Io.Mutex = .init,
     map: std.AutoHashMapUnmanaged(PackedWeightKey, PackedWeightEntry) = .empty,
     allocator: std.mem.Allocator,
-    buffers: [std.enums.values(Scratch).len][]align(64) f32 = @splat(&.{}),
-
-    /// One reusable buffer per role. A step acquires each at most once, before
-    /// any worker starts, so these need no lock of their own.
-    pub const Scratch = enum { image };
 
     pub fn init(allocator: std.mem.Allocator) ConvCache {
         return .{ .allocator = allocator };
@@ -131,15 +129,28 @@ pub const ConvCache = struct {
         var it = self.map.valueIterator();
         while (it.next()) |entry| self.allocator.free(entry.blocks);
         self.map.deinit(self.allocator);
-        for (self.buffers) |b| self.allocator.free(b);
+    }
+};
+
+/// Conv's reusable buffers, one per role, owned by a CPU lane: one run uses a lane
+/// at a time, and a step takes each buffer at most once before any worker starts,
+/// so they need no lock.
+pub const ConvScratch = struct {
+    buffers: [std.enums.values(Role).len][]align(64) f32 = @splat(&.{}),
+
+    pub const Role = enum { image };
+
+    pub fn deinit(self: *ConvScratch, allocator: std.mem.Allocator) void {
+        for (self.buffers) |b| allocator.free(b);
+        self.* = undefined;
     }
 
-    /// Grows only; every conv in a model reuses the widest it has seen.
-    pub fn scratch(self: *ConvCache, which: Scratch, n: usize) ![]align(64) f32 {
-        const slot = &self.buffers[@intFromEnum(which)];
+    /// Grows only; every conv on the lane reuses the widest it has seen.
+    pub fn get(self: *ConvScratch, allocator: std.mem.Allocator, which: Role, n: usize) ![]align(64) f32 {
+        const slot = &self.buffers[@backingInt(which)];
         if (slot.len < n) {
-            self.allocator.free(slot.*);
-            slot.* = try self.allocator.alignedAlloc(f32, .@"64", n);
+            allocator.free(slot.*);
+            slot.* = try allocator.alignedAlloc(f32, .@"64", n);
         }
         return slot.*[0..n];
     }

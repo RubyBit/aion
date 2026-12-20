@@ -9,11 +9,10 @@ const types_mod = @import("types.zig");
 /// Why this exists:
 /// - `graph/program.compileGraph` bakes concrete `TensorId`s into every step.
 ///   (External graph values are bound to a specific tensor id at compile-time.)
-/// - `LoadedModel` caches compiled programs keyed mostly by *shapes* and
-///   *symbol values*.
-/// - If the user later binds a *different* tensor id with the same layout
-///   (dtype/shape), we can avoid recompilation by rewriting those ids
-///   in-place.
+/// - `Model` caches compiled plans keyed by *shapes* and *symbol values*.
+/// - When the caller swaps a weight for a *different* tensor with the same
+///   layout (dtype/shape, `Model.retargetInitializerByValue`), rewriting the
+///   ids in place avoids recompiling every plan.
 ///
 /// This is an optimization / flexibility feature. Correctness does NOT depend
 /// on it if callers are willing to rebuild cache entries or copy into the

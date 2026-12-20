@@ -38,8 +38,9 @@ def test_mlp_compile_matches_numpy(ctx):
     assert len(list(mlp.parameters())) == 2
 
     model = aion.compile(mlp, aion.spec((None, 4)), ctx=ctx)
+    session = model.session()
     x = np.random.RandomState(2).randn(5, 4).astype(np.float32)
-    got = model.run({"x": x})["output0"]
+    got = session.run({"x": x})["output0"]
     ref = np.maximum(x @ w1.T, 0.0) @ w2.T
     assert np.allclose(got, ref, atol=1e-4)
 
@@ -55,8 +56,9 @@ def test_input_named_from_forward_param(ctx):
             return self.fc(tokens)
 
     model = aion.compile(Net(), aion.spec((1, 4)), ctx=ctx)
+    session = model.session()
     assert model.input_names() == ["tokens"]
-    got = model.run({"tokens": np.ones((1, 4), np.float32)})["output0"]
+    got = session.run({"tokens": np.ones((1, 4), np.float32)})["output0"]
     assert np.allclose(got, np.ones((1, 4)), atol=1e-6)
 
 
@@ -83,10 +85,11 @@ def test_multi_input_and_dict_outputs(ctx):
             return {"sum": a + b, "prod": a * b}
 
     model = aion.compile(Net(), aion.spec((2, 3)), aion.spec((2, 3)), ctx=ctx)
+    session = model.session()
     assert model.input_names() == ["a", "b"]
     av = np.full((2, 3), 2.0, np.float32)
     bv = np.full((2, 3), 3.0, np.float32)
-    out = model.run({"a": av, "b": bv})
+    out = session.run({"a": av, "b": bv})
     assert np.allclose(out["sum"], 5.0) and np.allclose(out["prod"], 6.0)
 
 
@@ -101,9 +104,10 @@ def test_dynamic_axis_serves_many_sizes(ctx):
             return self.fc(x)
 
     model = aion.compile(Net(), aion.spec((None, 4)), ctx=ctx)
+    session = model.session()
     for m in (1, 5, 2):
         xv = ((np.arange(m * 4, dtype=np.float32) % 7) - 3).reshape(m, 4)
-        got = model.run({"x": xv})["output0"]
+        got = session.run({"x": xv})["output0"]
         assert got.shape == (m, 3)
         assert np.allclose(got, xv @ w.T, atol=1e-4)
 
@@ -120,10 +124,12 @@ def test_recompile_same_module_rebinds(ctx):
 
     net = Net()
     m1 = aion.compile(net, aion.spec((1, 4)), ctx=ctx)
+    s1 = m1.session()
     m2 = aion.compile(net, aion.spec((1, 4)), ctx=ctx)
+    s2 = m2.session()
     xv = np.ones((1, 4), np.float32)
-    assert np.allclose(m1.run({"x": xv})["output0"], xv * 2.0, atol=1e-6)
-    assert np.allclose(m2.run({"x": xv})["output0"], xv * 2.0, atol=1e-6)
+    assert np.allclose(s1.run({"x": xv})["output0"], xv * 2.0, atol=1e-6)
+    assert np.allclose(s2.run({"x": xv})["output0"], xv * 2.0, atol=1e-6)
 
 
 def test_export_reload(ctx, tmp_path):
@@ -141,8 +147,9 @@ def test_export_reload(ctx, tmp_path):
     assert path.exists() and path.stat().st_size > 0
 
     model = aion.load_model(str(path), thread_count=1)
+    session = model.session()
     xv = np.array([[1.0, 2.0, 3.0, 4.0]], np.float32)
-    assert np.allclose(model.run({"x": xv})["output0"], xv * 3.0, atol=1e-6)
+    assert np.allclose(session.run({"x": xv})["output0"], xv * 3.0, atol=1e-6)
 
 
 def test_nn_layer_works_against_a_bare_builder():

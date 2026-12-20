@@ -92,7 +92,8 @@ typedef struct DLManagedTensorVersioned {
 
 typedef struct AionContext AionContext;
 typedef struct AionTensor AionTensor;
-typedef struct AionLoadedModel AionLoadedModel;
+typedef struct AionModel AionModel;
+typedef struct AionSession AionSession;
 
 typedef enum AionStatus {
     AION_OK = 0,
@@ -152,17 +153,14 @@ typedef struct AionDiagnostic {
     const char* operation;
     size_t operation_len;
 } AionDiagnostic;
-AionStatus aion_context_last_diagnostic(const AionContext* ctx, AionDiagnostic* out);
+AionStatus aion_last_diagnostic(AionDiagnostic* out);
 
-AionStatus aion_context_last_error_message(
-    const AionContext* ctx,
-    char* buf,
-    size_t cap,
-    size_t* out_len);
+AionStatus aion_last_error_message(char* buf, size_t cap, size_t* out_len);
 
-AionStatus aion_context_create_cpu(size_t thread_count, AionContext** out_ctx);
+AionStatus aion_context_create_cpu(size_t thread_count, size_t lanes, AionContext** out_ctx);
 AionStatus aion_context_create(
     size_t thread_count,
+    size_t lanes,
     const AionGpuOptions* gpus,
     size_t gpu_count,
     AionContext** out_ctx);
@@ -190,26 +188,14 @@ typedef struct AionGpuAdapterInfo {
 
 AionStatus aion_gpu_adapters(AionGpuAdapterInfo* out, size_t cap, size_t* out_count);
 
-AionStatus aion_tensor_create(
-    AionContext* ctx,
-    AionDType dtype,
-    size_t rank,
-    const size_t* shape,
-    AionTensor** out_tensor);
-
 void aion_tensor_destroy(AionTensor* t);
 
-AionStatus aion_tensor_to(AionTensor* t, AionDeviceKind kind, uint32_t index);
-AionStatus aion_tensor_device(const AionTensor* t, AionDeviceKind* out_kind, uint32_t* out_index);
 
 AionDType aion_tensor_dtype(const AionTensor* t);
 size_t aion_tensor_rank(const AionTensor* t);
 AionStatus aion_tensor_shape(const AionTensor* t, size_t* out_dims, size_t out_rank);
 
 AionStatus aion_tensor_read(const AionTensor* t, const DLTensor* dst);
-AionStatus aion_tensor_write(AionTensor* t, const DLTensor* src);
-AionStatus aion_tensor_zero(AionTensor* t);
-AionStatus aion_tensor_from_dlpack(AionContext* ctx, DLManagedTensorVersioned* src, const AionDType* dtype, AionTensor** out_tensor);
 AionStatus aion_tensor_to_dlpack(const AionTensor* t, DLManagedTensorVersioned** out);
 
 typedef struct AionLoadModelOptions {
@@ -227,29 +213,35 @@ typedef struct AionLoadModelOptions {
     uint64_t plan_cache_budget_bytes;
 } AionLoadModelOptions;
 
-AionStatus aion_loaded_model_load_path(AionContext* ctx, const char* path, const AionLoadModelOptions* opts, AionLoadedModel** out_model);
-AionStatus aion_loaded_model_load_path_absolute(AionContext* ctx, const char* absolute_path, const AionLoadModelOptions* opts, AionLoadedModel** out_model);
-void aion_loaded_model_destroy(AionLoadedModel* m);
+AionStatus aion_model_load_path(AionContext* ctx, const char* path, const AionLoadModelOptions* opts, AionModel** out_model);
+AionStatus aion_model_load_path_absolute(AionContext* ctx, const char* absolute_path, const AionLoadModelOptions* opts, AionModel** out_model);
+void aion_model_destroy(AionModel* m);
 
-size_t aion_loaded_model_input_count(const AionLoadedModel* m);
-size_t aion_loaded_model_output_count(const AionLoadedModel* m);
+size_t aion_model_input_count(const AionModel* m);
+size_t aion_model_output_count(const AionModel* m);
 
-AionStatus aion_loaded_model_input_name(const AionLoadedModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
-AionStatus aion_loaded_model_output_name(const AionLoadedModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
+AionStatus aion_model_input_name(const AionModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
+AionStatus aion_model_output_name(const AionModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
 
-AionStatus aion_loaded_model_input_dtype(const AionLoadedModel* m, size_t index, AionDType* out_dtype);
-AionStatus aion_loaded_model_input_rank(const AionLoadedModel* m, size_t index, size_t* out_rank);
-AionStatus aion_loaded_model_output_dtype(const AionLoadedModel* m, size_t index, AionDType* out_dtype);
-AionStatus aion_loaded_model_output_rank(const AionLoadedModel* m, size_t index, size_t* out_rank);
+AionStatus aion_model_input_dtype(const AionModel* m, size_t index, AionDType* out_dtype);
+AionStatus aion_model_input_rank(const AionModel* m, size_t index, size_t* out_rank);
+AionStatus aion_model_output_dtype(const AionModel* m, size_t index, AionDType* out_dtype);
+AionStatus aion_model_output_rank(const AionModel* m, size_t index, size_t* out_rank);
+AionStatus aion_model_output_is_state(const AionModel* m, size_t index, uint8_t* out_is_state);
 
-AionStatus aion_loaded_model_bind_input(AionLoadedModel* m, const char* name, const AionTensor* tensor);
-AionStatus aion_loaded_model_run(AionLoadedModel* m);
-AionStatus aion_loaded_model_reset_state(AionLoadedModel* m);
-AionStatus aion_loaded_model_set_state_input_policy(AionLoadedModel* m, const char* name, uint32_t kind, uint64_t initial_capacity_tokens, uint64_t growth_numerator, uint64_t growth_denominator, uint64_t max_capacity_tokens, uint64_t retained_history_tokens);
-AionStatus aion_loaded_model_output_tensor(AionLoadedModel* m, const char* name, AionTensor** out_tensor);
-AionStatus aion_loaded_model_position(const AionLoadedModel* m, uint64_t* out_tokens);
-AionStatus aion_loaded_model_set_position(AionLoadedModel* m, uint64_t tokens);
-AionStatus aion_loaded_model_output_is_state(const AionLoadedModel* m, size_t index, uint8_t* out_is_state);
+AionStatus aion_session_create(AionModel* m, AionSession** out_session);
+void aion_session_destroy(AionSession* s);
+typedef struct AionInput {
+  const char* name;
+  DLTensor view;
+} AionInput;
+AionStatus aion_session_run(AionSession* s, const AionInput* inputs, size_t input_count);
+AionStatus aion_session_set_state(AionSession* s, const char* name, const DLTensor* value);
+AionStatus aion_session_reset_state(AionSession* s);
+AionStatus aion_session_set_state_input_policy(AionSession* s, const char* name, uint32_t kind, uint64_t initial_capacity_tokens, uint64_t growth_numerator, uint64_t growth_denominator, uint64_t max_capacity_tokens, uint64_t retained_history_tokens);
+AionStatus aion_session_output_tensor(AionSession* s, const char* name, AionTensor** out_tensor);
+AionStatus aion_session_position(const AionSession* s, uint64_t* out_tokens);
+AionStatus aion_session_set_position(AionSession* s, uint64_t tokens);
 
 /* Model authoring (Builder -> compile / export). */
 
@@ -340,7 +332,7 @@ typedef struct AionAttentionWindow {
 
 typedef union AionOpAttr {
     struct { size_t kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w, pad_top, pad_bottom, pad_left, pad_right; uint32_t ceil_mode; } maxpool2d;
-    struct { float alpha; float beta; } matmul;
+    struct { float alpha; } matmul;
     struct { AionBinaryOp op; } elemwise;
     struct { AionUnaryOp op; } unary;
     struct { int32_t axis; } softmax;
@@ -379,18 +371,9 @@ AionStatus aion_builder_create(AionContext* ctx, AionBuilder** out_builder);
 void aion_builder_destroy(AionBuilder* b);
 
 AionStatus aion_builder_input(AionBuilder* b, AionDType dtype, size_t rank, const size_t* shape, AionValueId* out_value);
-AionStatus aion_builder_param(AionBuilder* b, const AionTensor* tensor, AionValueId* out_value);
 AionStatus aion_builder_name(AionBuilder* b, AionValueId value, const char* name);
-typedef struct AionParamOptions {
-    AionDType quantize_to;
-} AionParamOptions;
-typedef struct AionWeight {
-    const AionTensor* tensor;
-    DLManagedTensorVersioned* view;
-} AionWeight;
-AionStatus aion_builder_param_named(AionBuilder* b, const AionWeight* weight, const char* name, const AionParamOptions* opts, AionValueId* out_value);
+AionStatus aion_builder_param(AionBuilder* b, DLManagedTensorVersioned* view, const AionDType* dtype, const char* name, AionValueId* out_value);
 AionStatus aion_builder_begin_scope(AionBuilder* b, const char* name, size_t* out_depth);
-AionStatus aion_builder_begin_auto_scope(AionBuilder* b, const char* base, size_t* out_depth, char* buf, size_t cap, size_t* out_len);
 AionStatus aion_builder_end_scope(AionBuilder* b, size_t depth);
 AionStatus aion_builder_scope_path(const AionBuilder* b, char* buf, size_t cap, size_t* out_len);
 AionStatus aion_builder_constant(AionBuilder* b, float value, AionValueId* out_value);
@@ -421,9 +404,7 @@ AionStatus aion_builder_add_input_role(AionBuilder* b, AionValueId value, AionIn
 AionStatus aion_builder_add_dim_symbol(AionBuilder* b, AionValueId value, size_t axis, const char* name);
 AionStatus aion_builder_add_metadata(AionBuilder* b, const char* key, const char* value);
 
-AionStatus aion_builder_compile(AionBuilder* b, AionDeviceKind device_kind, uint32_t device_index, AionLoadedModel** out_model);
+AionStatus aion_builder_compile(AionBuilder* b, AionDeviceKind device_kind, uint32_t device_index, AionModel** out_model);
 AionStatus aion_builder_export_path(AionBuilder* b, const char* path);
 AionStatus aion_builder_export_path_absolute(AionBuilder* b, const char* path);
 
-AionStatus aion_tensor_quantize(AionContext* ctx, AionDType dtype, size_t quant_axis, const DLTensor* src, AionTensor** out_tensor);
-AionStatus aion_tensor_create_quant(AionContext* ctx, AionDType dtype, size_t rank, const size_t* shape, size_t quant_axis, const uint8_t* packed, size_t packed_len, AionTensor** out_tensor);

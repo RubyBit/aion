@@ -56,16 +56,15 @@ pub const CacheOptions = struct {
 };
 
 pub const LoadModelOptions = struct {
-    /// When true (the default), any graph input the caller does not bind before
-    /// `run()` is auto-allocated and zero-initialized, with its shape inferred from
-    /// the symbol bindings contributed by the inputs that *were* bound. Recurrent
-    /// (io-aliased) state inputs additionally carry their contents across runs.
+    /// When true (the default), an input a run is not given is zeros, its shape
+    /// inferred from the symbols the given inputs determine. Recurrent
+    /// (io-aliased) state starts at zeros the same way and carries across runs.
     ///
-    /// When false, `run()` preserves strict binding: any unbound input is an error.
+    /// When false, an input a run is not given is an error.
     ///
-    /// Note: auto-init seeds zeros. Inputs that need a non-zero initial value
-    /// (e.g. a "still active" flag or a blank token id) must still be bound
-    /// explicitly by the caller.
+    /// Note: auto-init seeds zeros. An input that needs another value (a "still
+    /// active" flag) is given to the run; a state that starts elsewhere (a blank
+    /// token id) is set with `Session.setState`.
     auto_init_inputs: bool = true,
 
     /// Which device to load/run this model on. Defaults to `.cpu` (byte-identical
@@ -79,7 +78,7 @@ pub const LoadModelOptions = struct {
     /// Auto-feed and advance role-declared position/index inputs
     /// (cache_write_index, cache_visible_end, positions) from the bound
     /// tokens-role input. Ignored when the package declares no such roles.
-    /// A manual `bindInput` on a role input always overrides its auto value.
+    /// A role input a run is given always overrides its auto value.
     auto_positions: bool = true,
 
     /// Maximum physical bytes retained by exact-shape compiled

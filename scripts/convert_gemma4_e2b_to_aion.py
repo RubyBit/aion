@@ -415,11 +415,14 @@ def _audio_position_table(towers: _TowerWeights, layer: int) -> np.ndarray:
 
 
 def _audio_ffn(b: Builder, towers: _TowerWeights, x: TensorRef, prefix: str) -> TensorRef:
+    # Each layer has two of these blocks, so each takes its own scope
+    # (`feed_forward1`, `feed_forward2`): their weights share every other name.
     residual = x
-    x = _rms(towers.get(f"{prefix}.pre_layer_norm.weight"), "pre_layer_norm")(x)
-    x = nn.Linear(_linear_weight(towers, f"{prefix}.ffw_layer_1"), dtype=aion.q8_0, name="linear_1")(x).silu()
-    x = nn.Linear(_linear_weight(towers, f"{prefix}.ffw_layer_2"), dtype=aion.q8_0, name="linear_2")(x)
-    x = _scaled(b, _rms(towers.get(f"{prefix}.post_layer_norm.weight"), "post_layer_norm")(x), 0.5)
+    with b.scope(prefix.rsplit(".", 1)[1]):
+        x = _rms(towers.get(f"{prefix}.pre_layer_norm.weight"), "pre_layer_norm")(x)
+        x = nn.Linear(_linear_weight(towers, f"{prefix}.ffw_layer_1"), dtype=aion.q8_0, name="linear_1")(x).silu()
+        x = nn.Linear(_linear_weight(towers, f"{prefix}.ffw_layer_2"), dtype=aion.q8_0, name="linear_2")(x)
+        x = _scaled(b, _rms(towers.get(f"{prefix}.post_layer_norm.weight"), "post_layer_norm")(x), 0.5)
     return residual + x
 
 
@@ -458,10 +461,10 @@ def _emit_audio_tower(
                 _linear_weight(towers, f"{p}.self_attn.v_proj"),
                 _linear_weight(towers, f"{p}.self_attn.post"),
                 _audio_position_table(towers, layer), zero_bias, zero_bias,
-                scale=1.0, mask=attention_mask, window=AUDIO_WINDOW,
+                scale=1.0, window=AUDIO_WINDOW,
                 relative_zero_index=12, attn_logits_soft_cap=50.0,
                 dtype=aion.q8_0, name="self_attn",
-            )(_rms(towers.get(f"{p}.norm_pre_attn.weight"), "norm_pre_attn")(x))
+            )(_rms(towers.get(f"{p}.norm_pre_attn.weight"), "norm_pre_attn")(x), mask=attention_mask)
             if layer == 0:
                 _dbg(b, h, "aud.l0.attn")
             x = residual + _rms(towers.get(f"{p}.norm_post_attn.weight"), "norm_post_attn")(h)
@@ -520,7 +523,10 @@ def _last_index(b: Builder, tokens: TensorRef, x: TensorRef) -> TensorRef:
 def _token_embedding(b: Builder, shared: _SharedWeights, tokens: TensorRef) -> Tuple[TensorRef, TensorRef]:
     """The scaled token embedding, and the bound table the tied output head reuses."""
     embed = nn.Embedding(shared.embed_tokens, dtype=aion.q8_0, name="embed_tokens")
-    return _scaled(b, embed(tokens), math.sqrt(EMBED_DIM)), embed.weight_value(b)
+    looked_up = embed(tokens)
+    table = embed.weight.binding(b)
+    assert table is not None  # bound by the lookup above
+    return _scaled(b, looked_up, math.sqrt(EMBED_DIM)), table
 
 
 def _per_layer_inputs(b: Builder, shared: _SharedWeights, tokens: TensorRef, x: TensorRef) -> TensorRef:

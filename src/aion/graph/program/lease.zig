@@ -26,14 +26,17 @@ const Program = executable.ExecutableProgram;
 /// which is sound only while every program reads the fused weight instead. A program that
 /// reads the source directly gets it unfolded here, before placement — so a pass that
 /// declines a group at one shape costs a copy rather than a program that cannot run.
+///
+/// Only `mgr`'s own tensors are claimed: the weights, when `mgr` is the root of a
+/// layered store. A session's or a frame's tensors live and die with their store.
 pub fn acquire(mgr: *StorageManager, prog: *const Program) StorageError!void {
-    for (prog.tensor_placements) |entry| try mgr.unfoldTensor(entry.id);
-    for (prog.tensor_placements) |entry| mgr.retainTensor(entry.id);
+    for (prog.tensor_placements) |entry| if (mgr.ownsId(entry.id)) try mgr.unfoldTensor(entry.id);
+    for (prog.tensor_placements) |entry| if (mgr.ownsId(entry.id)) mgr.retainTensor(entry.id);
     mgr.collectDerived();
 }
 
 /// Give up the claim. Anything that was only being kept alive for this program goes.
 pub fn release(mgr: *StorageManager, prog: *const Program) void {
-    for (prog.tensor_placements) |entry| mgr.releaseTensor(entry.id);
+    for (prog.tensor_placements) |entry| if (mgr.ownsId(entry.id)) mgr.releaseTensor(entry.id);
     mgr.collectDerived();
 }

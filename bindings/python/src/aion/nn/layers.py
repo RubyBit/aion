@@ -1,22 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Layer catalog, mirroring `src/aion/api/nn`.
 
-Weight layouts are Aion's, not any framework's: dense weights are matmul-B
-ordered (`[in, out]`), conv1d is `[k, c_in/groups, c_out]` (NLC), conv2d is
-`[k_h, k_w, c_in/groups, c_out]` (NHWC). Converting a foreign checkpoint into
-that order is the converter's job.
+Weight layouts: `Linear` is `[out, in]` (torch's and GGUF's), conv1d is
+`[k, c_in/groups, c_out]` (NLC), conv2d is `[k_h, k_w, c_in/groups, c_out]`
+(NHWC). Converting a foreign checkpoint's convolutions into that order is the
+converter's job.
+
+A weight argument is data or a `Parameter`. A `Parameter` is a weight's
+identity, so passing one layer's `Parameter` to another ties them: one weight.
 """
 from __future__ import annotations
 
 from typing import Optional, Sequence, TypedDict
 
-from ..builder import TensorRef, WeightData
+from ..builder import TensorRef
 from ..dtype import float32
 from ..types import DTypeLike
-from .module import Module, Parameter, builder_of
+from .module import Module, WeightArg, as_parameter, builder_of, shape_of
 
-# `matmul` aligns operand ranks itself, so a plain `[in, out]` weight works
-# against a `[batch, seq, in]` activation with no reshape here.
+# `matmul` aligns operand ranks itself, so a 2-D weight works against a
+# `[batch, seq, in]` activation with no reshape here.
 
 
 class Conv1DOpts(TypedDict):
@@ -63,25 +66,23 @@ class Linear(Module):
 
     def __init__(
         self,
-        weight: WeightData,
-        bias: Optional[WeightData] = None,
+        weight: WeightArg,
+        bias: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
         dtype: DTypeLike = float32,
         alpha: float = 1.0,
-        beta: float = 0.0,
     ) -> None:
         self._layer_name = name
-        self.weight = Parameter(weight, dtype=dtype)
-        self.bias = Parameter(bias, dtype=float32) if bias is not None else None
+        self.weight = as_parameter(weight, dtype=dtype)
+        self.bias = as_parameter(bias, dtype=float32) if bias is not None else None
         self.alpha = float(alpha)
-        self.beta = float(beta)
 
     def forward(self, x: TensorRef) -> TensorRef:
         b = builder_of(x)
         with self._scoped(b):
             w = self.weight.value(b, "weight")
-            y = b.matmul(x, w.T, self.alpha, self.beta)
+            y = b.matmul(x, w.T, self.alpha)
             if self.bias is not None:
                 y = b.add(y, self.bias.value(b, "bias"))
             return y
@@ -90,23 +91,20 @@ class Linear(Module):
 class Embedding(Module):
     """Row lookup into a `[vocab, dim]` table.
 
-    `weight_value` hands the bound table back so a tied output head can reuse it:
-    `x @ table.T`, the table being `[vocab, dim]` like any `Linear` weight.
+    A tied output head reads the same table: `nn.Linear(embed.weight)`, or, once
+    the embedding ran, `embed.weight.binding(b)`, the table being `[vocab, dim]`
+    like any `Linear` weight.
     """
 
     def __init__(
         self,
-        table: WeightData,
+        table: WeightArg,
         *,
         name: Optional[str] = None,
         dtype: DTypeLike = float32,
     ) -> None:
         self._layer_name = name
-        self.weight = Parameter(table, dtype=dtype)
-
-    def weight_value(self, b) -> TensorRef:
-        with self._scoped(b):
-            return self.weight.value(b, "weight")
+        self.weight = as_parameter(table, dtype=dtype)
 
     def forward(self, ids: TensorRef) -> TensorRef:
         b = builder_of(ids)
@@ -126,8 +124,8 @@ class _Norm(Module):
 
     def __init__(
         self,
-        gamma: Optional[WeightData] = None,
-        beta: Optional[WeightData] = None,
+        gamma: Optional[WeightArg] = None,
+        beta: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
         eps: Optional[float] = None,
@@ -145,8 +143,8 @@ class _Norm(Module):
             )
         self.normalized_shape = shape
         self.eps = float(eps) if eps is not None else self._default_eps
-        self.weight = Parameter(gamma, dtype=float32) if gamma is not None else None
-        self.bias = Parameter(beta, dtype=float32) if beta is not None else None
+        self.weight = as_parameter(gamma, dtype=float32) if gamma is not None else None
+        self.bias = as_parameter(beta, dtype=float32) if beta is not None else None
 
     @property
     def _width(self) -> int:
@@ -189,8 +187,8 @@ class Conv1D(Module):
 
     def __init__(
         self,
-        weight: WeightData,
-        bias: Optional[WeightData] = None,
+        weight: WeightArg,
+        bias: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
         dtype: DTypeLike = float32,
@@ -202,8 +200,8 @@ class Conv1D(Module):
         groups: int = 1,
     ) -> None:
         self._layer_name = name
-        self.weight = Parameter(weight, dtype=dtype)
-        self.bias = Parameter(bias, dtype=float32) if bias is not None else None
+        self.weight = as_parameter(weight, dtype=dtype)
+        self.bias = as_parameter(bias, dtype=float32) if bias is not None else None
         self.opts: Conv1DOpts = {
             "stride": stride, "dilation": dilation, "pad_left": pad_left,
             "pad_right": pad_right, "pad_mode": pad_mode, "groups": groups,
@@ -237,8 +235,8 @@ class DepthwiseConv1D(Conv1D):
 
     def __init__(
         self,
-        weight: WeightData,
-        bias: Optional[WeightData] = None,
+        weight: WeightArg,
+        bias: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
         dtype: DTypeLike = float32,
@@ -292,8 +290,8 @@ class Conv2D(Module):
 
     def __init__(
         self,
-        weight: WeightData,
-        bias: Optional[WeightData] = None,
+        weight: WeightArg,
+        bias: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
         dtype: DTypeLike = float32,
@@ -309,8 +307,8 @@ class Conv2D(Module):
         groups: int = 1,
     ) -> None:
         self._layer_name = name
-        self.weight = Parameter(weight, dtype=dtype)
-        self.bias = Parameter(bias, dtype=float32) if bias is not None else None
+        self.weight = as_parameter(weight, dtype=dtype)
+        self.bias = as_parameter(bias, dtype=float32) if bias is not None else None
         self.opts: Conv2DOpts = {
             "stride_h": stride_h, "stride_w": stride_w,
             "dilation_h": dilation_h, "dilation_w": dilation_w,
@@ -336,10 +334,10 @@ class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
 
     def __init__(
         self,
-        w_ih: WeightData,
-        w_hh: WeightData,
-        b_ih: Optional[WeightData] = None,
-        b_hh: Optional[WeightData] = None,
+        w_ih: WeightArg,
+        w_hh: WeightArg,
+        b_ih: Optional[WeightArg] = None,
+        b_hh: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
     ) -> None:
@@ -359,10 +357,10 @@ class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
 
         self.input_size = int(ih[0])
         self.hidden_size = hidden
-        self.weight_ih = Parameter(w_ih, dtype=float32)
-        self.weight_hh = Parameter(w_hh, dtype=float32)
-        self.bias_ih = Parameter(b_ih, dtype=float32) if b_ih is not None else None
-        self.bias_hh = Parameter(b_hh, dtype=float32) if b_hh is not None else None
+        self.weight_ih = as_parameter(w_ih, dtype=float32)
+        self.weight_hh = as_parameter(w_hh, dtype=float32)
+        self.bias_ih = as_parameter(b_ih, dtype=float32) if b_ih is not None else None
+        self.bias_hh = as_parameter(b_hh, dtype=float32) if b_hh is not None else None
 
     def forward(self, x: TensorRef, h: TensorRef, c: TensorRef) -> tuple[TensorRef, TensorRef]:
         b = builder_of(x)
@@ -397,7 +395,4 @@ class Activation(Module):
         return builder_of(x).unary(self.kind, x)
 
 
-def _shape_of(data: WeightData) -> tuple[int, ...]:
-    from .._ffi.dlpack import data_shape
-
-    return data_shape(data)
+_shape_of = shape_of

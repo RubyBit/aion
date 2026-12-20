@@ -1,9 +1,11 @@
-# The Rust bindings. `aion-engine-sys` is declared here, at the repository root,
-# because its package carries the Zig sources it builds and Cargo packages only
-# files under the manifest's folder; its code lives in bindings/rust/aion-engine-sys.
+# The Rust bindings: `aion-engine` (bindings/rust/aion-engine), the safe API, on
+# `aion-engine-sys`, the raw one. `aion-engine-sys` is declared here, at the
+# repository root, because its package carries the Zig sources it builds and
+# Cargo packages only files under the manifest's folder; its code lives in
+# bindings/rust/aion-engine-sys.
 
 [workspace]
-members = ["."]
+members = [".", "bindings/rust/aion-engine"]
 resolver = "3"
 
 [package]

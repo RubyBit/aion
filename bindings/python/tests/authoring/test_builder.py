@@ -33,8 +33,9 @@ def test_linear_relu_compile_matches_numpy(ctx):
             return self.fc(x).relu()
 
     model = aion.compile(Net(), aion.spec((1, 4)), ctx=ctx)
+    session = model.session()
     xv = np.array([[2.0, -1.0, 0.5, 3.0]], dtype=np.float32)
-    got = model.run({"x": xv})["output0"]
+    got = session.run({"x": xv})["output0"]
     ref = np.maximum(xv @ w.T, 0.0)
     assert np.allclose(got, ref, atol=1e-5)
 
@@ -46,9 +47,10 @@ def test_operator_overloading(ctx):
     bias = b.param(np.array([[1.0, 2.0, 3.0]], dtype=np.float32))
     y = (x @ w).rename("y")  # bias add via broadcast handled by nn; test @ here
     model = b.compile({"y": y})
+    session = model.session()
 
     xv = np.array([[1.0, 1.0, 1.0]], dtype=np.float32)
-    got = model.run_numpy({"x": xv})["y"]
+    got = session.run({"x": xv})["y"]
     assert np.allclose(got, xv @ (np.eye(3, dtype=np.float32) * 2.0), atol=1e-6)
     _ = bias  # param created & bound; not used in this graph
 
@@ -65,8 +67,9 @@ def test_q8_linear_within_tolerance(ctx):
             return self.fc(x)
 
     model = aion.compile(Net(), aion.spec((1, K)), ctx=ctx)
+    session = model.session()
     xv = ((np.arange(K, dtype=np.float32) % 5) - 2) * 0.1
-    got = model.run({"x": xv.reshape(1, K)})["output0"]
+    got = session.run({"x": xv.reshape(1, K)})["output0"]
     ref = xv.reshape(1, K) @ w.T
     relerr = np.max(np.abs(got - ref)) / (np.max(np.abs(ref)) + 1e-9)
     assert relerr < 0.02  # 8-bit block quantization
@@ -87,8 +90,9 @@ def test_export_reload_roundtrip(ctx, tmp_path):
     assert path.exists() and path.stat().st_size > 0
 
     model = aion.load_model(str(path), thread_count=1)
+    session = model.session()
     xv = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
-    got = model.run({"x": xv})["output0"]
+    got = session.run({"x": xv})["output0"]
     assert np.allclose(got, xv * 3.0, atol=1e-6)
 
 
@@ -101,10 +105,11 @@ def test_symbolic_shape_one_model_many_sizes(ctx):
     w = np.arange(12, dtype=np.float32).reshape(4, 3)
     y = (x @ b.param(w)).rename("y")
     model = b.compile({"y": y})
+    session = model.session()
 
     for m in (2, 5, 1):
         xv = ((np.arange(m * 4, dtype=np.float32) % 7) - 3).reshape(m, 4)
-        got = model.run_numpy({"x": xv})["y"]
+        got = session.run({"x": xv})["y"]
         assert got.shape == (m, 3)
         assert np.allclose(got, xv @ w, atol=1e-4)
 
@@ -116,10 +121,11 @@ def test_shared_symbol_name_constrains_axes(ctx):
     c = b.input((4, 3), dynamic={0: "n"}).rename("c")
     y = (a + c).rename("y")
     model = b.compile({"y": y})
+    session = model.session()
 
     av = np.ones((4, 3), dtype=np.float32)
     cv = np.full((4, 3), 2.0, dtype=np.float32)
-    got = model.run_numpy({"a": av, "c": cv})["y"]
+    got = session.run({"a": av, "c": cv})["y"]
     assert np.allclose(got, av + cv)
 
 
@@ -159,11 +165,9 @@ def test_if_control_flow(ctx):
     out = b.if_(cond, then_region, else_region).rename("out")
 
     model = b.compile({"out": out})
-    model.bind_input("cond", aion.Tensor([1], ctx=ctx, dtype=aion.int32))
-    model.bind_input("then_v", aion.Tensor([42.0], ctx=ctx))
-    model.bind_input("else_v", aion.Tensor([7.0], ctx=ctx))
-    model.run()
-    assert model.output_tensor("out").item() == 42.0
+    session = model.session()
+    session.run({"cond": [1], "then_v": [42.0], "else_v": [7.0]})
+    assert session.output_tensor("out").item() == 42.0
 
 
 def test_loop_control_flow(ctx):
@@ -177,11 +181,10 @@ def test_loop_control_flow(ctx):
     out = b.loop(carried, body, 4).rename("out")
 
     model = b.compile({"out": out})
-    model.bind_input("carried", aion.Tensor([1.0], ctx=ctx))
-    model.bind_input("inc", aion.Tensor([2.0], ctx=ctx))
-    model.run()
+    session = model.session()
+    session.run({"carried": [1.0], "inc": [2.0]})
     # 1 + 2*4 = 9
-    assert abs(model.output_tensor("out").item() - 9.0) < 1e-6
+    assert abs(session.output_tensor("out").item() - 9.0) < 1e-6
 
 
 def test_rmsnorm_forward(ctx):
@@ -196,8 +199,9 @@ def test_rmsnorm_forward(ctx):
             return self.norm(x)
 
     model = aion.compile(Net(), aion.spec((1, D)), ctx=ctx)
+    session = model.session()
     xv = np.linspace(-2.0, 2.0, D, dtype=np.float32).reshape(1, D)
-    got = model.run({"x": xv})["output0"]
+    got = session.run({"x": xv})["output0"]
     rms = np.sqrt(np.mean(xv**2) + 1e-6)
     ref = xv / rms
     assert np.allclose(got, ref, atol=1e-4)

@@ -17,7 +17,7 @@
 // A minimal multilayer-perceptron (MLP) classifier — the nominal Aion use case.
 //
 // This example shows the whole happy path with nothing extra:
-//   1. bind weights into an `nn.Linear` stack,
+//   1. hold the weights in an `nn.Linear` stack,
 //   2. describe the forward pass on a `Builder`,
 //   3. `compile` it into a runnable `Model`,
 //   4. write an input, `run`, and read the output.
@@ -53,9 +53,9 @@ const Names = struct {
 
 /// A 3-layer perceptron: x -> relu(fc1) -> relu(fc2) -> fc_out.
 ///
-/// `bind` registers the parameters on the builder once; `forward` wires the
-/// activations. This is the same bind/forward split the `nn` layers use, so an
-/// MLP composes into a larger model exactly like `nn.Linear` does.
+/// A model is built like a layer: its weights and settings, as a struct of `nn`
+/// layers, and a `forward` that wires them. Nothing is bound until `forward` runs,
+/// so the same value builds into any builder.
 const MLP = struct {
     fc1: nn.Linear,
     fc2: nn.Linear,
@@ -63,16 +63,14 @@ const MLP = struct {
 
     const Self = @This();
 
-    pub fn bind(bld: *Builder, weights: Weights) nn.BindError!Self {
-        // A layer resolves its parameters from a source. The tensors are already in
-        // hand here, so that source is a struct literal; the same layer would load
-        // from a package by passing `pkg.at("fc1")` instead. Naming each layer makes
-        // the exported parameter names readable (`fc1/weight`, `fc1/bias`, ...) and
-        // stable, which is what lets a loaded model find and swap one layer later.
+    /// Naming each layer makes the exported weight names readable (`fc1/weight`,
+    /// `fc1/bias`, ...) and stable, which is what lets a loaded model find and swap
+    /// one layer later.
+    pub fn init(weights: Weights) Self {
         return .{
-            .fc1 = try nn.Linear.bind(bld, .{ .weight = weights.fc1_w, .bias = weights.fc1_b }, .{ .name = "fc1" }),
-            .fc2 = try nn.Linear.bind(bld, .{ .weight = weights.fc2_w, .bias = weights.fc2_b }, .{ .name = "fc2" }),
-            .fc_out = try nn.Linear.bind(bld, .{ .weight = weights.fc_out_w, .bias = weights.fc_out_b }, .{ .name = "fc_out" }),
+            .fc1 = .{ .weight = weights.fc1_w, .bias = weights.fc1_b, .name = "fc1" },
+            .fc2 = .{ .weight = weights.fc2_w, .bias = weights.fc2_b, .name = "fc2" },
+            .fc_out = .{ .weight = weights.fc_out_w, .bias = weights.fc_out_b, .name = "fc_out" },
         };
     }
 
@@ -84,7 +82,7 @@ const MLP = struct {
     }
 };
 
-// Weight tensors, laid out for `y = x @ w + b`:
+// Weight tensors, laid out for `y = x @ wᵀ + b`:
 //   fcN_w: [out, in]   fcN_b: [out]
 const Weights = struct {
     fc1_w: Tensor,
@@ -102,7 +100,7 @@ fn buildModel(ctx: *api.Context, weights: Weights, in_dim: usize) !api.Model {
     // A single public input. Batch is fixed at 1 here to keep the example small.
     const x_ref: TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, in_dim }), Names.x);
 
-    const mlp: MLP = try MLP.bind(&bld, weights);
+    const mlp = MLP.init(weights);
     const logits: TensorRef = try bld.name(try mlp.forward(&bld, x_ref), Names.logits);
     const probs: TensorRef = try bld.name(try bld.softmax(logits, -1), Names.probs);
 
@@ -226,6 +224,8 @@ fn mainImpl(args: std.process.Args) !void {
     const weights: Weights = try createSyntheticWeights(&ctx, allocator, opts);
     var model: api.Model = try buildModel(&ctx, weights, opts.in_dim);
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // One reusable input tensor, filled once.
     const x_tensor: Tensor = try ctx.tensor(.f32, &[_]usize{ 1, opts.in_dim });
@@ -233,20 +233,20 @@ fn mainImpl(args: std.process.Args) !void {
     defer allocator.free(x_host);
     fillInput(x_host);
     try x_tensor.writeF32(x_host);
-    try model.bindInput(Names.x, x_tensor);
+    const inputs = [_]api.Input{.{ .name = Names.x, .value = .{ .tensor = x_tensor } }};
 
     const probs: []f32 = try allocator.alloc(f32, opts.num_classes);
     defer allocator.free(probs);
 
-    // Run (repeatedly, for timing). The bound input is reused each pass.
+    // Run (repeatedly, for timing), on the same input each pass.
     const t0: u64 = nowNs();
     for (0..opts.bench_iters) |_| {
-        try model.run();
+        try session.run(&inputs);
     }
     const t1: u64 = nowNs();
 
     // Read the softmax probabilities back out and pick the winning class.
-    const probs_t: Tensor = try model.outputTensor(Names.probs);
+    const probs_t: Tensor = try session.outputTensor(Names.probs);
     try probs_t.readF32(probs);
 
     var best: usize = 0;

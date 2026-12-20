@@ -42,8 +42,8 @@ def _build_tiny_f32(path: Path) -> TinyModel:
 def _build_tiny_q8(path: Path) -> TinyModel:
     """x [2,32] @ W(q8_0) [32,3] -> y [2,3]; weights quantized q8_0 along K (axis 0).
 
-    The core quantizer (`aion_tensor_quantize`) blocks along axis 0, the matmul-B
-    `[K, N]` reduction axis — so the q8 weight is authored 2-D `[K, N]`.
+    The matmul reading it fixes the blocking axis: axis 0, the matmul-B `[K, N]`
+    reduction axis — so the q8 weight is authored 2-D `[K, N]`.
     """
     rng = np.random.RandomState(7)
     w_torch = rng.randn(3, 32).astype(np.float32)  # torch [out, in] layout
@@ -56,6 +56,19 @@ def _build_tiny_q8(path: Path) -> TinyModel:
         b.export(str(path), {"y": y})
     x_sample = rng.randn(2, 32).astype(np.float32)
     return TinyModel(path=path, x=x_sample, w=w)
+
+
+def output_of(ctx: aion.Context, data, *, dtype=None, shape=None) -> aion.Tensor:
+    """`data` as a model's output tensor: bound as a weight and marked an output.
+    The tensor outlives the model and session it came from."""
+    with Builder(ctx) as b:
+        model = b.compile({"out": b.param(data, "data", dtype=dtype, shape=shape)})
+    try:
+        with model.session() as session:
+            session.run(outputs=())
+            return session.output_tensor("out")
+    finally:
+        model.close()
 
 
 @pytest.fixture(scope="session")

@@ -25,7 +25,12 @@ pub const Context = struct {
     /// Per value: bound to a weight whose bytes are fixed for the program's
     /// lifetime. The compiler repacks those once instead of on every run.
     value_is_param: []const bool,
+    /// Per value: the one loop starting from it may change it in place
+    /// (`loop_carries.zig`).
+    value_carries_in_place: []const bool,
     owned_tensors: *std.ArrayList(TensorId),
+    /// Tensors for values fixed at compile time, made in the root store.
+    constant_tensors: *std.ArrayList(TensorId),
 
     pub fn allocTensor(self: *Context, dtype: types.DType, shape: []const usize) Error!TensorId {
         const tid = try self.mgr.createTensorMetadata(dtype, shape, .{});
@@ -33,6 +38,22 @@ pub const Context = struct {
             self.mgr.releaseTensorData(tid) catch {};
             return error.OutOfMemory;
         };
+        return tid;
+    }
+
+    /// A tensor for a value the compiler computes once: it is never written at run
+    /// time, so it lives with the weights in the root store, shared by every run.
+    pub fn constantValueTensor(self: *Context, value_index: usize, dtype: types.DType, shape: []const usize) Error!TensorId {
+        if (value_index >= self.value_tensor.len or value_index >= self.value_has_tensor.len) return error.InvalidArgument;
+        if (self.value_has_tensor[value_index]) return error.InvalidArgument;
+        const weights = self.mgr.root();
+        const tid = try weights.createTensor(dtype, shape, .{});
+        self.constant_tensors.append(self.allocator, tid) catch {
+            weights.releaseTensorData(tid) catch {};
+            return error.OutOfMemory;
+        };
+        self.value_tensor[value_index] = tid;
+        self.value_has_tensor[value_index] = true;
         return tid;
     }
 

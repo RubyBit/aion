@@ -87,29 +87,10 @@ const GemvParams = extern struct { k: u32, n: u32, b_wpr: u32, c_off: u32, alpha
 const DequantParams = extern struct { n: u32, k: u32, src_wpr: u32, dst_row: u32, count: u32, _p0: u32 = 0, _p1: u32 = 0, _p2: u32 = 0 };
 
 pub const MatmulNt = struct {
-    /// Pooled f32 scratch holding one dequantized/transposed B chunk [K, n]
-    /// for the GEMM path. Grows monotonically, freed in `deinit`.
-    scratch: ?c.WGPUBuffer = null,
-    scratch_cap: u64 = 0,
-
-    pub fn deinit(self: *MatmulNt) void {
-        if (self.scratch) |s| fns.wgpuBufferRelease(s);
-        self.* = undefined;
-    }
-
-    fn ensureScratch(self: *MatmulNt, ctx: Ctx, bytes: u64) ExecuteProgramError!c.WGPUBuffer {
-        if (self.scratch) |s| {
-            if (self.scratch_cap >= bytes) return s;
-            fns.wgpuBufferRelease(s);
-            self.scratch = null;
-            self.scratch_cap = 0;
-        }
-        const MiB: u64 = 1024 * 1024;
-        const cap = (bytes + MiB - 1) / MiB * MiB;
-        const buf = wgpu.createBuffer(ctx.gpu.device, cap, c.WGPUBufferUsage_Storage) catch return error.ExecutionFailed;
-        self.scratch = buf;
-        self.scratch_cap = cap;
-        return buf;
+    /// The GEMM path's f32 scratch holding one dequantized/transposed B chunk
+    /// [K, n]: the running program's (see `Ctx.nt_scratch`).
+    fn ensureScratch(_: *MatmulNt, ctx: Ctx, bytes: u64) ExecuteProgramError!c.WGPUBuffer {
+        return ctx.nt_scratch.ensure(ctx.gpu, bytes);
     }
 
     pub fn exec(self: *MatmulNt, ctx: Ctx, frame: *Frame, s: executable.StepMatMulNT, mm: *matmul_exec.Matmul) ExecuteProgramError!void {

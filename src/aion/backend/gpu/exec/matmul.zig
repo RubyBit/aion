@@ -162,7 +162,11 @@ test "matmul eligibility respects device limits" {
 }
 
 pub const Matmul = struct {
-    last_choice: ?usize = null,
+    const none = std.math.maxInt(usize);
+
+    /// The config the last GEMM recorded, for tests and benches to report. Any
+    /// thread may record, so it is atomic; `none` until one has.
+    last_choice: std.atomic.Value(usize) = .init(none),
     /// Arena holding the runtime-generated kernel WGSL (`generated`), built once at
     /// init. Owned here; freed in `deinit`.
     arena: std.heap.ArenaAllocator,
@@ -174,9 +178,6 @@ pub const Matmul = struct {
 
     /// Pooled f32 scratch holding a dequantized B [k, n] for the q8_0-B GEMM path.
     /// Grows monotonically; freed in `deinit`.
-    dq_scratch: ?c.WGPUBuffer = null,
-    dq_scratch_cap: u64 = 0,
-
     pub fn init(allocator: std.mem.Allocator) Matmul {
         var arena = std.heap.ArenaAllocator.init(allocator);
         const generated = configs.generate(arena.allocator());
@@ -191,38 +192,29 @@ pub const Matmul = struct {
     }
     pub fn deinit(self: *Matmul) void {
         self.arena.deinit();
-        if (self.dq_scratch) |s| fns.wgpuBufferRelease(s);
     }
 
-    fn ensureDqScratch(self: *Matmul, ctx: Ctx, bytes: u64) ExecuteProgramError!c.WGPUBuffer {
-        if (self.dq_scratch) |s| {
-            if (self.dq_scratch_cap >= bytes) return s;
-            fns.wgpuBufferRelease(s);
-            self.dq_scratch = null;
-            self.dq_scratch_cap = 0;
-        }
-        const MiB: u64 = 1024 * 1024;
-        const cap = (bytes + MiB - 1) / MiB * MiB;
-        const buf = wgpu.createBuffer(ctx.gpu.device, cap, c.WGPUBufferUsage_Storage) catch return error.ExecutionFailed;
-        self.dq_scratch = buf;
-        self.dq_scratch_cap = cap;
-        return buf;
+    fn ensureDqScratch(_: *Matmul, ctx: Ctx, bytes: u64) ExecuteProgramError!c.WGPUBuffer {
+        return ctx.dq_scratch.ensure(ctx.gpu, bytes);
     }
 
     pub fn lastChoiceEntry(self: *const Matmul) ?[:0]const u8 {
-        const idx = self.last_choice orelse return null;
+        const idx = self.last_choice.load(.monotonic);
+        if (idx == none) return null;
         if (idx >= self.generated.len) return null;
         return self.generated[idx].entry;
     }
 
     pub fn lastChoiceThreads(self: *const Matmul) ?u32 {
-        const idx = self.last_choice orelse return null;
+        const idx = self.last_choice.load(.monotonic);
+        if (idx == none) return null;
         if (idx >= self.generated.len) return null;
         return self.generated[idx].cfg.threads();
     }
 
     pub fn lastChoiceSharedBytes(self: *const Matmul) ?u32 {
-        const idx = self.last_choice orelse return null;
+        const idx = self.last_choice.load(.monotonic);
+        if (idx == none) return null;
         if (idx >= self.generated.len) return null;
         return codegen.sharedBytes(self.generated[idx].cfg);
     }
@@ -246,7 +238,7 @@ pub const Matmul = struct {
         // Batched products are small in these models: one bounds-checked config
         // rather than a tune per shape.
         const idx = if (g.batch == 1) try self.chooseConfig(ctx, frame, s, g) else try self.safeConfigIndex(ctx);
-        self.last_choice = idx;
+        self.last_choice.store(idx, .monotonic);
         const gen = self.generated[idx];
         const built = try ctx.pipes.get(gen.desc, gen.entry);
         try recordGemm(ctx, frame, s, gen, built, g);
@@ -331,7 +323,7 @@ pub const Matmul = struct {
         try frame.recordCompute(dq_built, &dq_bufs, &dq_sizes, std.mem.asBytes(&dq_params), .{ dq_groups, 1, 1 });
 
         const idx = try self.safeConfigIndex(ctx);
-        self.last_choice = idx;
+        self.last_choice.store(idx, .monotonic);
         const gen = self.generated[idx];
         const built = try ctx.pipes.get(gen.desc, gen.entry);
         const gy = context.ceilDiv(m_dim, gen.cfg.bm);

@@ -649,6 +649,10 @@ pub const ExecutableProgram = struct {
     /// inputs, parameters, and model state are excluded. The owning model uses
     /// this list to reclaim an evicted specialization's workspace.
     owned_tensors: []TensorId = &[_]TensorId{},
+    /// Values fixed at compile time (a `Dim`, an `Iota` grid). Read-only, so they
+    /// live with the weights and every run of the program shares them; whoever
+    /// owns the program releases their bytes with it.
+    constant_tensors: []TensorId = &[_]TensorId{},
     workspace_slots: []WorkspaceSlot = &[_]WorkspaceSlot{},
     workspace_bytes: usize = 0,
 
@@ -712,6 +716,7 @@ pub const ExecutableProgram = struct {
         self.allocator.free(self.outputs);
         if (self.tensor_placements.len != 0) self.allocator.free(self.tensor_placements);
         if (self.owned_tensors.len != 0) self.allocator.free(self.owned_tensors);
+        if (self.constant_tensors.len != 0) self.allocator.free(self.constant_tensors);
         for (self.workspace_slots) |slot| self.allocator.free(slot.members);
         if (self.workspace_slots.len != 0) self.allocator.free(self.workspace_slots);
         self.* = undefined;

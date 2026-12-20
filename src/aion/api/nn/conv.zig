@@ -1,211 +1,128 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const std = @import("std");
-
+const layer = @import("layer.zig");
 const types = @import("../../backend/types.zig");
-const layer_mod = @import("layer.zig");
-const state_mod = @import("state.zig");
+const window = @import("../../graph/window.zig");
 
-pub const Builder = layer_mod.Builder;
-pub const TensorRef = layer_mod.TensorRef;
-pub const Tensor = layer_mod.Tensor;
-pub const LayerName = layer_mod.LayerName;
-pub const Params = state_mod.Params;
-pub const BindError = state_mod.BindError;
+const Builder = layer.Builder;
+const TensorRef = layer.TensorRef;
+const Tensor = layer.Tensor;
+const DType = layer.DType;
+const Error = layer.Error;
+
 pub const PadMode = types.PadMode;
 
-/// NLC (channel-last) conv1d with weight layout `[k, c_in/groups, c_out]`.
+/// NLC (channel-last) conv1d, weight `[k, c_in/groups, c_out]`.
 pub const Conv1D = struct {
-    w: TensorRef,
-    b: ?TensorRef = null,
-    opts: Options = .{},
-    id: LayerName = .{},
+    weight: Tensor,
+    bias: ?Tensor = null,
+    name: ?[]const u8 = null,
+    dtype: ?DType = null,
+    stride: usize = 1,
+    dilation: usize = 1,
+    pad_left: usize = 0,
+    pad_right: usize = 0,
+    pad_mode: PadMode = .zero,
+    groups: usize = 1,
 
-    const Self = @This();
-
-    pub const Weights = struct {
-        weight: Tensor,
-        bias: ?Tensor = null,
-    };
-
-    pub const Options = struct {
-        /// Scope segment, used when `Params` does not name the layer.
-        name: ?[]const u8 = null,
-        stride: usize = 1,
-        dilation: usize = 1,
-        pad_left: usize = 0,
-        pad_right: usize = 0,
-        pad_mode: PadMode = .zero,
-        /// 0 means "one filter per channel", derived from the weight — see
-        /// `DepthwiseConv1D`, which is this with `groups` fixed that way.
-        groups: usize = 1,
-    };
-
-    pub fn bind(bld: *Builder, params: anytype, opts: Options) BindError!Self {
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        const w = try p.get(bld, Weights, .weight);
-        var o = opts;
-        if (o.groups == 0) o.groups = try depthwiseGroups(bld, w);
-
-        return .{ .w = w, .b = try p.getOpt(bld, Weights, .bias), .opts = o, .id = id };
-    }
-
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-
-        return bld.conv1dPadMode(
-            x,
-            self.w,
-            self.b,
-            self.opts.stride,
-            self.opts.dilation,
-            self.opts.pad_left,
-            self.opts.pad_right,
-            self.opts.pad_mode,
-            self.opts.groups,
-        );
+    /// One filter per channel, weight `[k, 1, channels]`: `groups` is the channel
+    /// count, read off the weight, so it cannot be set wrong.
+    pub fn depthwise(conv: Conv1D) Error!Conv1D {
+        const s = conv.weight.shape;
+        if (s.len != 3 or s[1] != 1 or s[2] == 0) return Error.InvalidArgument;
+        var out = conv;
+        out.groups = s[2];
+        return out;
     }
 
     /// Left-only padding of `(k - 1) * dilation`, so no output frame depends on a
-    /// future input frame. This is the padding a streaming/causal model wants, and
-    /// getting it off by one is a classic source of train/serve skew.
-    pub fn causalPad(kernel: usize, dilation: usize) Builder.Error!Options {
-        if (kernel == 0 or dilation == 0) return Builder.Error.InvalidArgument;
-        const pad: usize = std.math.mul(usize, kernel - 1, dilation) catch return Builder.Error.InvalidArgument;
-        return .{ .dilation = dilation, .pad_left = pad, .pad_right = 0 };
+    /// future input frame: what a streaming model needs.
+    pub fn causal(conv: Conv1D) Error!Conv1D {
+        const s = conv.weight.shape;
+        if (s.len != 3 or s[0] == 0 or conv.dilation == 0) return Error.InvalidArgument;
+        var out = conv;
+        out.pad_left = std.math.mul(usize, s[0] - 1, conv.dilation) catch return Error.InvalidArgument;
+        out.pad_right = 0;
+        return out;
+    }
+
+    pub fn forward(self: Conv1D, bld: *Builder, x: TensorRef) Error!TensorRef {
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const b = if (self.bias) |t| try layer.weight(bld, t, "bias", null) else null;
+        const w = try layer.weight(bld, self.weight, "weight", self.dtype);
+        return bld.conv1dPadMode(x, w, b, self.stride, self.dilation, self.pad_left, self.pad_right, self.pad_mode, self.groups);
     }
 };
 
-/// Depthwise conv1d: one filter per channel, weight `[k, 1, channels]`.
-///
-/// Not a separate type — `groups` is simply derived from the weight, so the
-/// "groups must equal the channel count" invariant cannot be set wrong.
-pub fn depthwise(opts: Conv1D.Options) Conv1D.Options {
-    var o = opts;
-    o.groups = 0; // resolved from the weight at bind time
-    return o;
-}
-
-fn depthwiseGroups(bld: *Builder, w: TensorRef) Builder.Error!usize {
-    const shape = bld.knownShape(w) orelse return Builder.Error.InvalidArgument;
-    // [k, c_in/groups, c_out]: depthwise means c_in/groups == 1.
-    if (shape.len != 3 or shape[1] != 1 or shape[2] == 0) return Builder.Error.InvalidArgument;
-    return shape[2];
-}
-
-/// NHWC conv2d with weight layout `[k_h, k_w, c_in/groups, c_out]`.
+/// NHWC conv2d, weight `[k_h, k_w, c_in/groups, c_out]`.
 pub const Conv2D = struct {
-    w: TensorRef,
-    b: ?TensorRef = null,
-    opts: Options = .{},
-    id: LayerName = .{},
+    weight: Tensor,
+    bias: ?Tensor = null,
+    name: ?[]const u8 = null,
+    dtype: ?DType = null,
+    stride_h: usize = 1,
+    stride_w: usize = 1,
+    dilation_h: usize = 1,
+    dilation_w: usize = 1,
+    pad_top: usize = 0,
+    pad_bottom: usize = 0,
+    pad_left: usize = 0,
+    pad_right: usize = 0,
+    pad_mode: PadMode = .zero,
+    groups: usize = 1,
 
-    const Self = @This();
-
-    pub const Weights = struct {
-        weight: Tensor,
-        bias: ?Tensor = null,
-    };
-
-    pub const Options = struct {
-        /// Scope segment, used when `Params` does not name the layer.
-        name: ?[]const u8 = null,
-        stride_h: usize = 1,
-        stride_w: usize = 1,
-        dilation_h: usize = 1,
-        dilation_w: usize = 1,
-        pad_top: usize = 0,
-        pad_bottom: usize = 0,
-        pad_left: usize = 0,
-        pad_right: usize = 0,
-        pad_mode: PadMode = .zero,
-        groups: usize = 1,
-    };
-
-    pub fn bind(bld: *Builder, params: anytype, opts: Options) BindError!Self {
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        return .{
-            .w = try p.get(bld, Weights, .weight),
-            .b = try p.getOpt(bld, Weights, .bias),
-            .opts = opts,
-            .id = id,
-        };
-    }
-
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-
+    pub fn forward(self: Conv2D, bld: *Builder, x: TensorRef) Error!TensorRef {
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const b = if (self.bias) |t| try layer.weight(bld, t, "bias", null) else null;
+        const w = try layer.weight(bld, self.weight, "weight", self.dtype);
         return bld.conv2dPadMode(
             x,
-            self.w,
-            self.b,
-            self.opts.stride_h,
-            self.opts.stride_w,
-            self.opts.dilation_h,
-            self.opts.dilation_w,
-            self.opts.pad_top,
-            self.opts.pad_bottom,
-            self.opts.pad_left,
-            self.opts.pad_right,
-            self.opts.pad_mode,
-            self.opts.groups,
+            w,
+            b,
+            self.stride_h,
+            self.stride_w,
+            self.dilation_h,
+            self.dilation_w,
+            self.pad_top,
+            self.pad_bottom,
+            self.pad_left,
+            self.pad_right,
+            self.pad_mode,
+            self.groups,
         );
     }
 };
 
-/// conv -> relu -> conv -> add(skip) -> relu.
-pub const ResBlock2D = struct {
-    conv1: Conv2D,
-    conv2: Conv2D,
-    id: LayerName = .{},
+/// NHWC max pooling. It holds no weights, so it adds no scope.
+pub const MaxPool2D = struct {
+    kernel_h: usize,
+    kernel_w: usize,
+    /// Null strides by the kernel size.
+    stride_h: ?usize = null,
+    stride_w: ?usize = null,
+    dilation_h: usize = 1,
+    dilation_w: usize = 1,
+    pad_top: usize = 0,
+    pad_bottom: usize = 0,
+    pad_left: usize = 0,
+    pad_right: usize = 0,
+    ceil_mode: bool = false,
 
-    const Self = @This();
-
-    pub const Weights = struct {
-        conv1: Conv2D.Weights,
-        conv2: Conv2D.Weights,
-    };
-
-    pub const Options = struct {
-        name: ?[]const u8 = null,
-        conv: Conv2D.Options = .{},
-    };
-
-    /// Both convolutions come from `p`'s children, so this block loads from a
-    /// package exactly the way it binds from tensors.
-    pub fn bind(bld: *Builder, params: anytype, opts: Options) BindError!Self {
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        return .{
-            .conv1 = try Conv2D.bind(bld, p.child(Weights, .conv1), opts.conv),
-            .conv2 = try Conv2D.bind(bld, p.child(Weights, .conv2), opts.conv),
-            .id = id,
-        };
-    }
-
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-
-        const y1: TensorRef = try self.conv1.forward(bld, x);
-        const a1: TensorRef = try bld.relu(y1);
-        const y2: TensorRef = try self.conv2.forward(bld, a1);
-        const sum: TensorRef = try bld.add(y2, x);
-        return bld.relu(sum);
+    pub fn forward(self: MaxPool2D, bld: *Builder, x: TensorRef) Error!TensorRef {
+        return bld.maxPool2D(x, window.Pool2D{
+            .kernel_h = self.kernel_h,
+            .kernel_w = self.kernel_w,
+            .stride_h = self.stride_h orelse self.kernel_h,
+            .stride_w = self.stride_w orelse self.kernel_w,
+            .dilation_h = self.dilation_h,
+            .dilation_w = self.dilation_w,
+            .pad_top = self.pad_top,
+            .pad_bottom = self.pad_bottom,
+            .pad_left = self.pad_left,
+            .pad_right = self.pad_right,
+            .ceil_mode = self.ceil_mode,
+        });
     }
 };

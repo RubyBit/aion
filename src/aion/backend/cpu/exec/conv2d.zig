@@ -770,7 +770,7 @@ fn execConv2DImplicitGemm(
         const wp: usize = w_out + (k_w - 1) * s.dilation_w;
         if (s.pad_top + h_in <= hp and s.pad_left + w_in <= wp) {
             const plane: usize = hp * wp;
-            const buf = try ctx.cache.scratch(.image, conv_utils.ChannelMajorImage.elems(batch * c_in, hp, wp));
+            const buf = try ctx.scratch.get(ctx.allocator, .image, conv_utils.ChannelMajorImage.elems(batch * c_in, hp, wp));
             @memset(buf[batch * c_in * plane ..], 0);
             const geo: conv_utils.ImageGeometry = .{
                 .h_in = h_in,

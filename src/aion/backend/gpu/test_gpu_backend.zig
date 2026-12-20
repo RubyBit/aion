@@ -2828,13 +2828,13 @@ test "gpu backend: placed storage persists across session.execute calls" {
     defer built.prog.deinit();
     try placeProgramOnGpu(&mgr, &built.prog, &gb);
 
-    var session = try gb.backend().createSession(mgr.tensorStore());
+    var session = try gb.backend().createSession();
     defer session.deinit();
 
     var run: usize = 0;
     while (run < 2) : (run += 1) {
         var gpu_result: [COUNT]f32 = undefined;
-        try session.execute(&built.prog);
+        try session.execute(&built.prog, mgr.tensorStore());
         try readPlacedOutput(&mgr, built.out, std.mem.sliceAsBytes(gpu_result[0..]));
         for (0..COUNT) |i| {
             try std.testing.expectApproxEqAbs(cpu_result[i], gpu_result[i], 1e-4);

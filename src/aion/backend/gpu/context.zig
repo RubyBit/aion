@@ -23,11 +23,16 @@ pub const Ctx = struct {
     store: device_store.DeviceStore,
     /// Explicit bridge for the few control values consumed while recording.
     control: ControlTransfers,
-    /// Shared grow-only device scratch for multi-stage kernels (two-stage
-    /// reductions, split-K attention partials). Safe to reuse across steps in
-    /// one frame: dispatches in a pass are ordered, and each multi-stage op
-    /// consumes its partials before the next op overwrites them.
+    /// Grow-only device scratch for multi-stage kernels (two-stage reductions,
+    /// split-K attention partials). Safe to reuse across steps in one frame:
+    /// dispatches in a pass are ordered, and each multi-stage op consumes its
+    /// partials before the next op overwrites them. The running program's own
+    /// (see `GpuRun`), like the two below, so concurrent runs never share one.
     scratch: *ScratchPool,
+    /// The q8 GEMM's dequantized B.
+    dq_scratch: *ScratchPool,
+    /// The NT GEMM's dequantized/transposed B chunk.
+    nt_scratch: *ScratchPool,
     /// The kernel choices timed on this device so far (see `autotune.zig`).
     tune: *autotune.Tuner,
 };

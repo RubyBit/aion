@@ -880,7 +880,7 @@ fn runKernels(alloc: std.mem.Allocator, a: Args) !void {
 /// Submit `prog` until `ms` of wall time has passed (at least once), with output
 /// flushing left ON so each iteration really completes on the device. Brings the
 /// GPU to boost clocks before a timed loop.
-fn warmUp(session: aion.backend.Session, prog: *const aion.program.Program, ms: u64) !void {
+fn warmUp(session: BoundSession, prog: *const aion.program.Program, ms: u64) !void {
     const budget_ns: u64 = ms * 1_000_000;
     const start = nowNs();
     while (true) {
@@ -892,15 +892,33 @@ fn warmUp(session: aion.backend.Session, prog: *const aion.program.Program, ms: 
 /// Session over a store whose tensors have been moved to the device. The backend
 /// has no host-staging fallback, so a placed program must be materialized before
 /// it executes -- see `program.materializePlacements`.
-fn gpuSession(gb: *gpu.GpuBackend, mgr: *StorageManager, prog: *const aion.program.Program) !aion.backend.Session {
+fn gpuSession(gb: *gpu.GpuBackend, mgr: *StorageManager, prog: *const aion.program.Program) !BoundSession {
     try aion.program.materializePlacements(mgr, prog, .{ .kind = .gpu, .index = 0 }, gb.devmem.device());
-    return gb.backend().createSession(mgr.tensorStore());
+    return .{ .session = try gb.backend().createSession(), .store = mgr.tensorStore() };
 }
+
+/// A backend session and the one store every bench run of it executes against.
+const BoundSession = struct {
+    session: aion.backend.Session,
+    store: aion.tensor_store.TensorStore,
+
+    fn execute(self: BoundSession, prog: *const aion.program.Program) !void {
+        return self.session.execute(prog, self.store);
+    }
+
+    fn deinit(self: BoundSession) void {
+        self.session.deinit();
+    }
+
+    fn retireResources(self: BoundSession) void {
+        self.session.retireResources();
+    }
+};
 
 /// Pure GPU kernel time: submit the compute `iters` times with NO per-iteration
 /// output readback, then block once on completion. Isolates kernel (+ CPU submit)
 /// throughput from the full-output D2H readback that `timeBackend` includes.
-fn timeGpuKernel(gb: *gpu.GpuBackend, session: aion.backend.Session, prog: *const aion.program.Program, iters: usize) !u64 {
+fn timeGpuKernel(gb: *gpu.GpuBackend, session: BoundSession, prog: *const aion.program.Program, iters: usize) !u64 {
     // Spin the clocks up BEFORE the timed loop: this is always the first timed
     // loop of a row, so without a real warmup it pays the ramp and can read
     // slower than the e2e loop that runs after it on a hot device.
@@ -920,7 +938,7 @@ fn timeGpuKernel(gb: *gpu.GpuBackend, session: aion.backend.Session, prog: *cons
 /// block and would report a per-token time faster than the kernel time.
 fn timeDecodeLoop(
     alloc: std.mem.Allocator,
-    session: aion.backend.Session,
+    session: BoundSession,
     prog: *const aion.program.Program,
     mgr: *StorageManager,
     out_id: TensorId,
@@ -943,7 +961,7 @@ fn timeDecodeLoop(
 /// End-to-end warmup + timed loop over one persistent session (outputs flushed
 /// to host each iteration). Session is created once by the caller, so residency
 /// stays warm across the loop.
-fn timeSession(session: aion.backend.Session, prog: *const aion.program.Program, iters: usize) !u64 {
+fn timeSession(session: BoundSession, prog: *const aion.program.Program, iters: usize) !u64 {
     try session.execute(prog); // warmup
     const start = nowNs();
     var i: usize = 0;

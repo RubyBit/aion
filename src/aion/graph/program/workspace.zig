@@ -356,6 +356,8 @@ pub fn materializePlacements(
 
     for (prog.tensor_placements) |entry| {
         if (entry.placement.kind == .cpu) continue;
+        // A session's inputs and state are placed by the session, for each run.
+        if (manager_mod.IdRange.of(entry.id) == .session) continue;
         const tensor = try mgr.getConst(entry.id);
         if ((try mgr.tensorDevice(entry.id)).eql(target)) continue;
         if (tensor.backing_owner != null) continue;

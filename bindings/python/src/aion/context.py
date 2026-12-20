@@ -13,9 +13,7 @@ from ._ffi.handles import ContextHandle
 from ._ffi.runtime import create_context, destroy_context
 
 if TYPE_CHECKING:
-    from .builder import Builder
-    from .model import LoadedModel
-    from .tensor import Tensor
+    from .model import Model
 
 _DEFAULT_CONTEXT = None
 
@@ -63,12 +61,20 @@ class Context:
         self,
         thread_count: Optional[int] = None,
         *,
+        lanes: int = 1,
         gpus: Optional[Sequence[GpuOptions]] = None,
     ) -> None:
         """Create a context.
 
+        `thread_count` CPU threads (the calling thread included) are split into
+        `lanes` groups; a session's run holds one group while its program executes,
+        so up to `lanes` runs execute on the CPU at once. The default, one lane,
+        gives every run all the threads: the lowest latency for one request at a
+        time. More lanes serve more requests per second from threads that each run
+        their own sessions (calls release the GIL). Capped at `thread_count`.
+
         Registering GPUs via `gpus` makes them selectable as `.gpu = i`
-        (in Python: ``"gpu:i"``) for `tensor.to(...)` and `LoadedModel.load(device=)`.
+        (in Python: ``"gpu:i"``) for `Model.load(device=)` and `Builder.compile(device=)`.
         `gpus[i]` becomes device index `i`. A non-empty `gpus` first opens the
         wgpu-native runtime of the `aion-wgpu` package (`aion-engine[gpu]`); without
         it, or on a runtime built without GPU support (`-Dgpu`), it raises
@@ -80,23 +86,24 @@ class Context:
         thread_count = int(thread_count)
         if thread_count <= 0:
             raise ValueError("thread_count must be > 0")
+        lanes = int(lanes)
+        if lanes <= 0:
+            raise ValueError("lanes must be > 0")
 
         gpu_list = list(gpus) if gpus else []
 
         if gpu_list:
             ensure_gpu_runtime()
-        self._ctx: ContextHandle | None = create_context(thread_count, gpu_list)
+        self._ctx: ContextHandle | None = create_context(thread_count, lanes, gpu_list)
         self._closed = False
         self._children: weakref.WeakSet[object] = weakref.WeakSet()
-        # Graph owner for values built without an explicit Builder (see
-        # `scratch_builder`). Strong ref: nothing else keeps it alive.
-        self._scratch: "Builder | None" = None
 
     @classmethod
     def gpu(
         cls,
         *,
         thread_count: Optional[int] = None,
+        lanes: int = 1,
         power: str = "high",
         backend: str = "any",
         adapter_index: Optional[int] = None,
@@ -105,6 +112,7 @@ class Context:
 
         return cls(
             thread_count=thread_count,
+            lanes=lanes,
             gpus=[GpuOptions(power=power, backend=backend, adapter_index=adapter_index)],
         )
 
@@ -113,29 +121,6 @@ class Context:
         if self._ctx is None:
             raise RuntimeError("Context is closed")
         return self._ctx
-
-    def scratch_builder(self) -> "Builder":
-        """A builder for values created without naming one — lazily made, then reused.
-
-        `aion.tensor(data)` produces *data*, and composing ops needs a graph, so
-        something has to own one. This is that owner, so exploratory work costs no
-        ceremony:
-
-            x = aion.tensor(np_x, ctx=ctx)
-            print((x @ w).relu())          # no `with aion.Builder(...)` needed
-
-        Safe to share because `compile` prunes to the requested outputs: values you
-        explored and did not ask for never reach a compiled model. It does grow
-        monotonically across a long session, though — a fresh `Context` clears it.
-
-        Models should still use an explicit `Builder`: one graph per model keeps
-        ownership and teardown obvious.
-        """
-        from .builder import Builder
-
-        if self._scratch is None or self._scratch._closed:
-            self._scratch = Builder(self)
-        return self._scratch
 
     def _register_child(self, obj: object) -> None:
         self._children.add(obj)
@@ -157,8 +142,6 @@ class Context:
             except Exception:
                 # Keep cleanup resilient: try closing remaining children.
                 pass
-
-        self._scratch = None
 
         handle = self._ctx
         if handle is not None:
@@ -185,10 +168,10 @@ class Context:
         except Exception:
             pass
 
-    def load_model(self, path: str) -> "LoadedModel":
-        from .model import LoadedModel
+    def load_model(self, path: str) -> "Model":
+        from .model import Model
 
-        return LoadedModel.load(self, path)
+        return Model.load(self, path)
 
 
 def get_default_context() -> Context:

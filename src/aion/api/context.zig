@@ -14,10 +14,10 @@ const program_mod = @import("../graph/program.zig");
 const infer_mod = @import("../graph/infer.zig");
 
 const api_builder = @import("builder.zig");
-const api_loaded_model = @import("loaded_model.zig");
+const api_model = @import("model.zig");
 const api_weights = @import("weights.zig");
-const api_initializers = @import("loaded_model/initializers.zig");
-const params_mod = @import("loaded_model/params.zig");
+const api_initializers = @import("model/initializers.zig");
+const params_mod = @import("model/params.zig");
 const storage_mod = @import("../storage/storage.zig");
 const api_package_export = @import("package_export.zig");
 const api_tensor = @import("tensor.zig");
@@ -29,12 +29,12 @@ const build_options = @import("build_options");
 const gpu_device_mod = if (build_options.enable_gpu) @import("gpu_device.zig") else struct {};
 
 pub const DType = types.DType;
-pub const Model = api_loaded_model.Model;
-pub const LoadedModel = api_loaded_model.LoadedModel;
+pub const Model = api_model.Model;
+pub const Session = api_model.Session;
 pub const Weights = api_weights.Weights;
-pub const LoadModelOptions = api_loaded_model.LoadModelOptions;
-pub const CacheOptions = api_loaded_model.CacheOptions;
-pub const CacheGrowth = api_loaded_model.CacheGrowth;
+pub const LoadModelOptions = api_model.LoadModelOptions;
+pub const CacheOptions = api_model.CacheOptions;
+pub const CacheGrowth = api_model.CacheGrowth;
 pub const NamedTensorRef = api_builder.NamedTensorRef;
 pub const DimSymbol = api_builder.DimSymbol;
 pub const ExportMetadata = api_package_export.Metadata;
@@ -95,6 +95,11 @@ pub const Context = struct {
     pub const Options = struct {
         /// Total threads including the calling thread.
         thread_count: usize = 1,
+
+        /// How many runs may execute on the CPU at once: the threads are split
+        /// into this many lanes (see `CpuBackend`). 1 gives every run all of them,
+        /// the lowest latency; more serve more requests per second.
+        lanes: usize = 1,
 
         /// Optional runtime cache manager configuration.
         ///
@@ -202,7 +207,7 @@ pub const Context = struct {
     }
 
     fn initCpuBackend(allocator: std.mem.Allocator, opts: Options) api_errors.InitError!cpu_backend_mod.CpuBackend {
-        return try cpu_backend_mod.CpuBackend.initWithOptions(allocator, .{ .thread_count = opts.thread_count });
+        return try cpu_backend_mod.CpuBackend.initWithOptions(allocator, .{ .thread_count = opts.thread_count, .lanes = opts.lanes });
     }
 
     pub fn deinit(self: *Self) void {
@@ -306,7 +311,7 @@ pub const Context = struct {
         return api_initializers.importParams(self.allocator, &self.store, &mapped.package, mapping);
     }
 
-    pub fn loadModel(self: *Self, file: std.Io.File, opts: LoadModelOptions) api_errors.LoadError!LoadedModel {
+    pub fn loadModel(self: *Self, file: std.Io.File, opts: LoadModelOptions) api_errors.LoadError!Model {
         // Resolve the target device: its backend runs the model and its weight layout
         // shapes both the imported weights and the per-shape JIT compiles.
         const dev = try self.resolveDevice(opts.device);
@@ -314,7 +319,7 @@ pub const Context = struct {
         errdefer mapped.package.deinit();
         var params = try self.importMapped(&mapped);
         errdefer params.deinit(self.allocator);
-        return api_loaded_model.LoadedModel.init(self.allocator, dev.backend, &self.store, dev.target(opts.passes), .{ .package = mapped.package }, params, opts);
+        return api_model.Model.init(self.allocator, dev.backend, &self.store, dev.target(opts.passes), .{ .package = mapped.package }, params, opts);
     }
 
     /// Load an AION package as a weights-only container.
@@ -329,7 +334,7 @@ pub const Context = struct {
         return api_weights.Weights.initLoaded(self.allocator, &self.store, mapped.package, params);
     }
 
-    pub fn loadModelPath(self: *Self, path: []const u8, opts: LoadModelOptions) api_errors.LoadError!LoadedModel {
+    pub fn loadModelPath(self: *Self, path: []const u8, opts: LoadModelOptions) api_errors.LoadError!Model {
         var io_backend: std.Io.Threaded = .init_single_threaded;
         const io = io_backend.io();
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return package_file.PackageError.IoFailure;
@@ -345,7 +350,7 @@ pub const Context = struct {
         return self.loadWeights(file, opts);
     }
 
-    pub fn loadModelPathAbsolute(self: *Self, absolute_path: []const u8, opts: LoadModelOptions) api_errors.LoadError!LoadedModel {
+    pub fn loadModelPathAbsolute(self: *Self, absolute_path: []const u8, opts: LoadModelOptions) api_errors.LoadError!Model {
         var io_backend: std.Io.Threaded = .init_single_threaded;
         const io = io_backend.io();
         const file = std.Io.Dir.openFileAbsolute(io, absolute_path, .{}) catch return package_file.PackageError.IoFailure;
@@ -724,7 +729,7 @@ pub const Context = struct {
             };
         }
 
-        return api_loaded_model.Model.init(
+        return api_model.Model.init(
             self.allocator,
             dev.backend,
             &self.store,
@@ -740,11 +745,11 @@ pub const Context = struct {
 fn paramsFromTemplate(
     allocator: std.mem.Allocator,
     parts: api_package_export.Parts,
-) api_errors.ApiError!api_loaded_model.Params {
-    var out = try api_loaded_model.Params.init(allocator, parts.params.len);
+) api_errors.ApiError!api_model.Params {
+    var out = try api_model.Params.init(allocator, parts.params.len);
     errdefer out.deinit(allocator);
     for (parts.params, 0..) |tid, idx| {
-        if (tid == api_loaded_model.no_param) continue;
+        if (tid == api_model.no_param) continue;
         out.set(@intCast(idx), tid);
     }
     return out;

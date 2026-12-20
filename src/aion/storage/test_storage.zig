@@ -936,3 +936,34 @@ test "storage: device-created tensor takes packed bytes and moves back to host" 
         try std.testing.expectEqualSlices(u8, bytes, got);
     }
 }
+
+test "storage: a layered store answers for its own id range and defers the rest" {
+    const allocator = std.testing.allocator;
+    var model = manager_mod.StorageManager.init(allocator);
+    defer model.deinit();
+    const weight = try model.createTensor(.f32, &.{4}, .{});
+
+    var session = manager_mod.StorageManager.initChild(allocator, .session, &model);
+    defer session.deinit();
+    const state = try session.createTensor(.f32, &.{2}, .{});
+
+    var plan = manager_mod.StorageManager.initChild(allocator, .plan, &session);
+    defer plan.deinit();
+    const act = try plan.createTensor(.f32, &.{3}, .{});
+
+    try std.testing.expectEqual(manager_mod.IdRange.model, manager_mod.IdRange.of(weight));
+    try std.testing.expectEqual(manager_mod.IdRange.session, manager_mod.IdRange.of(state));
+    try std.testing.expectEqual(manager_mod.IdRange.plan, manager_mod.IdRange.of(act));
+
+    // The plan store reaches every layer through one handle; each tensor is still
+    // owned by exactly one store.
+    try std.testing.expectEqual(@as(usize, 4), (try plan.getConst(weight)).shape[0]);
+    try std.testing.expectEqual(@as(usize, 2), (try plan.getConst(state)).shape[0]);
+    try std.testing.expectEqual(@as(usize, 3), (try plan.getConst(act)).shape[0]);
+    try std.testing.expect(plan.ownsId(act) and !plan.ownsId(state) and !plan.ownsId(weight));
+    try std.testing.expect(plan.root() == &model);
+
+    // A lower layer never sees what was layered on it.
+    try std.testing.expectError(error.InvalidArgument, model.getConst(state));
+    try std.testing.expectError(error.InvalidArgument, session.getConst(act));
+}

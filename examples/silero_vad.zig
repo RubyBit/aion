@@ -85,31 +85,31 @@ const TinySileroForward = struct {
     c: TensorRef,
 };
 
-/// Where the parameters come from: tensors already in hand, or a package to read
-/// them out of by name.
+/// Where the weights come from: tensors already in hand, or a package to read them
+/// out of by name.
 const WeightSource = union(enum) {
     tensors: TinySileroWeights,
     package: []const u8,
 };
 
-/// The synthetic tensors, arranged into the model's parameter tree.
-///
-/// This is the only place the two sources meet: after it, one `bind` serves both,
-/// because a layer only ever asks for the fields its own `Weights` declares.
-fn weightTree(w: TinySileroWeights) TinySileroVAD.Weights {
+/// The weights of a package, read back by the names the layers bound them under.
+fn weightsFromPackage(pkg: *api.Weights) !TinySileroWeights {
     return .{
-        .stft_conv = .{ .weight = w.stft_w },
-        .conv1 = .{ .weight = w.conv1_w, .bias = w.conv1_b },
-        .conv2 = .{ .weight = w.conv2_w, .bias = w.conv2_b },
-        .conv3 = .{ .weight = w.conv3_w, .bias = w.conv3_b },
-        .conv4 = .{ .weight = w.conv4_w, .bias = w.conv4_b },
-        .lstm = .{
-            .weight_ih = w.lstm_w_ih,
-            .weight_hh = w.lstm_w_hh,
-            .bias_ih = w.lstm_b_ih,
-            .bias_hh = w.lstm_b_hh,
-        },
-        .final_conv = .{ .weight = w.final_w, .bias = w.final_b },
+        .stft_w = try pkg.initializerTensorByDebugName("stft_conv/weight"),
+        .conv1_w = try pkg.initializerTensorByDebugName("conv1/weight"),
+        .conv1_b = try pkg.initializerTensorByDebugName("conv1/bias"),
+        .conv2_w = try pkg.initializerTensorByDebugName("conv2/weight"),
+        .conv2_b = try pkg.initializerTensorByDebugName("conv2/bias"),
+        .conv3_w = try pkg.initializerTensorByDebugName("conv3/weight"),
+        .conv3_b = try pkg.initializerTensorByDebugName("conv3/bias"),
+        .conv4_w = try pkg.initializerTensorByDebugName("conv4/weight"),
+        .conv4_b = try pkg.initializerTensorByDebugName("conv4/bias"),
+        .lstm_w_ih = try pkg.initializerTensorByDebugName("lstm/weight_ih"),
+        .lstm_w_hh = try pkg.initializerTensorByDebugName("lstm/weight_hh"),
+        .lstm_b_ih = try pkg.initializerTensorByDebugName("lstm/bias_ih"),
+        .lstm_b_hh = try pkg.initializerTensorByDebugName("lstm/bias_hh"),
+        .final_w = try pkg.initializerTensorByDebugName("final_conv/weight"),
+        .final_b = try pkg.initializerTensorByDebugName("final_conv/bias"),
     };
 }
 
@@ -134,30 +134,14 @@ fn buildTinySileroModel(
     var weights_opt: ?api.Weights = null;
     defer if (weights_opt) |*w| w.deinit();
 
-    // Both branches end at a `Params`, so the model is built by one `bind` call.
-    // The source object has to outlive that call, hence the locals.
-    var tensors: nn.Source(TinySileroVAD.Weights) = undefined;
-    var pkg: nn.Package = undefined;
-
-    const params: nn.Params = switch (source) {
-        .tensors => |w| blk: {
-            tensors = .from(weightTree(w));
-            break :blk tensors.auto();
-        },
+    const weights: TinySileroWeights = switch (source) {
+        .tensors => |w| w,
         .package => |path| blk: {
             weights_opt = try ctx.loadWeightsPath(path, .{});
-            pkg = nn.Package.init(&weights_opt.?);
-            break :blk pkg.auto();
+            break :blk try weightsFromPackage(&weights_opt.?);
         },
     };
-
-    const tiny: TinySileroVAD = try TinySileroVAD.bind(&bld, params, pad_mode);
-
-    if (source == .package) {
-        // Catch a package carrying weights this architecture has no slot for,
-        // rather than silently ignoring them.
-        try pkg.expectAllLoaded(&bld);
-    }
+    const tiny = TinySileroVAD.init(weights, pad_mode);
 
     const out: TinySileroForward = try tiny.forward(&bld, x_ref, .{ .h = h_ref, .c = c_ref });
 
@@ -186,66 +170,22 @@ const TinySileroVAD = struct {
     conv2: nn.Conv1D,
     conv3: nn.Conv1D,
     conv4: nn.Conv1D,
-
-    lstm_cell: nn.LSTMCell,
+    lstm: nn.LSTMCell,
     final_conv: nn.Conv1D,
 
     const Self = @This();
 
-    /// Per-layer convolution settings.
-    const Config = struct {
-        stft: nn.Conv1D.Options,
-        conv1: nn.Conv1D.Options,
-        conv2: nn.Conv1D.Options,
-        conv3: nn.Conv1D.Options,
-        conv4: nn.Conv1D.Options,
-        final: nn.Conv1D.Options,
-
-        fn init(pad_mode: types.PadMode) Config {
-            const mid: nn.Conv1D.Options = .{ .pad_left = 1, .pad_right = 1 };
-            return .{
-                .stft = .{ .stride = 128, .pad_right = 64, .pad_mode = pad_mode },
-                .conv1 = .{ .stride = 1, .pad_left = mid.pad_left, .pad_right = mid.pad_right },
-                .conv2 = .{ .stride = 2, .pad_left = mid.pad_left, .pad_right = mid.pad_right },
-                .conv3 = .{ .stride = 2, .pad_left = mid.pad_left, .pad_right = mid.pad_right },
-                .conv4 = .{ .stride = 1, .pad_left = mid.pad_left, .pad_right = mid.pad_right },
-                .final = .{},
-            };
-        }
-    };
-
-    /// This model's parameters, exactly as `nn` layers declare their own: a field
-    /// per sub-layer, whose type says what that sub-layer needs. A composite model
-    /// is not a special case — it is one more node in the same tree.
-    pub const Weights = struct {
-        stft_conv: nn.Conv1D.Weights,
-        conv1: nn.Conv1D.Weights,
-        conv2: nn.Conv1D.Weights,
-        conv3: nn.Conv1D.Weights,
-        conv4: nn.Conv1D.Weights,
-        lstm: nn.LSTMCell.Weights,
-        final_conv: nn.Conv1D.Weights,
-    };
-
-    /// One constructor, whatever the weights come from.
-    ///
-    /// `params` is either a `Weights` literal over tensors in hand or a
-    /// `nn.Package` source over a loaded `.aion`. Each child is named through
-    /// `Weights` below, so the scope a layer is stored under and the key it is
-    /// looked up by are the same field and cannot disagree.
-    pub fn bind(bld: *Builder, params: anytype, pad_mode: types.PadMode) nn.BindError!Self {
-        var src = nn.binding(Weights, params);
-        const p: nn.Params = src.params();
-
-        const cfg = Config.init(pad_mode);
+    /// The layers over `w`, each named after its field: that name is where its
+    /// weights are stored in a package, and how `weightsFromPackage` finds them.
+    fn init(w: TinySileroWeights, pad_mode: types.PadMode) Self {
         return .{
-            .stft_conv = try nn.Conv1D.bind(bld, p.child(Weights, .stft_conv), cfg.stft),
-            .conv1 = try nn.Conv1D.bind(bld, p.child(Weights, .conv1), cfg.conv1),
-            .conv2 = try nn.Conv1D.bind(bld, p.child(Weights, .conv2), cfg.conv2),
-            .conv3 = try nn.Conv1D.bind(bld, p.child(Weights, .conv3), cfg.conv3),
-            .conv4 = try nn.Conv1D.bind(bld, p.child(Weights, .conv4), cfg.conv4),
-            .lstm_cell = try nn.LSTMCell.bind(bld, p.child(Weights, .lstm), .{}),
-            .final_conv = try nn.Conv1D.bind(bld, p.child(Weights, .final_conv), cfg.final),
+            .stft_conv = .{ .weight = w.stft_w, .stride = 128, .pad_right = 64, .pad_mode = pad_mode, .name = "stft_conv" },
+            .conv1 = .{ .weight = w.conv1_w, .bias = w.conv1_b, .pad_left = 1, .pad_right = 1, .name = "conv1" },
+            .conv2 = .{ .weight = w.conv2_w, .bias = w.conv2_b, .stride = 2, .pad_left = 1, .pad_right = 1, .name = "conv2" },
+            .conv3 = .{ .weight = w.conv3_w, .bias = w.conv3_b, .stride = 2, .pad_left = 1, .pad_right = 1, .name = "conv3" },
+            .conv4 = .{ .weight = w.conv4_w, .bias = w.conv4_b, .pad_left = 1, .pad_right = 1, .name = "conv4" },
+            .lstm = .{ .weight_ih = w.lstm_w_ih, .weight_hh = w.lstm_w_hh, .bias_ih = w.lstm_b_ih, .bias_hh = w.lstm_b_hh, .name = "lstm" },
+            .final_conv = .{ .weight = w.final_w, .bias = w.final_b, .name = "final_conv" },
         };
     }
 
@@ -290,7 +230,7 @@ const TinySileroVAD = struct {
         const c4: TensorRef = try bld.relu(try self.conv4.forward(bld, c3)); // [batch, 1, 128]
         const features: TensorRef = try bld.squeeze(c4, 1); // [batch, 128]
 
-        const st: nn.LSTMState = try self.lstm_cell.forward(bld, features, state.h, state.c);
+        const st: nn.LSTMState = try self.lstm.forward(bld, features, state.h, state.c);
 
         const h3: TensorRef = try bld.unsqueeze(st.h, 1); // [batch, 1, 128]
         const act: TensorRef = try bld.relu(h3);
@@ -499,8 +439,7 @@ fn exportTinySileroPackage(
     const h_ref: TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 128 }), ModelTensorNames.h);
     const c_ref: TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 128 }), ModelTensorNames.c);
 
-
-    const tiny: TinySileroVAD = try TinySileroVAD.bind(&bld, weights, pad_mode);
+    const tiny = TinySileroVAD.init(weights, pad_mode);
     const out: TinySileroForward = try tiny.forward(&bld, x_ref, .{ .h = h_ref, .c = c_ref });
 
     try ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
@@ -779,6 +718,8 @@ fn mainImpl(args: std.process.Args) !void {
 
     var model: api.Model = try buildTinySileroModel(&ctx, source, opts.pad_mode, chunk_input_len);
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // One reusable input tensor for `x`. The LSTM state (h/c) is io-aliased and
     // carried by the runtime, so it is never bound here.
@@ -824,7 +765,7 @@ fn mainImpl(args: std.process.Args) !void {
     const t0_ns: u64 = nowNs();
     for (0..opts.bench_iters) |_| {
         // Each pass is an independent stream: clear the carried LSTM state.
-        try model.resetState();
+        try session.resetState();
 
         for (0..opts.chunks) |chunk_idx| {
             const start: usize = chunk_idx * opts.num_samples;
@@ -836,12 +777,11 @@ fn mainImpl(args: std.process.Args) !void {
                 std.debug.print("write input failed at chunk {}: {s}\n", .{ chunk_idx, @errorName(e) });
                 return e;
             };
-            try model.bindInput(ModelTensorNames.x, x_tensor);
             const t_d: u64 = if (opts.profile) nowNs() else 0;
             if (opts.profile) t_write_in_ns += (t_d - t_c);
 
             const t_e: u64 = if (opts.profile) nowNs() else 0;
-            model.run() catch |e| {
+            session.run(&.{.{ .name = ModelTensorNames.x, .value = .{ .tensor = x_tensor } }}) catch |e| {
                 std.debug.print("model run failed at chunk {}: {s}\n", .{ chunk_idx, @errorName(e) });
                 return e;
             };
@@ -850,7 +790,7 @@ fn mainImpl(args: std.process.Args) !void {
 
             const t_g: u64 = if (opts.profile) nowNs() else 0;
             var prob_tmp: [1]f32 = .{0.0};
-            const prob_t: Tensor = model.outputTensor(ModelTensorNames.prob) catch |e| {
+            const prob_t: Tensor = session.outputTensor(ModelTensorNames.prob) catch |e| {
                 std.debug.print("fetch prob failed at chunk {}: {s}\n", .{ chunk_idx, @errorName(e) });
                 return e;
             };
@@ -873,9 +813,9 @@ fn mainImpl(args: std.process.Args) !void {
 
     // Snapshot final streaming state once (for a cheap correctness signal).
     {
-        const nh: Tensor = try model.outputTensor(ModelTensorNames.next_h);
+        const nh: Tensor = try session.outputTensor(ModelTensorNames.next_h);
         try nh.readF32(h_buf[0..]);
-        const nc: Tensor = try model.outputTensor(ModelTensorNames.next_c);
+        const nc: Tensor = try session.outputTensor(ModelTensorNames.next_c);
         try nc.readF32(c_buf[0..]);
     }
 

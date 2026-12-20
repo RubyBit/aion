@@ -1,122 +1,54 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
-const std = @import("std");
+const layer = @import("layer.zig");
 
-const layer_mod = @import("layer.zig");
-const state_mod = @import("state.zig");
+const Builder = layer.Builder;
+const TensorRef = layer.TensorRef;
+const Tensor = layer.Tensor;
+const DType = layer.DType;
+const Error = layer.Error;
 
-pub const Builder = layer_mod.Builder;
-pub const TensorRef = layer_mod.TensorRef;
-pub const Tensor = layer_mod.Tensor;
-pub const LayerName = layer_mod.LayerName;
-pub const Params = state_mod.Params;
-pub const BindError = state_mod.BindError;
-
-/// `y = x @ wᵀ + b`, with `w` as `[out, in]`: the layout torch and GGUF store, so a
-/// checkpoint's weight binds as it is. The compiler turns the transposed read into
-/// a contraction against `w`'s rows; nothing is copied.
+/// `y = alpha * x @ wᵀ (+ b)`, with `w` as `[out, in]`: the layout torch and GGUF
+/// store, so a checkpoint's weight binds as it is. The compiler turns the transposed
+/// read into a contraction against `w`'s rows; nothing is copied.
+///
+/// A tied output head is a `Linear` holding the embedding's table: one tensor is one
+/// weight.
 pub const Linear = struct {
-    w: TensorRef,
-    b: ?TensorRef = null,
-    opts: Options = .{},
-    id: LayerName = .{},
+    weight: Tensor,
+    bias: ?Tensor = null,
+    name: ?[]const u8 = null,
+    /// Store the weight as this quantized type (`.q8_0`); the bias stays as it is.
+    dtype: ?DType = null,
+    /// Output scale, folded into the matmul.
+    alpha: f32 = 1.0,
 
-    const Self = @This();
-
-    /// `weight` has no default, so a `Linear` that was handed no weight does not
-    /// compile rather than failing at bind time.
-    pub const Weights = struct {
-        weight: Tensor,
-        bias: ?Tensor = null,
-    };
-
-    pub const Options = struct {
-        /// Scope segment for this layer, used when `Params` does not name it.
-        /// Leave null to auto-number from the type (`Linear#0`, `Linear#1`, ...).
-        name: ?[]const u8 = null,
-        /// Output scale, folded into the matmul (`alpha * x @ w`). Free — the op
-        /// already carries it, so prefer this over a separate multiply.
-        alpha: f32 = 1.0,
-        /// Accumulator pre-scale on the matmul.
-        beta: f32 = 0.0,
-    };
-
-    pub fn bind(bld: *Builder, params: anytype, opts: Options) BindError!Self {
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        return .{
-            .w = try p.get(bld, Weights, .weight),
-            .b = try p.getOpt(bld, Weights, .bias),
-            .opts = opts,
-            .id = id,
-        };
+    pub fn forward(self: Linear, bld: *Builder, x: TensorRef) Error!TensorRef {
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const w = try layer.weight(bld, self.weight, "weight", self.dtype);
+        const y = try bld.matmul(x, try bld.transpose2d(w), self.alpha);
+        const b = self.bias orelse return y;
+        return bld.add(y, try layer.weight(bld, b, "bias", null));
     }
 
-    /// Reuse an already-bound weight instead of resolving one, for weight tying: an
-    /// `Embedding`'s `[vocab, dim]` table is already a `[out, in]` output head.
-    pub fn bindShared(bld: *Builder, w: TensorRef, bias: ?TensorRef, opts: Options) BindError!Self {
-        const id, const scope = try LayerName.open(Self, bld, opts.name);
-        defer bld.endScope(scope);
-        return .{ .w = w, .b = bias, .opts = opts, .id = id };
-    }
-
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-
-        // `matmul` aligns operand ranks itself, so the `[in, out]` view works
-        // against a `[batch, seq, in]` activation with no reshape here.
-        const y: TensorRef = try bld.matmul(x, try bld.transpose2d(self.w), self.opts.alpha, self.opts.beta);
-
-        if (self.b) |b0| return bld.add(y, b0);
-        return y;
+    /// The width it projects to: the rows of its `[out, in]` weight.
+    pub fn outFeatures(self: Linear) Error!usize {
+        if (self.weight.shape.len != 2) return Error.InvalidArgument;
+        return self.weight.shape[0];
     }
 };
 
-/// Row lookup into a `[vocab, dim]` table: `out[b, t, :] = table[ids[b, t], :]`.
-///
-/// The table may be quantized (a q8_0 table blocked along `dim` is the usual
-/// choice); `weightRef` hands it back so a tied output head can reuse it via
-/// `Linear.bindShared(bld, emb.weightRef(), null, .{})`.
+/// Row lookup into a `[vocab, dim]` table: `out[.., t, :] = table[ids[.., t], :]`.
 pub const Embedding = struct {
-    table: TensorRef,
-    id: LayerName = .{},
-
-    const Self = @This();
-
-    pub const Weights = struct {
-        weight: Tensor,
-    };
-
-    pub const Options = struct {
-        name: ?[]const u8 = null,
-    };
-
-    pub fn bind(bld: *Builder, params: anytype, opts: Options) BindError!Self {
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        const table = try p.get(bld, Weights, .weight);
-        const shape = bld.knownShape(table) orelse return error.InvalidArgument;
-        if (shape.len != 2) return error.InvalidArgument;
-
-        return .{ .table = table, .id = id };
-    }
-
-    pub fn weightRef(self: Self) TensorRef {
-        return self.table;
-    }
+    weight: Tensor,
+    name: ?[]const u8 = null,
+    dtype: ?DType = null,
 
     /// `ids` is i32 `[.., seq]`; the output gains a trailing `dim` axis.
-    pub fn forward(self: Self, bld: *Builder, ids: TensorRef) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-        return bld.gather(self.table, ids, 0, 0);
+    pub fn forward(self: Embedding, bld: *Builder, ids: TensorRef) Error!TensorRef {
+        if (self.weight.shape.len != 2) return Error.InvalidArgument;
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        return bld.gather(try layer.weight(bld, self.weight, "weight", self.dtype), ids, 0, 0);
     }
 };

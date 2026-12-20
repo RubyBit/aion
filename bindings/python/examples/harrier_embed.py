@@ -42,7 +42,7 @@ DEMO_DOCUMENTS = [
 
 
 def encode(
-    model: aion.LoadedModel,
+    session: aion.Session,
     rows: Sequence[Sequence[int]],
     *,
     pad_id: int,
@@ -58,7 +58,7 @@ def encode(
         tokens[batch_index, :length] = row
         attention_mask[batch_index, :length] = 1
 
-    out = model.run_numpy({
+    out = session.run({
         "tokens": tokens,
         "attention_mask": attention_mask,
     }, outputs=["embedding"])
@@ -111,9 +111,9 @@ def main() -> None:
           f"normalize: {meta.get('normalize')}  quant: {meta.get('quant')}")
     print(f"query prefix: {prefix!r}\n")
 
-    with model:
+    with model, model.session() as session:
         encoded = tok.encode_batch([prefix + args.query, *documents])
-        vectors = encode(model, [item.ids for item in encoded], pad_id=pad_id)
+        vectors = encode(session, [item.ids for item in encoded], pad_id=pad_id)
         q_vec, d_vecs = vectors[0], vectors[1:]
 
     # Both sides are already unit-norm, so the dot product IS the cosine.

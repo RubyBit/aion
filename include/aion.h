@@ -22,13 +22,30 @@
 // Goals:
 // - Make it easy to call Aion from Python (ctypes/cffi) and Rust (bindgen).
 // - Keep the surface small and stable.
-// - Provide deterministic error codes + an optional per-context last-error message.
+// - Provide deterministic error codes + a per-thread last-error message.
 //
 // Notes on lifetimes:
-// - All tensors are owned by the Aion context's internal storage manager.
+// - Data goes in as the caller's host memory (DLPack views: run inputs, state,
+//   weights) and comes out as AionTensor: a model's outputs, owned by the context.
 // - `aion_tensor_destroy()` frees the *handle* and gives up its hold: the storage
-//   is freed once no handle, builder, or model holds it and no program reads it.
-// - Destroy all models/tensors before destroying the context.
+//   is freed once nothing holds it.
+// - Destroy all models, sessions and tensors before destroying the context.
+//
+// Threads:
+// - Any thread may call into a context, and several may at once. A session is one
+//   thread's at a time; different sessions, of the same model or of different
+//   models, run at the same time on different threads.
+// - The context keeps a lock over what its objects share (tensors, weights,
+//   compiled plans, device memory). A call that reaches that state holds it. A
+//   session's run lets go of it while its program executes, and an output read
+//   while it waits on the device, so concurrent runs only serialize their
+//   bookkeeping. Compiling a plan for new shapes happens under it.
+// - On the CPU, how many runs execute at once is the context's `lanes` (see
+//   `aion_context_create`). On a GPU, runs record on their own threads and share
+//   the device's queue.
+// - A run reads the inputs it is given in place: do not write them while that
+//   run executes. It never writes them, so runs may share one.
+// - Destroying the context needs every other call on it to have returned.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -57,7 +74,8 @@ extern "C" {
 
 typedef struct AionContext AionContext;
 typedef struct AionTensor AionTensor;
-typedef struct AionLoadedModel AionLoadedModel;
+typedef struct AionModel AionModel;
+typedef struct AionSession AionSession;
 
 typedef enum AionStatus {
     AION_OK = 0,
@@ -76,7 +94,7 @@ typedef enum AionDType {
   AION_DTYPE_I32 = 5,
 } AionDType;
 
-// Device selector. A tensor/model lives on exactly one device at a time.
+// Device selector. A model lives on exactly one device.
 // For CPU, `index` is ignored; for GPU it names the registered GPU.
 typedef enum AionDeviceKind {
     AION_DEVICE_CPU = 0,
@@ -114,10 +132,16 @@ AION_API uint32_t aion_version_patch(void);
 
 AION_API const char* aion_status_string(AionStatus status);
 
-// Structured detail for the CALLING THREAD's last failure, like errno: a context
-// may be driven from several threads and each sees only its own errors.
-// `code`/`operation` are static strings, valid for the process lifetime.
-// phase: 0=none, 1=validation, 2=lowering, 3=execution.
+// Errors belong to the CALLING THREAD, like errno: a context may be driven from
+// several threads and each sees only its own. Every call that returns a status
+// starts by clearing the thread's error, and every failure leaves a message
+// that begins with the failing call's name (without `aion_`), e.g.
+// "session_run: ...". Some failures also leave structured detail. The two
+// functions below read them and clear nothing.
+//
+// Structured detail: phase 0 (none) when the failure left none; 1=validation,
+// 2=lowering, 3=execution. `code`/`operation` are static strings, valid for the
+// process lifetime.
 typedef struct AionDiagnostic {
     uint32_t phase;
     uint32_t output_value;
@@ -126,26 +150,29 @@ typedef struct AionDiagnostic {
     const char* operation;
     size_t operation_len;
 } AionDiagnostic;
-AION_API AionStatus aion_context_last_diagnostic(const AionContext* ctx, AionDiagnostic* out);
+AION_API AionStatus aion_last_diagnostic(AionDiagnostic* out);
 
-// Copy the CALLING THREAD's last error message into `buf`. Pairs with
-// aion_context_last_diagnostic and is prefixed with the entry point that failed.
+// Copy the calling thread's last error message into `buf`.
 // - Always writes `out_len` if non-null.
 // - Writes a NUL terminator when `cap > 0`.
 // - If truncated, the message is still NUL-terminated.
-AION_API AionStatus aion_context_last_error_message(
-    const AionContext* ctx,
-    char* buf,
-    size_t cap,
-    size_t* out_len);
+AION_API AionStatus aion_last_error_message(char* buf, size_t cap, size_t* out_len);
 
 // -----------------------------------------------------------------------------
 // Context
 // -----------------------------------------------------------------------------
 
-AION_API AionStatus aion_context_create_cpu(size_t thread_count, AionContext** out_ctx);
+// `thread_count`: CPU threads, the calling thread included. `lanes`: how many
+// runs may execute on the CPU at once. The threads are split into that many
+// groups, as evenly as they divide, and a run holds one group for its program
+// (a run with no free group waits for one). 1 gives every run all the threads:
+// the lowest latency for one request at a time. More lanes serve more requests
+// per second, because one run's steps do not keep every core busy. Capped at
+// `thread_count`; both must be at least 1.
+AION_API AionStatus aion_context_create_cpu(size_t thread_count, size_t lanes, AionContext** out_ctx);
 
-// Create a context, optionally registering GPUs.
+// Create a context, optionally registering GPUs. `thread_count` and `lanes` as
+// for `aion_context_create_cpu`.
 //
 // - `gpus` points to `gpu_count` option structs (may be NULL when `gpu_count == 0`).
 //   `gpus[i]` becomes the device selected by `(AION_DEVICE_GPU, i)`.
@@ -154,6 +181,7 @@ AION_API AionStatus aion_context_create_cpu(size_t thread_count, AionContext** o
 // - At most 16 GPUs may be registered per call.
 AION_API AionStatus aion_context_create(
     size_t thread_count,
+    size_t lanes,
     const AionGpuOptions* gpus,
     size_t gpu_count,
     AionContext** out_ctx);
@@ -213,72 +241,48 @@ AION_API AionStatus aion_gpu_adapters(AionGpuAdapterInfo* out, size_t cap, size_
 
 // Host memory: every function that takes or fills host data does it through a
 // `DLTensor` view (dlpack/dlpack.h). The view is borrowed for the call only (except
-// a weight view bound with `aion_builder_param_named`, see there), must be on
-// `kDLCPU`, single-lane, and its shape must equal the tensor's. `strides` are in
+// a weight bound with `aion_builder_param`, see there), must be on `kDLCPU`,
+// single-lane, and its shape must be what the call expects. `strides` are in
 // elements and may be NULL (row-major); `byte_offset` is honoured. Element types:
 // float64, float32, float16, bfloat16, int64, int32, int8. Floats convert among
 // themselves (so a bfloat16 checkpoint or a float64 array reads straight into an
-// f32 or f16 tensor, rounding to nearest even when narrowing); integers convert
+// f32 or f16 value, rounding to nearest even when narrowing); integers convert
 // among themselves, and a value the narrower type cannot hold is an error. The
-// kinds never mix.
+// kinds never mix. A view's rank is at most AION_MAX_RANK.
+#define AION_MAX_RANK 8
 
-// Create a tensor of `shape` (contents unspecified; fill it with aion_tensor_write).
-AION_API AionStatus aion_tensor_create(
-    AionContext* ctx,
-    AionDType dtype,
-    size_t rank,
-    const size_t* shape,
-    AionTensor** out_tensor);
-
+// A tensor is a model's output (`aion_session_output_tensor`): host memory, owned
+// by the context, that no later run changes. Read it, export it, destroy it.
 AION_API void aion_tensor_destroy(AionTensor* t);
-
-// Migrate a tensor to `(kind, index)` (move semantics: the source-device copy
-// is freed). After moving off the CPU, host read/write fail until the tensor is
-// migrated back with `aion_tensor_to(t, AION_DEVICE_CPU, 0)`. Idempotent when
-// already on the target device.
-AION_API AionStatus aion_tensor_to(AionTensor* t, AionDeviceKind kind, uint32_t index);
-
-// Report the device a tensor is currently resident on. Either out-pointer may
-// be NULL if that field is not needed.
-AION_API AionStatus aion_tensor_device(const AionTensor* t, AionDeviceKind* out_kind, uint32_t* out_index);
 
 AION_API AionDType aion_tensor_dtype(const AionTensor* t);
 AION_API size_t aion_tensor_rank(const AionTensor* t);
 AION_API AionStatus aion_tensor_shape(const AionTensor* t, size_t* out_dims, size_t out_rank);
 
-// Copy host memory `src` into the tensor (scalar dtypes; see "Host memory").
-AION_API AionStatus aion_tensor_write(AionTensor* t, const DLTensor* src);
-
-// Copy the tensor out into host memory `dst` (scalar dtypes; see "Host memory").
+// Copy the tensor out into host memory `dst` of its shape (scalar dtypes; see
+// "Host memory").
 AION_API AionStatus aion_tensor_read(const AionTensor* t, const DLTensor* dst);
 
-// Set every element to zero, wherever the tensor lives.
-AION_API AionStatus aion_tensor_zero(AionTensor* t);
-
-// Import a DLPack tensor (on kDLCPU) as a new tensor of `*dtype`, or of its own
-// dtype when `dtype` is NULL (bfloat16 and float64 as f32, int64 as i32). On
-// success the core OWNS `src`, as a DLPack consumer, and calls its deleter once.
-// When `src` already is what the tensor needs (that dtype, row-major, aligned to
-// its element) the tensor BORROWS its memory, with no copy: the deleter runs once
-// the tensor and every export of it are done. Aion never writes borrowed memory
-// (a write to the tensor goes to a private copy first), so the producer's own
-// later writes show through until then. Otherwise the data is converted in one
-// copy and the deleter runs before the call returns. A rank-0 tensor imports as
-// shape [1]. On error the caller keeps `src`.
-AION_API AionStatus aion_tensor_from_dlpack(AionContext* ctx, DLManagedTensorVersioned* src, const AionDType* dtype, AionTensor** out_tensor);
-
-// Export a host tensor (scalar dtype, on the CPU) as DLPack without copying. The
-// export is read-only (`DLPACK_FLAG_BITMASK_READ_ONLY`) and row-major, and its
-// bytes stay valid and unchanged until its deleter runs, whatever happens to the
-// tensor meanwhile: a later write to the tensor (or a model run producing it)
-// goes to a fresh copy, and the tensor may be destroyed first. Call the deleter
-// exactly once; it may be called from any thread, but before the library is
-// unloaded. A device tensor fails with AION_INVALID_ARGUMENT (migrate it first);
-// a quantized one with AION_UNSUPPORTED.
+// Export the tensor (scalar dtype) as DLPack without copying. The export is
+// read-only (`DLPACK_FLAG_BITMASK_READ_ONLY`) and row-major, and its bytes stay
+// valid and unchanged until its deleter runs; the tensor may be destroyed first.
+// Call the deleter exactly once; it may be called from any thread, but before the
+// library is unloaded. A quantized one fails with AION_UNSUPPORTED.
 AION_API AionStatus aion_tensor_to_dlpack(const AionTensor* t, DLManagedTensorVersioned** out);
 
 // -----------------------------------------------------------------------------
-// Loaded model runtime (.aion packages)
+// Models and sessions (.aion packages)
+//
+// An AionModel holds a model's weights and the programs compiled for each input
+// shape it has run at. An AionSession is one request against it: its recurrent
+// state (KV caches, a stream's carry), its position, and its last outputs. A run
+// is given its inputs, and holds nothing of them after. Create a session per concurrent sequence; they share the model's
+// weights and compiled programs, so a second session costs its state, not
+// another copy of the model.
+//
+// Lifetimes: each session keeps its model alive, so aion_model_destroy may come
+// before the sessions' aion_session_destroy. Inputs are host memory: a model on
+// a GPU uploads what it reads there for each run.
 // -----------------------------------------------------------------------------
 
 // Load options. Pass NULL for the defaults: CPU, auto-init inputs, auto
@@ -286,10 +290,10 @@ AION_API AionStatus aion_tensor_to_dlpack(const AionTensor* t, DLManagedTensorVe
 // zero-initialized memory and set the fields you need (note the two
 // enabled-by-default flags below).
 // - device_kind/device_index: place the model on a device. The model's backend
-//   and weight layout follow the device; bound CPU inputs are auto-migrated on
-//   run and outputs are flushed back to host for reading.
-// - auto_init_inputs: 1 = auto-allocate + zero unbound inputs (default when
-//   opts == NULL).
+//   and weight layout follow the device; a run's inputs are uploaded for it and
+//   outputs are read back to the host when fetched.
+// - auto_init_inputs: 1 = an input a run is not given is zeros (default when
+//   opts == NULL); 0 = it is an error.
 // - auto_positions: 1 = auto-feed role-declared cache_write_index /
 //   cache_visible_end / positions inputs from the tracked sequence position and
 //   advance it per run (default when opts == NULL).
@@ -313,53 +317,81 @@ typedef struct AionLoadModelOptions {
     uint64_t plan_cache_budget_bytes;
 } AionLoadModelOptions;
 
-AION_API AionStatus aion_loaded_model_load_path(AionContext* ctx, const char* path, const AionLoadModelOptions* opts, AionLoadedModel** out_model);
-AION_API AionStatus aion_loaded_model_load_path_absolute(AionContext* ctx, const char* absolute_path, const AionLoadModelOptions* opts, AionLoadedModel** out_model);
+AION_API AionStatus aion_model_load_path(AionContext* ctx, const char* path, const AionLoadModelOptions* opts, AionModel** out_model);
+AION_API AionStatus aion_model_load_path_absolute(AionContext* ctx, const char* absolute_path, const AionLoadModelOptions* opts, AionModel** out_model);
 
-AION_API void aion_loaded_model_destroy(AionLoadedModel* m);
+/* Drop the caller's reference. The model is freed once its sessions are gone too. */
+AION_API void aion_model_destroy(AionModel* m);
 
-AION_API size_t aion_loaded_model_input_count(const AionLoadedModel* m);
-AION_API size_t aion_loaded_model_output_count(const AionLoadedModel* m);
+AION_API size_t aion_model_input_count(const AionModel* m);
+AION_API size_t aion_model_output_count(const AionModel* m);
 
-AION_API AionStatus aion_loaded_model_input_name(const AionLoadedModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
-AION_API AionStatus aion_loaded_model_output_name(const AionLoadedModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
+AION_API AionStatus aion_model_input_name(const AionModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
+AION_API AionStatus aion_model_output_name(const AionModel* m, size_t index, char* buf, size_t cap, size_t* out_len);
 
-AION_API AionStatus aion_loaded_model_input_dtype(const AionLoadedModel* m, size_t index, AionDType* out_dtype);
-AION_API AionStatus aion_loaded_model_input_rank(const AionLoadedModel* m, size_t index, size_t* out_rank);
-AION_API AionStatus aion_loaded_model_output_dtype(const AionLoadedModel* m, size_t index, AionDType* out_dtype);
-AION_API AionStatus aion_loaded_model_output_rank(const AionLoadedModel* m, size_t index, size_t* out_rank);
+AION_API AionStatus aion_model_input_dtype(const AionModel* m, size_t index, AionDType* out_dtype);
+AION_API AionStatus aion_model_input_rank(const AionModel* m, size_t index, size_t* out_rank);
+AION_API AionStatus aion_model_output_dtype(const AionModel* m, size_t index, AionDType* out_dtype);
+AION_API AionStatus aion_model_output_rank(const AionModel* m, size_t index, size_t* out_rank);
+/* Whether output `index` is io-aliased recurrent state (a carry the runtime
+   writes back into its input slot each run). Lets callers skip copying such
+   outputs out by default. */
+AION_API AionStatus aion_model_output_is_state(const AionModel* m, size_t index, uint8_t* out_is_state);
 
-AION_API AionStatus aion_loaded_model_bind_input(AionLoadedModel* m, const char* name, const AionTensor* tensor);
-AION_API AionStatus aion_loaded_model_run(AionLoadedModel* m);
-/* Zero all recurrent (io-aliased) input state, e.g. KV caches and LSTM h/c.
-   Use between independent sequences. No-op before the first run. */
-AION_API AionStatus aion_loaded_model_reset_state(AionLoadedModel* m);
+/* A new session on `m`, with no inputs bound and zeroed state. */
+AION_API AionStatus aion_session_create(AionModel* m, AionSession** out_session);
+AION_API void aion_session_destroy(AionSession* s);
+
+/* One input a run is given: its name, and a view of the caller's host memory
+   (see "Host memory"; its dtype converts to the input's as there, and a rank-0
+   view counts as shape [1]). */
+typedef struct AionInput {
+    const char* name;
+    DLTensor view;
+} AionInput;
+
+/* Run the model on `inputs` (`input_count` of them; `inputs` may be NULL when
+   0). The run reads them only during the call, in place when a view already is
+   what the input stores (its dtype, row-major, aligned to its element) and
+   otherwise converted in one copy; the session holds nothing of them after.
+   Do not write them while the call runs.
+   - An input not given is zeros (an error when the model was loaded with
+     auto_init_inputs = 0). Position controls not given follow the session's
+     position (see AionLoadModelOptions.auto_positions).
+   - Recurrent state is not given here: the session carries it, from zeros or
+     from aion_session_set_state. */
+AION_API AionStatus aion_session_run(AionSession* s, const AionInput* inputs, size_t input_count);
+/* Set the value recurrent-state input `name` starts the next run from, copied
+   in from host memory `value`: a KV cache restored, or shared from another
+   session's state output, or a stream's first carry. Its shape sets the state's
+   size; later runs carry the state on from there. */
+AION_API AionStatus aion_session_set_state(AionSession* s, const char* name, const DLTensor* value);
+/* Zero all recurrent (io-aliased) input state, e.g. KV caches and LSTM h/c,
+   drop a value set with aion_session_set_state and not yet run from, and rewind
+   the position. Use between independent sequences. */
+AION_API AionStatus aion_session_reset_state(AionSession* s);
 /* Declare a sequence-cache policy for an io-aliased recurrent-state input by
    name, so the runtime can size its state slot on demand instead of the caller
    pre-allocating the maximum. kind: 0=none (fixed), 1=growable, 2=rolling.
    Growable uses initial/growth_numerator/growth_denominator/max_capacity; rolling
    uses retained_history_tokens, the prior positions the model needs kept (physical
    capacity is the runtime's business). Unused fields are ignored per kind. */
-AION_API AionStatus aion_loaded_model_set_state_input_policy(AionLoadedModel* m, const char* name, uint32_t kind, uint64_t initial_capacity_tokens, uint64_t growth_numerator, uint64_t growth_denominator, uint64_t max_capacity_tokens, uint64_t retained_history_tokens);
+AION_API AionStatus aion_session_set_state_input_policy(AionSession* s, const char* name, uint32_t kind, uint64_t initial_capacity_tokens, uint64_t growth_numerator, uint64_t growth_denominator, uint64_t max_capacity_tokens, uint64_t retained_history_tokens);
 /* The most recent run's output `name`, as a host snapshot the caller owns
    (release with aion_tensor_destroy). Later runs never change it: fetch again
    after each run for the new value. */
-AION_API AionStatus aion_loaded_model_output_tensor(AionLoadedModel* m, const char* name, AionTensor** out_tensor);
+AION_API AionStatus aion_session_output_tensor(AionSession* s, const char* name, AionTensor** out_tensor);
 
 /* Tokens consumed so far by position auto-management (0 when disabled). */
-AION_API AionStatus aion_loaded_model_position(const AionLoadedModel* m, uint64_t* out_tokens);
+AION_API AionStatus aion_session_position(const AionSession* s, uint64_t* out_tokens);
 /* Overwrite the auto-tracked position (session restore / rollback). */
-AION_API AionStatus aion_loaded_model_set_position(AionLoadedModel* m, uint64_t tokens);
-/* Whether output `index` is io-aliased recurrent state (a carry the runtime
-   writes back into its input slot each run). Lets callers skip copying such
-   outputs out by default. */
-AION_API AionStatus aion_loaded_model_output_is_state(const AionLoadedModel* m, size_t index, uint8_t* out_is_state);
+AION_API AionStatus aion_session_set_position(AionSession* s, uint64_t tokens);
 
 // -----------------------------------------------------------------------------
 // Model authoring (Builder -> compile / export)
 //
 // Build a computation graph in code, then either compile it to a runnable model
-// in-process (`aion_builder_compile`, reusing the AionLoadedModel run surface)
+// in-process (`aion_builder_compile`, giving an AionModel to run sessions on)
 // or serialize it to a `.aion` file (`aion_builder_export_path`). Values are
 // plain AionValueId (a u32 scoped to the builder), not heap handles. Every op
 // goes through the single `aion_builder_op` entry, whose AionOpSpec attribute
@@ -457,10 +489,11 @@ typedef struct AionAttentionWindow {
     uint32_t chunk;
 } AionAttentionWindow;
 
-// Per-op attributes. Only the member matching AionOpSpec.op is read.
+// Per-op attributes. Only the member matching AionOpSpec.op is read;
+// AION_OP_DIM and AION_OP_IOTA, which have none of their own, read `argmax`.
 typedef union AionOpAttr {
     struct { size_t kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w, pad_top, pad_bottom, pad_left, pad_right; uint32_t ceil_mode; } maxpool2d;
-    struct { float alpha; float beta; } matmul;
+    struct { float alpha; } matmul;  // alpha * (a @ b)
     struct { AionBinaryOp op; } elemwise;
     struct { AionUnaryOp op; } unary;
     struct { int32_t axis; } softmax;
@@ -506,49 +539,38 @@ AION_API AionStatus aion_builder_create(AionContext* ctx, AionBuilder** out_buil
 AION_API void aion_builder_destroy(AionBuilder* b);
 
 AION_API AionStatus aion_builder_input(AionBuilder* b, AionDType dtype, size_t rank, const size_t* shape, AionValueId* out_value);
-// Bind an already-created owned tensor (float or quantized) as a graph weight.
-AION_API AionStatus aion_builder_param(AionBuilder* b, const AionTensor* tensor, AionValueId* out_value);
 AION_API AionStatus aion_builder_name(AionBuilder* b, AionValueId value, const char* name);
 
-// Options for binding a parameter. Zero-initialized means "bind as is".
-typedef struct AionParamOptions {
-    // Bind an f32 tensor as this quantized dtype (q8_0 or q4_0) instead. Its
-    // blocks run along the axis the ops reading it contract over, settled when
-    // the first such op is added (or at compile/export if none is); a reader
-    // that disagrees fails where it is added. AION_DTYPE_F32 leaves it as it is.
-    AionDType quantize_to;
-} AionParamOptions;
-
-// A weight to bind: exactly one of an existing `tensor`, or host memory `view`.
+// Bind host memory `view` as a weight of `*dtype`, or of the view's own dtype when
+// `dtype` is NULL (float64 and bfloat16 as f32, int64 as i32).
+//
+// `name` is the weight's key in the package, qualified by the open scopes
+// (`layers.3/attn/weight`): load- and swap-by-name look weights up by it. NULL
+// gives a positional name (`param@<id>`), which shifts when construction order
+// changes, so name anything you mean to look up.
 //
 // On success the builder OWNS `view`, as a DLPack consumer: it calls
-// `view->deleter` (when non-null) once it no longer needs the memory. On failure
-// ownership stays with the caller. `view->version.major` must be 1.
-//
-// A view bound unquantized is copied in during the call, as a tensor of its own
-// dtype (bfloat16 widens to f32), and released before the call returns. A view
-// bound with `AionParamOptions.quantize_to` is NOT read yet: the ops that read it
-// decide the axis it blocks along, so it is read -- a chunk at a time, converted to
-// f32, never whole -- when the first such op is added (or at compile/export), and
-// released right after, or when the builder is destroyed if nothing ever read it.
-// Until then its memory must not change.
-typedef struct AionWeight {
-    const AionTensor* tensor;
-    DLManagedTensorVersioned* view;
-} AionWeight;
-
-// Bind a weight under a semantic, scope-qualified name (`layers.3/attn/weight`).
-// Unlike aion_builder_param, whose generated name is positional and shifts when
-// construction order changes, this is the stable key load/swap-by-name uses.
-AION_API AionStatus aion_builder_param_named(AionBuilder* b, const AionWeight* weight, const char* name, const AionParamOptions* opts, AionValueId* out_value);
+// `view->deleter` (when non-null) once nothing needs the memory any more. On
+// failure ownership stays with the caller. `view->version.major` must be 1. Aion
+// never writes the memory. How long it is read depends on the dtype:
+//   - Unquantized, when the view already is that dtype, row-major and aligned to
+//     its element: borrowed, not copied. Its memory must stay unchanged until the
+//     deleter runs, once the builder and every model compiled from it are done.
+//   - Unquantized otherwise: converted in one copy; the deleter runs before the
+//     call returns.
+//   - Quantized (q8_0, q4_0; float views only): not read yet. Its blocks run along
+//     the axis the ops reading it contract over, so it is read -- a chunk at a
+//     time, converted to f32, never whole -- when the first such op is added (or at
+//     compile/export, along the matmul-B axis, if none is), and released right
+//     after, or when the builder is destroyed if nothing read it. A later reader
+//     that disagrees on the axis fails where it is added.
+AION_API AionStatus aion_builder_param(AionBuilder* b, DLManagedTensorVersioned* view, const AionDType* dtype, const char* name, AionValueId* out_value);
 
 
 // Scopes nest, so a module tree produces `state_dict`-style parameter paths.
 // begin_* hands back the depth it opened at; pass that to end_scope, which closes
 // every scope at or below it (so an early return cannot leak a level).
 AION_API AionStatus aion_builder_begin_scope(AionBuilder* b, const char* name, size_t* out_depth);
-// Opens `{base}#{n}`, numbered per parent scope; writes the resolved segment.
-AION_API AionStatus aion_builder_begin_auto_scope(AionBuilder* b, const char* base, size_t* out_depth, char* buf, size_t cap, size_t* out_len);
 AION_API AionStatus aion_builder_end_scope(AionBuilder* b, size_t depth);
 AION_API AionStatus aion_builder_scope_path(const AionBuilder* b, char* buf, size_t cap, size_t* out_len);
 
@@ -615,18 +637,9 @@ AION_API AionStatus aion_builder_add_metadata(AionBuilder* b, const char* key, c
 // Terminals. `compile` builds an in-process runnable model (concrete shapes
 // only). `export_path` serializes a `.aion` (supports dim symbols). Both consume
 // the marked outputs + accumulated aliases/roles/metadata.
-AION_API AionStatus aion_builder_compile(AionBuilder* b, AionDeviceKind device_kind, uint32_t device_index, AionLoadedModel** out_model);
+AION_API AionStatus aion_builder_compile(AionBuilder* b, AionDeviceKind device_kind, uint32_t device_index, AionModel** out_model);
 AION_API AionStatus aion_builder_export_path(AionBuilder* b, const char* path);
 AION_API AionStatus aion_builder_export_path_absolute(AionBuilder* b, const char* path);
-
-// Quantized-tensor creation. `aion_tensor_quantize` quantizes host memory `src`
-// (any float dtype, see "Host memory") into a tensor of its shape (q8_0 today);
-// `aion_tensor_create_quant` ingests pre-packed quant bytes.
-// `quant_axis` selects the block axis (every block_elems along it forms one
-// block). For a matmul-B weight this is the K reduction axis (rank-2); for an
-// embedding table blocked along the feature dim it is the last axis.
-AION_API AionStatus aion_tensor_quantize(AionContext* ctx, AionDType dtype, size_t quant_axis, const DLTensor* src, AionTensor** out_tensor);
-AION_API AionStatus aion_tensor_create_quant(AionContext* ctx, AionDType dtype, size_t rank, const size_t* shape, size_t quant_axis, const uint8_t* packed, size_t packed_len, AionTensor** out_tensor);
 
 #ifdef __cplusplus
 }

@@ -29,8 +29,9 @@ def test_slice_concrete(ctx):
         x = b.input((4, 3)).rename("x")
         y = b.slice(x, (1, 0), (2, 3)).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         xv = np.arange(12, dtype=np.float32).reshape(4, 3)
-        assert np.allclose(m.run({"x": xv})["y"], xv[1:3, :])
+        assert np.allclose(s.run({"x": xv})["y"], xv[1:3, :])
 
 
 def test_unsqueeze_squeeze_roundtrip(ctx):
@@ -38,8 +39,9 @@ def test_unsqueeze_squeeze_roundtrip(ctx):
         x = b.input((2, 4)).rename("x")
         y = b.squeeze(b.unsqueeze(x, 0), 0).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         xv = np.arange(8, dtype=np.float32).reshape(2, 4)
-        got = m.run({"x": xv})["y"]
+        got = s.run({"x": xv})["y"]
         assert got.shape == (2, 4) and np.allclose(got, xv)
 
 
@@ -54,10 +56,11 @@ def test_shape_iota_dim_and_batched_gather(ctx):
             "seq_len": b.dim(tokens, axis=1),
         }
         model = b.compile(outputs)
+        session = model.session()
 
         data_value = np.arange(24, dtype=np.float32).reshape(2, 4, 3)
         indices_value = np.array([[3, 1], [0, 2]], dtype=np.int32)
-        got = model.run_numpy({
+        got = session.run({
             "data": data_value,
             "indices": indices_value,
             "tokens": np.zeros((2, 4), dtype=np.int32),
@@ -92,13 +95,14 @@ def test_dynamic_batched_last_token_pooling_roundtrips_package(ctx, tmp_path):
         })
 
     model = aion.load_model(str(path), thread_count=1)
+    session = model.session()
     try:
         for batch, seq in ((1, 3), (3, 5)):
             data_value = np.arange(batch * seq * 3, dtype=np.float32).reshape(batch, seq, 3)
             lengths_value = np.arange(1, batch + 1, dtype=np.int32)
             lengths_value = np.minimum(lengths_value, seq)
             mask_value = (np.arange(seq)[None, :] < lengths_value[:, None]).astype(np.int32)
-            got = model.run_numpy({
+            got = session.run({
                 "data": data_value,
                 "tokens": np.zeros((batch, seq), dtype=np.int32),
                 "mask": mask_value,
@@ -124,9 +128,10 @@ def test_compare_i32(ctx, op, fn):
         c = b.input((2, 3), dtype=aion.int32).rename("c")
         y = b.compare(op, a, c).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         av = np.array([[1, 5, 3], [4, 2, 6]], np.int32)
         cv = np.full((2, 3), 3, np.int32)
-        got = m.run_numpy({"a": av, "c": cv})["y"]
+        got = s.run({"a": av, "c": cv})["y"]
         assert np.array_equal(got, fn(av, cv).astype(np.int32))
 
 
@@ -141,9 +146,10 @@ def test_elemwise_suffix_broadcast(ctx, method, pyfn):
         v = b.input((3,)).rename("v")
         y = getattr(b, method)(x, v).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         xv = (np.arange(6, dtype=np.float32) + 1).reshape(2, 3)
         vv = np.array([1.0, 2.0, 4.0], np.float32)
-        assert np.allclose(m.run({"x": xv, "v": vv})["y"], pyfn(xv, vv), atol=1e-6)
+        assert np.allclose(s.run({"x": xv, "v": vv})["y"], pyfn(xv, vv), atol=1e-6)
 
 def test_general_right_aligned_broadcast(ctx):
     with Builder(ctx) as b:
@@ -151,9 +157,10 @@ def test_general_right_aligned_broadcast(ctx):
         c = b.input((1, 3, 1)).rename("c")
         y = b.sub(a, c).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         av = np.arange(10, dtype=np.float32).reshape(2, 1, 5)
         cv = np.array([[[1.0], [10.0], [100.0]]], dtype=np.float32)
-        got = m.run({"a": av, "c": cv})["y"]
+        got = s.run({"a": av, "c": cv})["y"]
         assert got.shape == (2, 3, 5)
         assert np.array_equal(got, av - cv)
 
@@ -165,8 +172,9 @@ def test_reversed_scalar_i32_broadcast(ctx):
         quotient = b.div(scalar, values).rename("quotient")
         less = b.compare("lt", scalar, values).rename("less")
         m = b.compile({"quotient": quotient, "less": less})
+        s = m.session()
         vv = np.array([[2, 0, -2], [5, -5, 1]], dtype=np.int32)
-        got = m.run({"scalar": np.array([10], np.int32), "values": vv})
+        got = s.run({"scalar": np.array([10], np.int32), "values": vv})
         expected = np.array([[5, 0, -5], [2, -2, 10]], dtype=np.int32)
         assert np.array_equal(got["quotient"], expected)
         assert np.array_equal(got["less"], (10 < vv).astype(np.int32))
@@ -177,8 +185,9 @@ def test_copy(ctx):
         x = b.input((2, 3)).rename("x")
         y = b.copy(x).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         xv = np.arange(6, dtype=np.float32).reshape(2, 3)
-        assert np.allclose(m.run({"x": xv})["y"], xv)
+        assert np.allclose(s.run({"x": xv})["y"], xv)
 
 
 def test_conv1d(ctx):
@@ -188,8 +197,9 @@ def test_conv1d(ctx):
         w = b.param(np.array([[[1.0]], [[0.0]], [[-1.0]]], dtype=np.float32))  # [K=3, Cin=1, Cout=1]
         y = b.conv1d(x, w).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         xv = np.arange(5, dtype=np.float32).reshape(1, 5, 1)
-        got = m.run({"x": xv})["y"]
+        got = s.run({"x": xv})["y"]
         # cross-correlation with [1,0,-1]: out[l] = x[l] - x[l+2]
         ref = np.array([[[0.0 - 2.0], [1.0 - 3.0], [2.0 - 4.0]]], np.float32)
         assert got.shape == (1, 3, 1) and np.allclose(got, ref)
@@ -201,8 +211,9 @@ def test_max_pool2d_ceil_negative_values(ctx, dtype):
         x = b.input((1, 3, 3, 1), dtype=aion.float32 if dtype == np.float32 else aion.float16).rename("x")
         y = b.max_pool2d(x, 2, 2, stride_h=2, stride_w=2, ceil_mode=True)
         with b.compile({"y": y}) as model:
+            session = model.session()
             values = -np.arange(1, 10, dtype=dtype).reshape(1, 3, 3, 1)
-            np.testing.assert_array_equal(model.run_numpy({"x": values})["y"], values[:, ::2, ::2, :])
+            np.testing.assert_array_equal(session.run({"x": values})["y"], values[:, ::2, ::2, :])
 
 
 def test_validation_diagnostic_survives_builder_destruction(ctx):

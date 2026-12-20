@@ -3,7 +3,7 @@
 
 Build a graph in code with `Builder`, wiring ops through `TensorRef` handles (which
 support `@`, `+`, `-`, `*`, `/`), then either `compile()` it to a runnable
-`LoadedModel` in-process or `export()` it to a `.aion` file.
+`Model` in-process or `export()` it to a `.aion` file.
 
     b = Builder()
     x = b.input((1, 4))
@@ -61,7 +61,6 @@ from ._ffi.authoring import (
     builder_loop,
     builder_clear_outputs,
     builder_mark_output,
-    builder_begin_auto_scope,
     builder_begin_scope,
     builder_constant,
     builder_end_scope,
@@ -70,7 +69,6 @@ from ._ffi.authoring import (
     builder_name,
     builder_param,
     builder_param_kind,
-    builder_param_named,
     builder_scope_path,
     builder_value_name,
     builder_value_dtype,
@@ -93,14 +91,16 @@ from .enums import (
     AionReduceOp,
     AionUnaryOp,
 )
-from ._ffi.dlpack import HostView, data_shape, host_view
+from ._ffi.dlpack import host_view
 from .tensor import Tensor
 from .types import ArrayLike, AttentionWindow, DTypeLike, NDArray, Shape
 
 if TYPE_CHECKING:
-    from .model import LoadedModel
+    from .model import Model
 
-type WeightData = Tensor | ArrayLike
+# Weight data: anything exporting ``__dlpack__`` (an `aion.Tensor` too), or nested
+# numbers. See `Builder.param`.
+type WeightData = ArrayLike
 
 _QUANTIZED = (AionDType.AION_DTYPE_Q8_0, AionDType.AION_DTYPE_Q4_0)
 # Which input axes are dynamic (vary at runtime): a sequence of axis indices
@@ -123,8 +123,8 @@ class TensorRef:
     authoring-time `shape`/`dtype` introspection via eager per-op inference, and
     it knows its own builder, so a layer needs no ambient state.
 
-    It is the counterpart of `TensorRef` in the Zig API; `aion.Tensor` is the
-    separate *data* handle, the same split Zig makes with `api.Tensor`.
+    It is the counterpart of `TensorRef` in the Zig API. Data is not a graph node:
+    weights come in through `Builder.param`, and `aion.Tensor` is a model's output.
     """
 
     __slots__ = ("_b", "id", "_name")
@@ -200,7 +200,7 @@ class TensorRef:
         still serves any size on dynamic axes.
         """
         return builder_value_shape(
-            self._b._ctx_owner.ptr, self._b.ptr, self.id
+            self._b.ptr, self.id
         )
 
     @property
@@ -219,7 +219,7 @@ class TensorRef:
         sizes = self.shape
         return tuple(
             builder_value_dim_symbol(
-                self._b._ctx_owner.ptr, self._b.ptr, self.id, axis
+                self._b.ptr, self.id, axis
             )
             or size
             for axis, size in enumerate(sizes)
@@ -228,7 +228,7 @@ class TensorRef:
     @property
     def dtype(self) -> AionDType:
         return builder_value_dtype(
-            self._b._ctx_owner.ptr, self._b.ptr, self.id
+            self._b.ptr, self.id
         )
 
     @property
@@ -264,19 +264,16 @@ class TensorRef:
             needed = model.input_names()
             if needed:
                 raise ValueError(
-                    "cannot evaluate: depends on input(s) with no data bound: "
+                    "cannot evaluate: depends on input(s) with no data: "
                     + ", ".join(needed)
-                    + ". Bind them and run a compiled model instead."
+                    + ". Give them to a compiled model's run instead."
                 )
-            model.run()
-            # Copy out of the model's storage so the result outlives it.
-            result = model.output_tensor(name).tolist()
+            with model.session() as session:
+                session.run(outputs=())
+                # An output outlives the session and model it came from.
+                value = session.output_tensor(name)
         finally:
             model.close()
-
-        from .tensor import Tensor
-
-        value = Tensor(result, ctx=self._b._ctx_owner)
         self._b._eval_cache[self.id] = value
         return value
 
@@ -315,11 +312,6 @@ class Builder:
         self._ctx_owner = ctx
         self._b: BuilderHandle | None = create_builder(ctx.ptr)
         self._closed = False
-        # Keep param tensors alive for the builder's lifetime.
-        self._params: list[Tensor] = []
-        # Host memory the core reads when an op fixes a quantized weight's axis, for
-        # the sources whose owner cannot be told when it is done (see `HostView.transfer`).
-        self._views: list[HostView] = []
         self._symbol_counter = 0
         # value id -> evaluated result. Safe to memoize: the graph is append-only,
         # so what a value computes to cannot change once computed.
@@ -353,7 +345,6 @@ class Builder:
             pass
         self._b = None
         self._closed = True
-        self._params.clear()
 
     def __enter__(self) -> "Builder":
         return self
@@ -394,7 +385,7 @@ class Builder:
         dims = [int(d) for d in shape]
         symbolic = _resolve_dynamic(dynamic, len(dims), self)
 
-        value_id = builder_input(self._ctx_owner.ptr, self.ptr, dt, dims)
+        value_id = builder_input(self.ptr, dt, dims)
         v = TensorRef(self, value_id)
         for axis, name in symbolic:
             self._add_dim_symbol(v, axis, name)
@@ -407,86 +398,41 @@ class Builder:
 
     def _add_dim_symbol(self, value: TensorRef, axis: int, name: str) -> None:
         builder_add_dim_symbol(
-            self._ctx_owner.ptr, self.ptr, value.id, axis, name
+            self.ptr, value.id, axis, name
         )
 
     def param(
         self,
         data: WeightData,
+        name: Optional[str] = None,
         *,
-        dtype: DTypeLike = float32,
+        dtype: DTypeLike | None = None,
         shape: Optional[Shape] = None,
-        quant_axis: Optional[int] = None,
     ) -> TensorRef:
-        """Bind a weight from data (a `Tensor`, numpy array, or nested list).
+        """Bind weight data (anything exporting ``__dlpack__``, or nested numbers).
 
-        A float `dtype` binds the data directly; a quantized `dtype`
-        (``aion.q8_0``) quantizes it in the core first, blocking along `quant_axis`
-        (default: the matmul-B reduction axis, rank-2). `param_named` can leave the
-        axis to the ops that read the weight instead. When `data` is already a
-        `Tensor`, `dtype`/`shape`/`quant_axis` are ignored.
+        `name` is the weight's key in the package, under the open scopes
+        (`layers.3/attn/weight`): load- and swap-by-name find it by that. Without
+        one it gets a positional name, which shifts when construction order
+        changes. `dtype` defaults to the data's own (float64 and bfloat16 as
+        float32, int64 as int32). `shape` re-dimensions data of the same element
+        count, or broadcasts one element.
+
+        Nothing is copied that need not be: data already in its dtype and row-major
+        is borrowed as the weight, other data is converted once, and a quantized
+        `dtype` (``aion.q8_0``) is read when the ops using the weight fix the axis
+        its blocks run along, a chunk at a time. So do not modify `data` while the
+        builder, or a model compiled from it, is alive.
         """
-        t = self._as_param_tensor(data, dtype=dtype, shape=shape, quant_axis=quant_axis)
-        self._params.append(t)
-        return TensorRef(self, builder_param(self._ctx_owner.ptr, self.ptr, t.ptr))
-
-    def _as_param_tensor(
-        self,
-        data: WeightData,
-        *,
-        dtype: DTypeLike = float32,
-        shape: Optional[Shape] = None,
-        quant_axis: Optional[int] = None,
-    ) -> Tensor:
-        """Coerce weight data to a Tensor this context owns (see `param`)."""
-        if isinstance(data, Tensor):
-            return data
-        dt = _as_dtype(dtype)
-        if dt in (AionDType.AION_DTYPE_Q8_0, AionDType.AION_DTYPE_Q4_0):
-            if shape is None:
-                shape = data_shape(data)
-            return Tensor.quantize(self._ctx_owner, shape, data, dtype=dt, quant_axis=quant_axis)
-        return Tensor(data, ctx=self._ctx_owner, dtype=dt)
+        dt = None if dtype is None else _as_dtype(dtype)
+        view = host_view(data, AionDType.AION_DTYPE_F32 if dt in _QUANTIZED else dt)
+        if shape is not None:
+            view = view.fit(shape, reshape=True)
+        return TensorRef(self, builder_param(self.ptr, view, dtype=dt, name=name))
 
     def name(self, value: TensorRef, name: str) -> TensorRef:
-        builder_name(self._ctx_owner.ptr, self.ptr, value.id, name)
+        builder_name(self.ptr, value.id, name)
         return value
-
-    def param_named(
-        self,
-        data: WeightData,
-        name: str,
-        *,
-        dtype: DTypeLike = float32,
-        shape: Optional[Shape] = None,
-        quant_axis: Optional[int] = None,
-    ) -> TensorRef:
-        """Bind a weight under a semantic, scope-qualified name (`.../weight`).
-
-        Anything exporting ``__dlpack__`` (a numpy array or memmap, a PyTorch
-        tensor, bfloat16 included) is used where it lives, never copied whole: a
-        quantized `dtype` with no `quant_axis` is quantized by the core once the ops
-        reading the weight fix the axis its blocks run along, and an unquantized one
-        already in its dtype is borrowed as the weight (see `Tensor`). So do not
-        modify `data` before the builder is compiled or exported.
-
-        The name persists into the package as a `debug_name`, which is the key the
-        load- and swap-by-name paths use. Prefer this over `param`, whose generated
-        name is positional and shifts if construction order changes.
-        """
-        dt = _as_dtype(dtype)
-        if not isinstance(data, Tensor) and quant_axis is None and dt in _QUANTIZED:
-            view = host_view(data, AionDType.AION_DTYPE_F32)
-            if shape is not None:
-                view = view.fit(shape, reshape=True)
-            value = builder_param_named(self._ctx_owner.ptr, self.ptr, name, view=view, quantize_to=int(dt))
-            if view.needs_keepalive:
-                self._views.append(view)
-            return TensorRef(self, value)
-        t = self._as_param_tensor(data, dtype=dtype, shape=shape, quant_axis=quant_axis)
-        self._params.append(t)
-        value = builder_param_named(self._ctx_owner.ptr, self.ptr, name, tensor=t.ptr)
-        return TensorRef(self, value)
 
     # --- scopes ------------------------------------------------------------
 
@@ -502,25 +448,11 @@ class Builder:
         Parameters bound inside land under `<path>/<param>`, which is what makes
         them addressable in a loaded model.
         """
-        depth = builder_begin_scope(self._ctx_owner.ptr, self.ptr, name)
+        depth = builder_begin_scope(self.ptr, name)
         try:
             yield name
         finally:
-            builder_end_scope(self._ctx_owner.ptr, self.ptr, depth)
-
-    @contextlib.contextmanager
-    def auto_scope(self, base: str) -> Generator[str, None, None]:
-        """Open a scope named `{base}#{n}`, numbered per parent scope.
-
-        Note the tradeoff: numbering follows bind order, so inserting a layer ahead
-        of others shifts their numbers and re-keys their parameters. Use `scope`
-        with an explicit name for anything you intend to look up later.
-        """
-        depth, segment = builder_begin_auto_scope(self._ctx_owner.ptr, self.ptr, base)
-        try:
-            yield segment
-        finally:
-            builder_end_scope(self._ctx_owner.ptr, self.ptr, depth)
+            builder_end_scope(self.ptr, depth)
 
     # --- synthesized constants ---------------------------------------------
 
@@ -531,15 +463,15 @@ class Builder:
         keeps the operand one element regardless of what it multiplies and shares
         it across every use of the same value.
         """
-        return TensorRef(self, builder_constant(self._ctx_owner.ptr, self.ptr, value))
+        return TensorRef(self, builder_constant(self.ptr, value))
 
     def zeros(self, dim: int) -> TensorRef:
         """A cached `[dim]` f32 zeros vector: the identity `beta` of a norm."""
-        return TensorRef(self, builder_filled_vec(self._ctx_owner.ptr, self.ptr, dim, 0.0))
+        return TensorRef(self, builder_filled_vec(self.ptr, dim, 0.0))
 
     def ones(self, dim: int) -> TensorRef:
         """A cached `[dim]` f32 ones vector: the identity `gamma` of a norm."""
-        return TensorRef(self, builder_filled_vec(self._ctx_owner.ptr, self.ptr, dim, 1.0))
+        return TensorRef(self, builder_filled_vec(self.ptr, dim, 1.0))
 
     # --- parameter introspection -------------------------------------------
 
@@ -572,7 +504,6 @@ class Builder:
         attrs: OpAttrs = None,
     ) -> TensorRef:
         value_id = emit_op(
-            self._ctx_owner.ptr,
             self.ptr,
             op,
             [value.id for value in inputs],
@@ -581,9 +512,10 @@ class Builder:
         return TensorRef(self, value_id)
 
     # Structured ops.
-    def matmul(self, a: TensorRef, b: TensorRef, alpha: float = 1.0, beta: float = 0.0) -> TensorRef:
+    def matmul(self, a: TensorRef, b: TensorRef, alpha: float = 1.0) -> TensorRef:
+        """`alpha * (a @ b)`, batched over the leading dims."""
         return self._emit(
-            AionOp.AION_OP_MATMUL, (a, b), MatmulAttrs(alpha, beta)
+            AionOp.AION_OP_MATMUL, (a, b), MatmulAttrs(alpha)
         )
 
     def _elemwise(self, op: AionBinaryOp, a: TensorRef, b: TensorRef) -> TensorRef:
@@ -687,7 +619,7 @@ class Builder:
                 # so it is recorded once rather than mirrored on this side.
                 try:
                     concrete.append(
-                        builder_symbol_size(self._ctx_owner.ptr, self.ptr, d)
+                        builder_symbol_size(self.ptr, d)
                     )
                 except AionError as exc:
                     raise ValueError(
@@ -732,7 +664,7 @@ class Builder:
         int32. Lowering implements the last axis -- transpose to reach another.
         """
         values, indices = builder_topk(
-            self._ctx_owner.ptr, self.ptr, a.id, int(k), int(axis), bool(largest)
+            self.ptr, a.id, int(k), int(axis), bool(largest)
         )
         return TensorRef(self, values), TensorRef(self, indices)
 
@@ -924,7 +856,6 @@ class Builder:
 
         The output must already be marked (see `mark_output`)."""
         builder_add_output_alias(
-            self._ctx_owner.ptr,
             self.ptr,
             input_value.id,
             output_value.id,
@@ -939,7 +870,6 @@ class Builder:
         `capacity_symbol` names a dim symbol declared on `value` (via
         `input(dynamic={axis: name})`) whose size the runtime supplies at load."""
         builder_add_input_role(
-            self._ctx_owner.ptr,
             self.ptr,
             value.id,
             int(kind),
@@ -953,12 +883,11 @@ class Builder:
     # --- control flow (regions) -------------------------------------------
     def begin_region(self) -> None:
         """Start a region (an `if` branch body or `loop` body). No nesting."""
-        builder_begin_region(self._ctx_owner.ptr, self.ptr)
+        builder_begin_region(self.ptr)
 
     def end_region(self, outputs: Sequence[TensorRef]) -> RegionId:
         """Close the active region; returns a region id for `if_`/`loop`."""
         return builder_end_region(
-            self._ctx_owner.ptr,
             self.ptr,
             [value.id for value in outputs],
         )
@@ -968,7 +897,6 @@ class Builder:
     ) -> TensorRef:
         """Single-output conditional over an i32 `[1]` predicate `cond`."""
         value_id = builder_if(
-            self._ctx_owner.ptr,
             self.ptr,
             cond.id,
             then_region,
@@ -1001,7 +929,6 @@ class Builder:
         single = isinstance(carried, TensorRef)
         inits = [carried] if single else list(carried)
         output_ids = builder_loop(
-            self._ctx_owner.ptr,
             self.ptr,
             [value.id for value in inits],
             body_region,
@@ -1015,15 +942,15 @@ class Builder:
     # --- declarations & terminals -----------------------------------------
     def mark_output(self, value: TensorRef, name: str) -> None:
         builder_mark_output(
-            self._ctx_owner.ptr, self.ptr, value.id, name
+            self.ptr, value.id, name
         )
 
     def add_metadata(self, key: str, value: str) -> None:
-        builder_add_metadata(self._ctx_owner.ptr, self.ptr, key, value)
+        builder_add_metadata(self.ptr, key, value)
 
     def clear_outputs(self) -> None:
         """Forget every output marked so far."""
-        builder_clear_outputs(self._ctx_owner.ptr, self.ptr)
+        builder_clear_outputs(self.ptr)
 
     def _mark_outputs(self, outputs: OutputsLike) -> None:
         # Replace rather than extend: `compile(outputs)` means *these* outputs.
@@ -1043,23 +970,23 @@ class Builder:
             for i, v in enumerate(outputs):
                 self.mark_output(v, getattr(v, "_name", None) or f"output{i}")
 
-    def compile(self, outputs: Optional[OutputsLike] = None, *, device: DeviceLike = None) -> "LoadedModel":
-        """Compile to an in-process `LoadedModel` (concrete shapes only)."""
-        from .model import LoadedModel
+    def compile(self, outputs: Optional[OutputsLike] = None, *, device: DeviceLike = None) -> "Model":
+        """Compile to an in-process `Model` (concrete shapes only)."""
+        from .model import Model
 
         if outputs is not None:
             self._mark_outputs(outputs)
         kind, index = _normalize_device(device)
         handle = compile_builder(
-            self._ctx_owner.ptr, self.ptr, int(kind), int(index)
+            self.ptr, int(kind), int(index)
         )
-        return LoadedModel(self._ctx_owner, handle)
+        return Model(self._ctx_owner, handle)
 
     def export(self, path: str, outputs: Optional[OutputsLike] = None) -> None:
         """Serialize the graph to a `.aion` file at `path`."""
         if outputs is not None:
             self._mark_outputs(outputs)
-        export_builder(self._ctx_owner.ptr, self.ptr, str(path))
+        export_builder(self.ptr, str(path))
 
 
 def _resolve_dynamic(dynamic: DynamicAxes, rank: int, b: "Builder") -> list[tuple[int, str]]:

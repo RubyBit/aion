@@ -37,3 +37,11 @@ def test_python_enums_match_compiled_abi():
             checked += 1
     assert not mismatches, "enum drift vs aion_ffi.h:\n  " + "\n  ".join(mismatches)
     assert checked >= 10, f"suspiciously few enum members checked ({checked})"
+
+
+def test_native_version_matches_package():
+    """The native library reports build.zig.zon's `.version`; the package must agree."""
+    import aion
+
+    native = f"{lib.aion_version_major()}.{lib.aion_version_minor()}.{lib.aion_version_patch()}"
+    assert native == aion.__version__

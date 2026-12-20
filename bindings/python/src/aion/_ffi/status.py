@@ -5,7 +5,6 @@ from __future__ import annotations
 from ..enums import AionStatus
 from ..errors import AionError, Diagnostic
 from ._raw import ffi, lib
-from .handles import ContextHandle
 
 
 def _status_string(status: int) -> str:
@@ -18,45 +17,34 @@ def _status_string(status: int) -> str:
     return ffi.string(value).decode("utf-8", errors="replace")
 
 
-def _last_error_message(ctx: ContextHandle | None) -> str:
-    if ctx is None:
-        return ""
-    raw_ctx = ctx.raw
+def _last_error_message() -> str:
     out_len = ffi.new("size_t*")
-    lib.aion_context_last_error_message(raw_ctx, ffi.NULL, 0, out_len)
+    lib.aion_last_error_message(ffi.NULL, 0, out_len)
     size = int(out_len[0])
     if size <= 0:
         return ""
     buf = ffi.new("char[]", size + 1)
-    lib.aion_context_last_error_message(raw_ctx, buf, size + 1, out_len)
+    lib.aion_last_error_message(buf, size + 1, out_len)
     return ffi.string(buf).decode("utf-8", errors="replace")
 
 
-def raise_for_status(
-    status: int,
-    ctx: ContextHandle | None = None,
-    *,
-    what: str | None = None,
-) -> None:
+def raise_for_status(status: int) -> None:
+    """Raise the calling thread's last error when `status` is not OK. Every
+    failing call leaves a message naming itself, and some a diagnostic."""
     typed_status = AionStatus(int(status))
     if typed_status == AionStatus.AION_OK:
         return
-    message = _last_error_message(ctx) or _status_string(int(status))
+    message = _last_error_message() or _status_string(int(status))
     diagnostic = None
-    if ctx is not None:
-        detail = ffi.new("AionDiagnostic*")
-        lib.aion_context_last_diagnostic(ctx.raw, detail)
-        if detail.phase:
-            diagnostic = Diagnostic(
-                phase={1: "validation", 2: "lowering", 3: "execution"}.get(int(detail.phase), "unknown"),
-                output_value=int(detail.output_value),
-                code=bytes(ffi.buffer(detail.code, detail.code_len)).decode("utf-8"),
-                operation=bytes(ffi.buffer(detail.operation, detail.operation_len)).decode("utf-8"),
-            )
-    # The core already names the failing entry point when it has a diagnostic;
-    # only label the call ourselves when it does not.
-    if what and diagnostic is None:
-        message = f"{what}: {message}"
+    detail = ffi.new("AionDiagnostic*")
+    lib.aion_last_diagnostic(detail)
+    if detail.phase:
+        diagnostic = Diagnostic(
+            phase={1: "validation", 2: "lowering", 3: "execution"}.get(int(detail.phase), "unknown"),
+            output_value=int(detail.output_value),
+            code=bytes(ffi.buffer(detail.code, detail.code_len)).decode("utf-8"),
+            operation=bytes(ffi.buffer(detail.operation, detail.operation_len)).decode("utf-8"),
+        )
     raise AionError(typed_status, message, diagnostic)
 
 

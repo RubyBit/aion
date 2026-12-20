@@ -40,12 +40,14 @@ test "api: topk returns the k best values and their indices, sorted" {
     const top = try bld.topk(try bld.param(src), 3, -1, true);
     var model = try ctx.compile(&bld, &[_]api.TensorRef{ top.values, top.indices }, .{});
     defer model.deinit();
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    try session.run(&.{});
 
     var got_v: [6]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&got_v);
+    try (try session.outputTensorAt(0)).read(&got_v);
     var got_i: [6]i32 = undefined;
-    try (try model.outputTensorAt(1)).read(&got_i);
+    try (try session.outputTensorAt(1)).read(&got_i);
 
     try std.testing.expectEqualSlices(f32, &[_]f32{ 9, 9, 5, 2, 0.5, -1 }, &got_v);
     try std.testing.expectEqualSlices(i32, &[_]i32{ 1, 3, 4, 4, 2, 0 }, &got_i);
@@ -62,12 +64,14 @@ test "api: topk with largest=false returns the k smallest" {
     const bot = try bld.topk(try bld.param(src), 2, -1, false);
     var model = try ctx.compile(&bld, &[_]api.TensorRef{ bot.values, bot.indices }, .{});
     defer model.deinit();
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    try session.run(&.{});
 
     var got_v: [2]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&got_v);
+    try (try session.outputTensorAt(0)).read(&got_v);
     var got_i: [2]i32 = undefined;
-    try (try model.outputTensorAt(1)).read(&got_i);
+    try (try session.outputTensorAt(1)).read(&got_i);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1, 3 }, &got_v);
     try std.testing.expectEqualSlices(i32, &[_]i32{ 2, 0 }, &got_i);
 }
@@ -88,12 +92,14 @@ test "api: topk k == n is a full sort, and k == 1 agrees with argmax" {
     const am = try bld.argmax(p, -1);
     var model = try ctx.compile(&bld, &[_]api.TensorRef{ all.values, all.indices, one.indices, am }, .{});
     defer model.deinit();
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    try session.run(&.{});
 
     var sorted: [8]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&sorted);
+    try (try session.outputTensorAt(0)).read(&sorted);
     var order: [8]i32 = undefined;
-    try (try model.outputTensorAt(1)).read(&order);
+    try (try session.outputTensorAt(1)).read(&order);
     // Descending, and a permutation of the input: every index appears once.
     var seen: [8]bool = @splat(false);
     for (sorted[1..], 0..) |v, i| try std.testing.expect(v <= sorted[i]);
@@ -104,9 +110,9 @@ test "api: topk k == n is a full sort, and k == 1 agrees with argmax" {
     }
 
     var top1: [1]i32 = undefined;
-    try (try model.outputTensorAt(2)).read(&top1);
+    try (try session.outputTensorAt(2)).read(&top1);
     var argm: [1]i32 = undefined;
-    try (try model.outputTensorAt(3)).read(&argm);
+    try (try session.outputTensorAt(3)).read(&argm);
     try std.testing.expectEqual(argm[0], top1[0]);
 }
 
@@ -134,13 +140,15 @@ test "api: topk survives an export/load round-trip" {
 
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
-    try model.bindInput("x", try ctx.fromF32(&[_]usize{ 1, 6 }, &[_]f32{ 2, -1, 8, 8, 0, 4 }));
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    const given_1 = try ctx.fromF32(&[_]usize{ 1, 6 }, &[_]f32{ 2, -1, 8, 8, 0, 4 });
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_1 } }});
 
     var got_v: [3]f32 = undefined;
-    try (try model.outputTensor("values")).read(&got_v);
+    try (try session.outputTensor("values")).read(&got_v);
     var got_i: [3]i32 = undefined;
-    try (try model.outputTensor("indices")).read(&got_i);
+    try (try session.outputTensor("indices")).read(&got_i);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 8, 8, 4 }, &got_v);
     try std.testing.expectEqualSlices(i32, &[_]i32{ 2, 3, 5 }, &got_i);
 }
@@ -161,8 +169,10 @@ test "api: copy moves every element of a rank-4 tensor" {
     const Out = try bld.copy(try bld.param(src));
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out = try model.runOutputTensor(0);
+    const out = try session.runOutputTensor(&.{}, 0);
     var got: [2 * 3 * 4]f32 = undefined;
     try out.read(&got);
     try std.testing.expectEqualSlices(f32, &vals, &got);
@@ -247,7 +257,7 @@ test "api: build+compile+run (matmul/broadcast/relu/copy/reduce)" {
     const B = try bld.param(b_t);
     const Bias = try bld.param(bias_t);
 
-    const C = try bld.matmul(A, B, 1.0, 0.0);
+    const C = try bld.matmul(A, B, 1.0);
     const D = try bld.add(C, Bias);
     const E = try bld.relu(D);
     const F = try bld.copy(E);
@@ -256,8 +266,10 @@ test "api: build+compile+run (matmul/broadcast/relu/copy/reduce)" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     const out_val: f32 = try out_t.readScalar(f32);
 
     try std.testing.expect(std.math.isFinite(out_val));
@@ -341,8 +353,10 @@ test "api: i32 tensor typed IO + compile+run copy" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqual(types.DType.i32, out_t.getDType());
     try std.testing.expectEqualSlices(usize, &[_]usize{4}, out_t.getShape());
 
@@ -370,8 +384,10 @@ test "api: reduceAxis mean over last dim" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{2}, out_t.getShape());
 
     var out_vals: [2]f32 = undefined;
@@ -403,8 +419,10 @@ test "api: elemwise broadcasting accepts a size-1 scalar operand" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Shifted}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3 }, out_t.getShape());
 
     var out_vals: [6]f32 = undefined;
@@ -437,8 +455,10 @@ test "api: scalar broadcast covers every element of a wide tensor" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     const out_vals: []f32 = try allocator.alloc(f32, rows * cols);
     defer allocator.free(out_vals);
     try out_t.read(out_vals);
@@ -497,15 +517,17 @@ test "api: squeeze and unsqueeze roundtrip" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{ U1, S }, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_u: api.Tensor = try model.runOutputTensor(0);
+    const out_u: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, 1, 3 }, out_u.getShape());
 
     var out_u_vals: [1 * 2 * 1 * 3]f32 = undefined;
     try out_u.read(&out_u_vals);
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 }, out_u_vals[0..]);
 
-    const out_s: api.Tensor = try model.outputTensorAt(1);
+    const out_s: api.Tensor = try session.outputTensorAt(1);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3 }, out_s.getShape());
 
     // Invalid squeeze axis (dimension != 1): with eager per-op inference this now
@@ -543,21 +565,16 @@ test "api.nn: Conv1D bind+forward" {
 
     const X: api.TensorRef = try bld.param(x_t);
 
-    const conv: nn.Conv1D = try nn.Conv1D.bind(&bld, .{ .weight = w_t }, .{
-        .stride = 1,
-        .dilation = 1,
-        .pad_left = 0,
-        .pad_right = 0,
-        .pad_mode = .zero,
-        .groups = 1,
-    });
+    const conv: nn.Conv1D = .{ .weight = w_t };
 
     const Y: api.TensorRef = try conv.forward(&bld, X);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 4, 1 }, out_t.getShape());
 
     var out_vals: [4]f32 = undefined;
@@ -595,8 +612,10 @@ test "api: generic nd slice" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{S}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, 3 }, out_t.getShape());
 
     var out_vals: [1 * 2 * 3]f32 = undefined;
@@ -623,8 +642,10 @@ test "api: concat and stack" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{C}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_c: api.Tensor = try model.runOutputTensor(0);
+    const out_c: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3 }, out_c.getShape());
     var c_vals: [6]f32 = undefined;
     try out_c.read(&c_vals);
@@ -638,8 +659,10 @@ test "api: concat and stack" {
 
     var model2 = try ctx.compile(&bld2, &[_]api.TensorRef{S}, .{});
     defer model2.deinit();
+    var model2_session = try model2.createSession();
+    defer model2_session.deinit();
 
-    const out_s: api.Tensor = try model2.runOutputTensor(0);
+    const out_s: api.Tensor = try model2_session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 2, 2 }, out_s.getShape());
     var s_vals: [8]f32 = undefined;
     try out_s.read(&s_vals);
@@ -665,20 +688,22 @@ test "api: model outputCount/outputTensor + builder.name" {
     const A: api.TensorRef = try bld.name(A0, "A");
     const B: api.TensorRef = try bld.param(b_t);
 
-    const C: api.TensorRef = try bld.matmul(A, B, 1.0, 0.0);
+    const C: api.TensorRef = try bld.matmul(A, B, 1.0);
     const Y: api.TensorRef = try bld.relu(C);
     const Mean: api.TensorRef = try bld.reduce(.mean, C);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{ Mean, Y }, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), model.outputCount());
 
-    const out0_t: api.Tensor = try model.runOutputTensor(0);
+    const out0_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     const out0: f32 = try out0_t.readScalar(f32);
     try std.testing.expect(std.math.isFinite(out0));
 
-    const out1_t: api.Tensor = try model.outputTensorAt(1);
+    const out1_t: api.Tensor = try session.outputTensorAt(1);
     try std.testing.expectEqual(types.DType.f32, out1_t.getDType());
     try std.testing.expectEqualSlices(usize, &[_]usize{ m_dim, n_dim }, out1_t.getShape());
 
@@ -865,23 +890,24 @@ test "api.nn: mini resnet (conv/residual/linear/softmax)" {
 
     const X: api.TensorRef = try bld.param(x_t);
 
-    const pad_opts: nn.Conv2D.Options = .{ .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1 };
-    const block: nn.ResBlock2D = try nn.ResBlock2D.bind(&bld, .{
-        .conv1 = .{ .weight = w1_t, .bias = b1_t },
-        .conv2 = .{ .weight = w2_t, .bias = b2_t },
-    }, .{ .conv = pad_opts });
-    const fc: nn.Linear = try nn.Linear.bind(&bld, .{ .weight = fc_w_t, .bias = fc_b_t }, .{});
+    // A residual conv block: relu(conv2(relu(conv1(x))) + x).
+    const conv1: nn.Conv2D = .{ .weight = w1_t, .bias = b1_t, .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .name = "conv1" };
+    const conv2: nn.Conv2D = .{ .weight = w2_t, .bias = b2_t, .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .name = "conv2" };
+    const fc: nn.Linear = .{ .weight = fc_w_t, .bias = fc_b_t, .name = "fc" };
 
-    const Y: api.TensorRef = try block.forward(&bld, X);
+    const A1: api.TensorRef = try bld.relu(try conv1.forward(&bld, X));
+    const Y: api.TensorRef = try bld.relu(try bld.add(try conv2.forward(&bld, A1), X));
     const Mean: api.TensorRef = try bld.reduce(.mean, Y);
     const Mean2: api.TensorRef = try bld.reshape(Mean, &[_]usize{ 1, 1 });
     const Logits: api.TensorRef = try fc.forward(&bld, Mean2);
-    const Probs: api.TensorRef = try nn.softmaxLastDim(&bld, Logits);
+    const Probs: api.TensorRef = try bld.softmax(Logits, -1);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Probs}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     var probs: [classes]f32 = undefined;
     try out_t.read(&probs);
 
@@ -987,12 +1013,11 @@ test "api.nn: lstm cell (single step)" {
 
     var bld_bad = api.Builder.init(&ctx);
     defer bld_bad.deinit();
-    try std.testing.expectError(error.InvalidArgument, nn.LSTMCell.bind(&bld_bad, .{
-        .weight_ih = w_ih_t,
-        .weight_hh = w_hh_t,
-        .bias_ih = b_ih_t,
-        .bias_hh = bad_bias,
-    }, .{}));
+    const bad_cell: nn.LSTMCell = .{ .weight_ih = w_ih_t, .weight_hh = w_hh_t, .bias_ih = b_ih_t, .bias_hh = bad_bias };
+    const bx = try bld_bad.input(.f32, x_t.shape);
+    const bh = try bld_bad.input(.f32, h0_t.shape);
+    const bc = try bld_bad.input(.f32, c0_t.shape);
+    try std.testing.expectError(error.ShapeMismatch, bad_cell.forward(&bld_bad, bx, bh, bc));
 
     var bld = api.Builder.init(&ctx);
     defer bld.deinit();
@@ -1001,19 +1026,17 @@ test "api.nn: lstm cell (single step)" {
     const H0: api.TensorRef = try bld.param(h0_t);
     const C0: api.TensorRef = try bld.param(c0_t);
 
-    const cell: nn.LSTMCell = try nn.LSTMCell.bind(&bld, .{
-        .weight_ih = w_ih_t,
-        .weight_hh = w_hh_t,
-        .bias_ih = b_ih_t,
-        .bias_hh = b_hh_t,
-    }, .{});
+    const cell: nn.LSTMCell = .{ .weight_ih = w_ih_t, .weight_hh = w_hh_t, .bias_ih = b_ih_t, .bias_hh = b_hh_t };
     const st: nn.LSTMState = try cell.forward(&bld, X, H0, C0);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{ st.h, st.c }, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_h_t: api.Tensor = try model.runOutputTensor(0);
-    const out_c_t: api.Tensor = try model.runOutputTensor(1);
+    try session.run(&.{});
+    const out_h_t: api.Tensor = try session.outputTensorAt(0);
+    const out_c_t: api.Tensor = try session.outputTensorAt(1);
     try std.testing.expectEqualSlices(usize, &[_]usize{ batch, hidden }, out_h_t.getShape());
     try std.testing.expectEqualSlices(usize, &[_]usize{ batch, hidden }, out_c_t.getShape());
 
@@ -1073,8 +1096,10 @@ test "api: rfft matches one-sided DFT" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ frames, 2 * bins }, out_t.getShape());
 
     var out_vals: [frames * 2 * bins]f32 = undefined;
@@ -1129,8 +1154,10 @@ test "api: stft with center reflect-padding matches reference" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, num_frames, 2 * bins }, out_t.getShape());
 
     var out_vals: [num_frames * 2 * bins]f32 = undefined;
@@ -1183,8 +1210,10 @@ test "api: stft frames + windows + rfft (no center)" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, num_frames, 2 * bins }, out_t.getShape());
 
     var out_vals: [num_frames * 2 * bins]f32 = undefined;
@@ -1225,7 +1254,7 @@ test "api: exportModel + loadModel roundtrip executes without rebuilding archite
 
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
     const W: api.TensorRef = try bld.param(w_t);
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
         .{ .name = "y", .tensor = Y },
     }, .{
@@ -1239,6 +1268,8 @@ test "api: exportModel + loadModel roundtrip executes without rebuilding archite
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), model.inputNames().len);
     try std.testing.expectEqual(@as(usize, 1), model.outputNames().len);
@@ -1247,10 +1278,9 @@ test "api: exportModel + loadModel roundtrip executes without rebuilding archite
     try std.testing.expectEqual(types.DType.f32, model.inputNames()[0].dtype);
 
     const x_t: api.Tensor = try load_ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }});
-    try model.bindInput("x", x_t);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
-    const y_t: api.Tensor = try model.outputTensor("y");
+    const y_t: api.Tensor = try session.outputTensor("y");
     var y_vals: [3]f32 = undefined;
     try y_t.read(&y_vals);
 
@@ -1293,14 +1323,16 @@ test "api: unbound recurrent state auto-initializes, carries across runs, and re
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    // Bind only the real input; never bind "state_in".
+    // Give only the real input; "state_in" is carried by the session.
     const x_t: api.Tensor = try load_ctx.fromArray([1][2]f32{.{ 1.0, 2.0 }});
-    try model.bindInput("x", x_t);
 
     const expect = struct {
-        fn run(m: *api.LoadedModel, e0: f32, e1: f32) !void {
-            try m.run();
+        var x: api.Tensor = undefined;
+        fn run(m: *api.Session, e0: f32, e1: f32) !void {
+            try m.run(&.{.{ .name = "x", .value = .{ .tensor = x } }});
             const out: api.Tensor = try m.outputTensor("state_out");
             var vals: [2]f32 = undefined;
             try out.read(&vals);
@@ -1309,16 +1341,17 @@ test "api: unbound recurrent state auto-initializes, carries across runs, and re
         }
     };
 
+    expect.x = x_t;
     // Run 1: state auto-zeroed -> 0 + x.
-    try expect.run(&model, 1.0, 2.0);
+    try expect.run(&session, 1.0, 2.0);
     // Run 2/3: state carried via the io-alias -> accumulates.
-    try expect.run(&model, 2.0, 4.0);
-    try expect.run(&model, 3.0, 6.0);
+    try expect.run(&session, 2.0, 4.0);
+    try expect.run(&session, 3.0, 6.0);
 
     // Reset clears the carried state; accumulation starts over.
-    try model.resetState();
-    try expect.run(&model, 1.0, 2.0);
-    try expect.run(&model, 2.0, 4.0);
+    try session.resetState();
+    try expect.run(&session, 1.0, 2.0);
+    try expect.run(&session, 2.0, 4.0);
 }
 
 test "api: recurrent state carries across cache entries with different input shapes" {
@@ -1360,10 +1393,13 @@ test "api: recurrent state carries across cache entries with different input sha
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const readState = struct {
-        fn go(m: *api.LoadedModel) ![2]f32 {
-            try m.run();
+        var x: api.Tensor = undefined;
+        fn go(m: *api.Session) ![2]f32 {
+            try m.run(&.{.{ .name = "x", .value = .{ .tensor = x } }});
             const out: api.Tensor = try m.outputTensor("state_out");
             var vals: [2]f32 = undefined;
             try out.read(&vals);
@@ -1373,9 +1409,9 @@ test "api: recurrent state carries across cache entries with different input sha
 
     // Run 1: "prefill" seq=2, x = [[[1,1],[1,1]]] -> sum=[2,2], state 0 -> [2,2].
     const x2: api.Tensor = try load_ctx.fromArray([1][2][2]f32{.{ .{ 1.0, 1.0 }, .{ 1.0, 1.0 } }});
-    try model.bindInput("x", x2);
+    readState.x = x2;
     {
-        const v = try readState.go(&model);
+        const v = try readState.go(&session);
         try std.testing.expectApproxEqAbs(@as(f32, 2.0), v[0], 1e-6);
         try std.testing.expectApproxEqAbs(@as(f32, 2.0), v[1], 1e-6);
     }
@@ -1383,23 +1419,23 @@ test "api: recurrent state carries across cache entries with different input sha
     // Run 2: "decode" seq=1 (a different cache entry), x=[[[1,1]]] -> sum=[1,1].
     // If state carries across the shape change, this accumulates onto [2,2] -> [3,3].
     const x1: api.Tensor = try load_ctx.fromArray([1][1][2]f32{.{.{ 1.0, 1.0 }}});
-    try model.bindInput("x", x1);
+    readState.x = x1;
     {
-        const v = try readState.go(&model);
+        const v = try readState.go(&session);
         try std.testing.expectApproxEqAbs(@as(f32, 3.0), v[0], 1e-6);
         try std.testing.expectApproxEqAbs(@as(f32, 3.0), v[1], 1e-6);
     }
     // Run 3: same seq=1 entry -> [4,4].
     {
-        const v = try readState.go(&model);
+        const v = try readState.go(&session);
         try std.testing.expectApproxEqAbs(@as(f32, 4.0), v[0], 1e-6);
         try std.testing.expectApproxEqAbs(@as(f32, 4.0), v[1], 1e-6);
     }
 
     // Reset clears the shared state; accumulation restarts.
-    try model.resetState();
+    try session.resetState();
     {
-        const v = try readState.go(&model);
+        const v = try readState.go(&session);
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), v[0], 1e-6);
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), v[1], 1e-6);
     }
@@ -1427,9 +1463,11 @@ test "api: growable state input grows on demand up to its bound" {
         .output_aliases = &[_]api.OutputAlias{.{ .input = Cache, .output = Out }},
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // Initial capacity 2, double on demand, hard ceiling 8.
-    try model.setStateInputPolicy("cache", .{ .growable = .{
+    try session.setStateInputPolicy("cache", .{ .growable = .{
         .initial_capacity_tokens = 2,
         .growth_numerator = 2,
         .growth_denominator = 1,
@@ -1437,20 +1475,18 @@ test "api: growable state input grows on demand up to its bound" {
     } });
 
     const cache0 = try ctx.fromF32(&[_]usize{ 1, 2, 1, 1 }, &@as([2]f32, @splat(0)));
-    try model.bindInput("cache", cache0);
+    try session.setState("cache", .{ .tensor = cache0 });
 
     // Append 1..5 at positions 0..4; capacity grows 2 -> 4 (at pos 2) -> 8 (at pos 4).
     var pos: i32 = 0;
     while (pos < 5) : (pos += 1) {
         const new_t = try ctx.fromArray([1][1][1][1]f32{.{.{.{@as(f32, @floatFromInt(pos + 1))}}}});
         const end_t = try ctx.fromArray([1]i32{pos});
-        try model.bindInput("new", new_t);
-        try model.bindInput("end", end_t);
-        try model.run();
+        try session.run(&.{ .{ .name = "new", .value = .{ .tensor = new_t } }, .{ .name = "end", .value = .{ .tensor = end_t } } });
     }
 
     // The slot grew to capacity 8; the first five entries hold the appended values.
-    const out = try model.outputTensorAt(0);
+    const out = try session.outputTensorAt(0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 8, 1, 1 }, out.getShape());
     var vals: [8]f32 = undefined;
     try out.read(&vals);
@@ -1459,9 +1495,7 @@ test "api: growable state input grows on demand up to its bound" {
     // A step past the ceiling fails rather than growing without bound.
     const new_t = try ctx.fromArray([1][1][1][1]f32{.{.{.{99.0}}}});
     const end_over = try ctx.fromArray([1]i32{8});
-    try model.bindInput("new", new_t);
-    try model.bindInput("end", end_over);
-    try std.testing.expectError(error.InvalidArgument, model.run());
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{ .{ .name = "new", .value = .{ .tensor = new_t } }, .{ .name = "end", .value = .{ .tensor = end_over } } }));
 }
 
 test "api: input roles auto-drive cache indices and positions (compile path)" {
@@ -1503,12 +1537,13 @@ test "api: input roles auto-drive cache indices and positions (compile path)" {
         },
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const step = struct {
-        fn run(m: *api.Model, c: *api.Context, token: i32) ![2]f32 {
+        fn run(m: *api.Session, c: *api.Context, token: i32) ![2]f32 {
             const tok_t = try c.fromArray([1][1]i32{.{token}});
-            try m.bindInput("tokens", tok_t);
-            try m.run();
+            try m.run(&.{.{ .name = "tokens", .value = .{ .tensor = tok_t } }});
             var out: [2]f32 = undefined;
             var cache_vals: [4]f32 = undefined;
             const cache_out = try m.outputTensor("next_cache");
@@ -1522,52 +1557,55 @@ test "api: input roles auto-drive cache indices and positions (compile path)" {
         }
     };
 
-    try std.testing.expectEqual(@as(u64, 0), model.currentPosition());
+    try std.testing.expectEqual(@as(u64, 0), session.currentPosition());
 
     // Step 1: position 0 -> cache[0]=table[1]=20, pos_probe=table[0]=10.
-    var r = try step.run(&model, &ctx, 1);
+    var r = try step.run(&session, &ctx, 1);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), r[1], 1e-6);
-    try std.testing.expectEqual(@as(u64, 1), model.currentPosition());
+    try std.testing.expectEqual(@as(u64, 1), session.currentPosition());
 
     // Step 2: position 1 -> cache[1]=table[3]=40, pos_probe=table[1]=20.
-    r = try step.run(&model, &ctx, 3);
+    r = try step.run(&session, &ctx, 3);
     try std.testing.expectApproxEqAbs(@as(f32, 20.0), r[1], 1e-6);
-    try std.testing.expectEqual(@as(u64, 2), model.currentPosition());
+    try std.testing.expectEqual(@as(u64, 2), session.currentPosition());
 
     {
         var cache_vals: [4]f32 = undefined;
-        const cache_out = try model.outputTensor("next_cache");
+        const cache_out = try session.outputTensor("next_cache");
         try cache_out.read(&cache_vals);
         try std.testing.expectEqualSlices(f32, &[_]f32{ 20, 40, 0, 0 }, &cache_vals);
     }
 
     // resetState rewinds the position and zeroes the carried cache.
-    try model.resetState();
-    try std.testing.expectEqual(@as(u64, 0), model.currentPosition());
-    r = try step.run(&model, &ctx, 2);
+    try session.resetState();
+    try std.testing.expectEqual(@as(u64, 0), session.currentPosition());
+    r = try step.run(&session, &ctx, 2);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), r[1], 1e-6); // position back to 0
     {
         var cache_vals: [4]f32 = undefined;
-        const cache_out = try model.outputTensor("next_cache");
+        const cache_out = try session.outputTensor("next_cache");
         try cache_out.read(&cache_vals);
         try std.testing.expectEqualSlices(f32, &[_]f32{ 30, 0, 0, 0 }, &cache_vals);
     }
 
-    // A manual bind on a control input overrides its auto value (escape hatch);
+    // A control input a run is given overrides its auto value (escape hatch);
     // the other control inputs stay auto-fed.
     const manual_idx = try ctx.fromArray([1]i32{3});
-    try model.bindInput("cache_write_index", manual_idx);
-    _ = try step.run(&model, &ctx, 0); // appends at index 3 despite position 1
+    {
+        const tok_t = try ctx.fromArray([1][1]i32{.{0}});
+        // appends at index 3 despite position 1
+        try session.run(&.{ .{ .name = "tokens", .value = .{ .tensor = tok_t } }, .{ .name = "cache_write_index", .value = .{ .tensor = manual_idx } } });
+    }
     {
         var cache_vals: [4]f32 = undefined;
-        const cache_out = try model.outputTensor("next_cache");
+        const cache_out = try session.outputTensor("next_cache");
         try cache_out.read(&cache_vals);
         try std.testing.expectEqualSlices(f32, &[_]f32{ 30, 0, 0, 10 }, &cache_vals);
     }
     // Position still advanced (documented); setPosition re-syncs.
-    try std.testing.expectEqual(@as(u64, 2), model.currentPosition());
-    model.setPosition(0);
-    try std.testing.expectEqual(@as(u64, 0), model.currentPosition());
+    try std.testing.expectEqual(@as(u64, 2), session.currentPosition());
+    session.setPosition(0);
+    try std.testing.expectEqual(@as(u64, 0), session.currentPosition());
 }
 
 test "api: role-declared symbolic cache auto-sizes from LoadModelOptions.cache" {
@@ -1613,11 +1651,10 @@ test "api: role-declared symbolic cache auto-sizes from LoadModelOptions.cache" 
     }
 
     const drive = struct {
-        fn steps(m: *api.Model, c: *api.Context, tokens: []const i32) !void {
+        fn steps(m: *api.Session, c: *api.Context, tokens: []const i32) !void {
             for (tokens) |tok| {
                 const tok_t = try c.fromArray([1][1]i32{.{tok}});
-                try m.bindInput("tokens", tok_t);
-                try m.run();
+                try m.run(&.{.{ .name = "tokens", .value = .{ .tensor = tok_t } }});
             }
         }
     };
@@ -1628,11 +1665,13 @@ test "api: role-declared symbolic cache auto-sizes from LoadModelOptions.cache" 
         defer ctx.deinit();
         var model = try ctx.loadModel(file, .{ .cache = .{ .capacity_tokens = 6 } });
         defer model.deinit();
+        var session = try model.createSession();
+        defer session.deinit();
 
-        try drive.steps(&model, &ctx, &[_]i32{ 1, 2, 3 });
-        try std.testing.expectEqual(@as(u64, 3), model.currentPosition());
+        try drive.steps(&session, &ctx, &[_]i32{ 1, 2, 3 });
+        try std.testing.expectEqual(@as(u64, 3), session.currentPosition());
 
-        const out = try model.outputTensor("next_cache");
+        const out = try session.outputTensor("next_cache");
         try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 6, 1, 1 }, out.getShape());
         var vals: [6]f32 = undefined;
         try out.read(&vals);
@@ -1648,13 +1687,15 @@ test "api: role-declared symbolic cache auto-sizes from LoadModelOptions.cache" 
             .growable = .{ .initial_capacity_tokens = 2, .growth_numerator = 2, .growth_denominator = 1 },
         } });
         defer model.deinit();
+        var session = try model.createSession();
+        defer session.deinit();
 
-        try drive.steps(&model, &ctx, &[_]i32{ 1, 2, 3, 1 });
+        try drive.steps(&session, &ctx, &[_]i32{ 1, 2, 3, 1 });
 
         // Appends at positions 0..3 grow the slot past 4 and no further than the
         // ceiling 6. The exact step is a perf heuristic (see `growSequenceCache`);
         // what this pins is that growth happened, stayed bounded, and kept the rows.
-        const out = try model.outputTensor("next_cache");
+        const out = try session.outputTensor("next_cache");
         const shape = out.getShape();
         try std.testing.expectEqual(@as(usize, 4), shape.len);
         try std.testing.expect(shape[1] >= 4 and shape[1] <= 6);
@@ -1671,15 +1712,16 @@ test "api: role-declared symbolic cache auto-sizes from LoadModelOptions.cache" 
         defer ctx.deinit();
         var model = try ctx.loadModel(file, .{});
         defer model.deinit();
+        var session = try model.createSession();
+        defer session.deinit();
 
         const tok_t = try ctx.fromArray([1][1]i32{.{1}});
-        try model.bindInput("tokens", tok_t);
-        try std.testing.expectError(error.InvalidArgument, model.run());
+        try std.testing.expectError(error.InvalidArgument, session.run(&.{.{ .name = "tokens", .value = .{ .tensor = tok_t } }}));
 
         const cache_t = try ctx.fromArray([1][3][1][1]f32{.{ .{.{0}}, .{.{0}}, .{.{0}} }});
-        try model.bindInput("cache", cache_t);
-        try model.run();
-        const out = try model.outputTensor("next_cache");
+        try session.setState("cache", .{ .tensor = cache_t });
+        try session.run(&.{.{ .name = "tokens", .value = .{ .tensor = tok_t } }});
+        const out = try session.outputTensor("next_cache");
         var vals: [3]f32 = undefined;
         try out.read(&vals);
         try std.testing.expectEqualSlices(f32, &[_]f32{ 20, 0, 0 }, &vals);
@@ -1718,15 +1760,15 @@ test "api: rolling cache grows for a prefill wider than retained history" {
     defer ctx.deinit();
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
     const tokens = try ctx.fromArray([1][5]i32{.{ 0, 0, 0, 0, 0 }});
     const values = try ctx.fromArray([1][5][1][1]f32{.{ .{.{1}}, .{.{2}}, .{.{3}}, .{.{4}}, .{.{5}} }});
-    try model.bindInput("tokens", tokens);
-    try model.bindInput("values", values);
-    try model.run();
+    try session.run(&.{ .{ .name = "tokens", .value = .{ .tensor = tokens } }, .{ .name = "values", .value = .{ .tensor = values } } });
 
     // Capacity has to cover the 5-row append; the exact step it lands on is a perf
     // heuristic, so this pins the rows rather than the ladder.
-    const out = try model.outputTensor("next_cache");
+    const out = try session.outputTensor("next_cache");
     const shape = out.getShape();
     try std.testing.expectEqual(@as(usize, 4), shape.len);
     try std.testing.expect(shape[1] >= 5);
@@ -1760,13 +1802,16 @@ test "api: compile io-alias gives auto-init + carry + reset (no export/load)" {
         },
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const x_t: api.Tensor = try ctx.fromArray([1][2]f32{.{ 1.0, 2.0 }});
-    try model.bindInput("x", x_t); // never bind state_in
+    // state_in is never given: the session carries it
 
     const expect = struct {
-        fn run(m: *api.Model, e0: f32, e1: f32) !void {
-            try m.run();
+        var x: api.Tensor = undefined;
+        fn run(m: *api.Session, e0: f32, e1: f32) !void {
+            try m.run(&.{.{ .name = "x", .value = .{ .tensor = x } }});
             const out: api.Tensor = try m.outputTensor("state_out");
             var vals: [2]f32 = undefined;
             try out.read(&vals);
@@ -1775,11 +1820,12 @@ test "api: compile io-alias gives auto-init + carry + reset (no export/load)" {
         }
     };
 
-    try expect.run(&model, 1.0, 2.0); // auto-zeroed state
-    try expect.run(&model, 2.0, 4.0); // carried
-    try expect.run(&model, 3.0, 6.0);
-    try model.resetState();
-    try expect.run(&model, 1.0, 2.0); // cleared
+    expect.x = x_t;
+    try expect.run(&session, 1.0, 2.0); // auto-zeroed state
+    try expect.run(&session, 2.0, 4.0); // carried
+    try expect.run(&session, 3.0, 6.0);
+    try session.resetState();
+    try expect.run(&session, 1.0, 2.0); // cleared
 }
 
 test "api: loadModel with auto_init_inputs=false errors on an unbound input" {
@@ -1804,7 +1850,7 @@ test "api: loadModel with auto_init_inputs=false errors on an unbound input" {
 
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
     const W: api.TensorRef = try bld.param(w_t);
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
 
     var load_ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
@@ -1812,9 +1858,11 @@ test "api: loadModel with auto_init_inputs=false errors on an unbound input" {
 
     var model = try load_ctx.loadModel(file, .{ .auto_init_inputs = false });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // "x" is never bound; strict mode must refuse to run.
-    try std.testing.expectError(error.InvalidArgument, model.run());
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{}));
 }
 
 test "api: loadModel can swap initializers by debug name (overwrite + retarget)" {
@@ -1841,7 +1889,7 @@ test "api: loadModel can swap initializers by debug name (overwrite + retarget)"
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
     const W0: api.TensorRef = try bld.param(w_t);
     const W: api.TensorRef = try bld.name(W0, "W");
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
 
@@ -1850,6 +1898,8 @@ test "api: loadModel can swap initializers by debug name (overwrite + retarget)"
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // Sanity: W must be present in the persisted debug-name table.
     try std.testing.expect(model.findValueByDebugName("W") != null);
@@ -1858,12 +1908,11 @@ test "api: loadModel can swap initializers by debug name (overwrite + retarget)"
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 3 }, init_t.getShape());
 
     const x_t: api.Tensor = try load_ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }});
-    try model.bindInput("x", x_t);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
     var y_vals: [3]f32 = undefined;
     {
-        const y_t: api.Tensor = try model.outputTensor("y");
+        const y_t: api.Tensor = try session.outputTensor("y");
         try y_t.read(&y_vals);
     }
 
@@ -1879,9 +1928,9 @@ test "api: loadModel can swap initializers by debug name (overwrite + retarget)"
     });
     try model.overwriteInitializerByDebugName("W", zero_w);
 
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
     {
-        const y_t: api.Tensor = try model.outputTensor("y");
+        const y_t: api.Tensor = try session.outputTensor("y");
         try y_t.read(&y_vals);
     }
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), y_vals[0], 1e-6);
@@ -1894,9 +1943,9 @@ test "api: loadModel can swap initializers by debug name (overwrite + retarget)"
     try ones_w.write(ones_vals[0..]);
     try model.retargetInitializerByDebugName("W", ones_w);
 
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
     {
-        const y_t: api.Tensor = try model.outputTensor("y");
+        const y_t: api.Tensor = try session.outputTensor("y");
         try y_t.read(&y_vals);
     }
     // [2,-1] @ ones => [1,1,1]
@@ -1963,8 +2012,8 @@ test "api: weight-swap writes through a re-laid projection (in-place handle refu
     const X = try bld.name(try bld.input(.f32, &[_]usize{ M, K }), "x");
     const Q = try bld.name(try bld.param(wq), "q");
     const Kp = try bld.name(try bld.param(wk), "k");
-    const Oq = try bld.matmul(X, Q, 1.0, 0.0);
-    const Ok = try bld.matmul(X, Kp, 1.0, 0.0);
+    const Oq = try bld.matmul(X, Q, 1.0);
+    const Ok = try bld.matmul(X, Kp, 1.0);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
         .{ .name = "oq", .tensor = Oq },
         .{ .name = "ok", .tensor = Ok },
@@ -1974,22 +2023,23 @@ test "api: weight-swap writes through a re-laid projection (in-place handle refu
     defer load_ctx.deinit();
     var model = try load_ctx.loadModel(file, .{ .passes = .initOne(.weight_layout) });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const xv = try allocator.alloc(f32, M * K);
     defer allocator.free(xv);
     for (xv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.05;
     const x_t = try load_ctx.fromF32(&[_]usize{ M, K }, xv);
-    try model.bindInput("x", x_t);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
     var oq_before: [M * Nq]f32 = undefined;
     var ok_before: [M * Nk]f32 = undefined;
     {
-        const t = try model.outputTensor("oq");
+        const t = try session.outputTensor("oq");
         try t.read(&oq_before);
     }
     {
-        const t = try model.outputTensor("ok");
+        const t = try session.outputTensor("ok");
         try t.read(&ok_before);
     }
     // Sanity: q's output is meaningfully non-zero so the swap below is observable.
@@ -2022,16 +2072,16 @@ test "api: weight-swap writes through a re-laid projection (in-place handle refu
     // Swap "q" for an all-zero weight via write-through, then re-run.
     const zero_w = try load_ctx.fromPackedQuant(.q8_0, &[_]usize{ K, Nq }, 0, zero_packed);
     try model.overwriteInitializerByDebugName("q", zero_w);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
     var oq_after: [M * Nq]f32 = undefined;
     var ok_after: [M * Nk]f32 = undefined;
     {
-        const t = try model.outputTensor("oq");
+        const t = try session.outputTensor("oq");
         try t.read(&oq_after);
     }
     {
-        const t = try model.outputTensor("ok");
+        const t = try session.outputTensor("ok");
         try t.read(&ok_after);
     }
     // q's output collapses to zero (write-through landed in q's columns)...
@@ -2070,9 +2120,7 @@ test "api: loadModel can switch a linear head (overwrite head.w + head.b)" {
 
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
 
-    var head: nn.Linear = try nn.Linear.bind(&bld, .{ .weight = head0_w, .bias = head0_b }, .{});
-    head.w = try bld.name(head.w, "head.w");
-    if (head.b) |b0| head.b = try bld.name(b0, "head.b");
+    const head: nn.Linear = .{ .weight = head0_w, .bias = head0_b, .name = "head" };
 
     const Y: api.TensorRef = try head.forward(&bld, X);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
@@ -2083,18 +2131,19 @@ test "api: loadModel can switch a linear head (overwrite head.w + head.b)" {
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    try std.testing.expect(model.findValueByDebugName("head.w") != null);
-    try std.testing.expect(model.findValueByDebugName("head.b") != null);
+    try std.testing.expect(model.findValueByDebugName("head/weight") != null);
+    try std.testing.expect(model.findValueByDebugName("head/bias") != null);
 
     const x_t: api.Tensor = try load_ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }});
-    try model.bindInput("x", x_t);
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
 
     var y_vals: [3]f32 = undefined;
     {
-        const y_t: api.Tensor = try model.outputTensor("y");
+        const y_t: api.Tensor = try session.outputTensor("y");
         try y_t.read(&y_vals);
     }
 
@@ -2111,14 +2160,14 @@ test "api: loadModel can switch a linear head (overwrite head.w + head.b)" {
     });
     const head1_b: api.Tensor = try load_ctx.fromArray([3]f32{ -1.0, 0.0, 0.5 });
 
-    try model.overwriteInitializerByDebugName("head.w", head1_w);
-    try model.overwriteInitializerByDebugName("head.b", head1_b);
+    try model.overwriteInitializerByDebugName("head/weight", head1_w);
+    try model.overwriteInitializerByDebugName("head/bias", head1_b);
 
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
 
     {
-        const y_t: api.Tensor = try model.outputTensor("y");
+        const y_t: api.Tensor = try session.outputTensor("y");
         try y_t.read(&y_vals);
     }
 
@@ -2155,9 +2204,7 @@ test "api: loadWeights lets you load a backbone and attach different heads" {
         defer bld.deinit();
 
         const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
-        var bb: nn.Linear = try nn.Linear.bind(&bld, .{ .weight = bb_w, .bias = bb_b }, .{});
-        bb.w = try bld.name(bb.w, "backbone.w");
-        if (bb.b) |b0| bb.b = try bld.name(b0, "backbone.b");
+        const bb: nn.Linear = .{ .weight = bb_w, .bias = bb_b, .name = "backbone" };
 
         const Hidden: api.TensorRef = try bb.forward(&bld, X);
         try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "hidden", .tensor = Hidden }}, .{});
@@ -2170,8 +2217,8 @@ test "api: loadWeights lets you load a backbone and attach different heads" {
     var weights = try ctx.loadWeights(file, .{});
     defer weights.deinit();
 
-    const bb_w_loaded: api.Tensor = try weights.initializerTensorByDebugName("backbone.w");
-    const bb_b_loaded: api.Tensor = try weights.initializerTensorByDebugName("backbone.b");
+    const bb_w_loaded: api.Tensor = try weights.initializerTensorByDebugName("backbone/weight");
+    const bb_b_loaded: api.Tensor = try weights.initializerTensorByDebugName("backbone/bias");
 
     // Shared input.
     const x_t: api.Tensor = try ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }});
@@ -2195,16 +2242,16 @@ test "api: loadWeights lets you load a backbone and attach different heads" {
     var bld_cls = api.Builder.init(&ctx);
     defer bld_cls.deinit();
     const Xc: api.TensorRef = try bld_cls.name(try bld_cls.param(x_t), "x");
-    var bb_cls: nn.Linear = try nn.Linear.bind(&bld_cls, .{ .weight = bb_w_loaded, .bias = bb_b_loaded }, .{});
+    const bb_cls: nn.Linear = .{ .weight = bb_w_loaded, .bias = bb_b_loaded, .name = "backbone" };
     const HiddenC: api.TensorRef = try bb_cls.forward(&bld_cls, Xc);
-    var head_cls: nn.Linear = try nn.Linear.bind(&bld_cls, .{ .weight = cls_w, .bias = cls_b }, .{});
-    head_cls.w = try bld_cls.name(head_cls.w, "head.classifier.w");
-    if (head_cls.b) |b0| head_cls.b = try bld_cls.name(b0, "head.classifier.b");
+    const head_cls: nn.Linear = .{ .weight = cls_w, .bias = cls_b, .name = "classifier" };
     const LogitsC: api.TensorRef = try head_cls.forward(&bld_cls, HiddenC);
 
     var model_cls = try ctx.compile(&bld_cls, &[_]api.TensorRef{LogitsC}, .{});
     defer model_cls.deinit();
-    const out_cls_t: api.Tensor = try model_cls.runOutputTensor(0);
+    var model_cls_session = try model_cls.createSession();
+    defer model_cls_session.deinit();
+    const out_cls_t: api.Tensor = try model_cls_session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 3 }, out_cls_t.getShape());
     var out_cls: [3]f32 = undefined;
     try out_cls_t.read(&out_cls);
@@ -2233,18 +2280,20 @@ test "api: loadWeights lets you load a backbone and attach different heads" {
     var bld_qa = api.Builder.init(&ctx);
     defer bld_qa.deinit();
     const Xq: api.TensorRef = try bld_qa.name(try bld_qa.param(x_t), "x");
-    var bb_qa: nn.Linear = try nn.Linear.bind(&bld_qa, .{ .weight = bb_w_loaded, .bias = bb_b_loaded }, .{});
+    const bb_qa: nn.Linear = .{ .weight = bb_w_loaded, .bias = bb_b_loaded, .name = "backbone" };
     const HiddenQ: api.TensorRef = try bb_qa.forward(&bld_qa, Xq);
 
     const Ws: api.TensorRef = try bld_qa.name(try bld_qa.param(qa_w_s), "head.qa.start.w");
     const We: api.TensorRef = try bld_qa.name(try bld_qa.param(qa_w_e), "head.qa.end.w");
-    const Start: api.TensorRef = try bld_qa.matmul(HiddenQ, Ws, 1.0, 0.0);
-    const End: api.TensorRef = try bld_qa.matmul(HiddenQ, We, 1.0, 0.0);
+    const Start: api.TensorRef = try bld_qa.matmul(HiddenQ, Ws, 1.0);
+    const End: api.TensorRef = try bld_qa.matmul(HiddenQ, We, 1.0);
 
     var model_qa = try ctx.compile(&bld_qa, &[_]api.TensorRef{ Start, End }, .{});
     defer model_qa.deinit();
-    const out_s_t: api.Tensor = try model_qa.runOutputTensor(0);
-    const out_e_t: api.Tensor = try model_qa.outputTensorAt(1);
+    var model_qa_session = try model_qa.createSession();
+    defer model_qa_session.deinit();
+    const out_s_t: api.Tensor = try model_qa_session.runOutputTensor(&.{}, 0);
+    const out_e_t: api.Tensor = try model_qa_session.outputTensorAt(1);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2 }, out_s_t.getShape());
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2 }, out_e_t.getShape());
 
@@ -2300,6 +2349,8 @@ test "api: loadModel output aliases keep recurrent state internal" {
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), model.outputAliases().len);
     try std.testing.expectEqualStrings("state", model.outputAliases()[0].input_name);
@@ -2307,39 +2358,38 @@ test "api: loadModel output aliases keep recurrent state internal" {
 
     const x_t = try load_ctx.fromArray([1][2]f32{.{ 1.0, 2.0 }});
     const state_t = try load_ctx.fromArray([1][2]f32{.{ 0.0, 0.0 }});
-    try model.bindInput("x", x_t);
-    try model.bindInput("state", state_t);
-    try model.run();
+    try session.setState("state", .{ .tensor = state_t });
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
 
-    const next_state_t = try model.outputTensor("next_state");
+    const next_state_t = try session.outputTensor("next_state");
 
     var state_vals: [2]f32 = undefined;
     try next_state_t.read(&state_vals);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), state_vals[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), state_vals[1], 1e-6);
 
-    const y_t = try model.outputTensor("y");
+    const y_t = try session.outputTensor("y");
     var y_vals: [2]f32 = undefined;
     try y_t.read(&y_vals);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), y_vals[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), y_vals[1], 1e-6);
 
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
-    const next_state_t_second = try model.outputTensor("next_state");
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
+    const next_state_t_second = try session.outputTensor("next_state");
     try std.testing.expectEqual(next_state_t.id, next_state_t_second.id);
     try next_state_t_second.read(&state_vals);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), state_vals[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), state_vals[1], 1e-6);
 
     const replacement_state = try load_ctx.fromArray([1][2]f32{.{ 5.0, 6.0 }});
-    try model.bindInput("state", replacement_state);
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
+    try session.setState("state", .{ .tensor = replacement_state });
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
 
-    const replaced_next_state = try model.outputTensor("next_state");
+    const replaced_next_state = try session.outputTensor("next_state");
     try std.testing.expectEqual(next_state_t.id, replaced_next_state.id);
     try replaced_next_state.read(&state_vals);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), state_vals[0], 1e-6);
@@ -2372,7 +2422,7 @@ test "api: exportModelPathAbsolute + loadModelPathAbsolute support symbolic shap
     const X0 = try bld.input(.f32, &[_]usize{ 1, 3 });
     const X = try bld.name(X0, "x");
     const W: api.TensorRef = try bld.param(w_t);
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
     try bld.symbolicDim(X, 0, "batch");
     try export_ctx.exportModelPathAbsolute(absolute_file_path, &bld, &[_]api.NamedTensorRef{
@@ -2384,16 +2434,17 @@ test "api: exportModelPathAbsolute + loadModelPathAbsolute support symbolic shap
 
     var model = try load_ctx.loadModelPathAbsolute(absolute_file_path, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const x_first = try load_ctx.fromArray([2][3]f32{
         .{ 1.0, 0.0, 1.0 },
         .{ 0.5, -1.0, 2.0 },
     });
-    try model.bindInput("x", x_first);
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_first } }});
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
 
-    const y_first = try model.outputTensor("y");
+    const y_first = try session.outputTensor("y");
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 2 }, y_first.getShape());
     var y_first_vals: [4]f32 = undefined;
     try y_first.read(&y_first_vals);
@@ -2406,9 +2457,8 @@ test "api: exportModelPathAbsolute + loadModelPathAbsolute support symbolic shap
         .{ 2.0, 1.0, 0.0 },
         .{ -1.0, 3.0, 0.5 },
     });
-    try model.bindInput("x", x_same_shape);
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 1), model.cacheEntryCount());
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_same_shape } }});
+    try std.testing.expectEqual(@as(usize, 1), model.planCacheStats().entries);
 
     const x_new_shape = try load_ctx.fromArray([4][3]f32{
         .{ 1.0, 0.0, 0.0 },
@@ -2416,141 +2466,14 @@ test "api: exportModelPathAbsolute + loadModelPathAbsolute support symbolic shap
         .{ 0.0, 0.0, 1.0 },
         .{ 1.0, 1.0, 1.0 },
     });
-    try model.bindInput("x", x_new_shape);
-    try model.run();
-    try std.testing.expectEqual(@as(usize, 2), model.cacheEntryCount());
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_new_shape } }});
+    try std.testing.expectEqual(@as(usize, 2), model.planCacheStats().entries);
 
-    const y_new = try model.outputTensor("y");
+    const y_new = try session.outputTensor("y");
     try std.testing.expectEqualSlices(usize, &[_]usize{ 4, 2 }, y_new.getShape());
 }
 
-test "api.module: vtable dynamic module can build graph" {
-    const allocator: std.mem.Allocator = std.testing.allocator;
-
-    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
-    defer ctx.deinit();
-
-    const x_t: api.Tensor = try ctx.fromArray([1][3]f32{.{ 1.0, 2.0, 3.0 }});
-    const b_t: api.Tensor = try ctx.fromArray([1][3]f32{.{ 0.5, -1.0, 2.0 }});
-
-    var bld = api.Builder.init(&ctx);
-    defer bld.deinit();
-
-    const X: api.TensorRef = try bld.param(x_t);
-
-    const DynBiasAdd = struct {
-        bias: api.TensorRef,
-
-        fn name(ctx0: *const anyopaque) []const u8 {
-            _ = ctx0;
-            return "bias_add_dyn";
-        }
-
-        fn forward(ctx0: *anyopaque, bld0: *api.Builder, input: api.TensorRef) anyerror!api.TensorRef {
-            const self: *@This() = @ptrCast(@alignCast(ctx0));
-            return bld0.add(input, self.bias);
-        }
-
-        fn deinit(ctx0: *anyopaque, alloc: std.mem.Allocator) void {
-            _ = alloc;
-            const self: *@This() = @ptrCast(@alignCast(ctx0));
-            self.* = undefined;
-        }
-
-        pub const vtable: api.ModuleDyn.VTable = .{
-            .name = name,
-            .forward = forward,
-            .deinit = deinit,
-        };
-    };
-
-    var dyn_mod_state: DynBiasAdd = .{ .bias = try bld.param(b_t) };
-    var dyn_mod: api.ModuleDyn = api.ModuleDyn.init(&dyn_mod_state, &DynBiasAdd.vtable);
-    defer dyn_mod.deinit(allocator);
-
-    try std.testing.expectEqualStrings("bias_add_dyn", dyn_mod.name());
-
-    const Y: api.TensorRef = try dyn_mod.forward(&bld, X);
-
-    // ModuleDyn.forward should auto-scope when no scope is active.
-    try std.testing.expect(bld.valueName(Y) != null);
-    try std.testing.expectEqualStrings("bias_add_dyn#0/add#0", bld.valueName(Y).?);
-
-    var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
-    defer model.deinit();
-
-    const y_t: api.Tensor = try model.runOutputTensor(0);
-    var y_vals: [3]f32 = undefined;
-    try y_t.read(&y_vals);
-
-    try std.testing.expectApproxEqAbs(@as(f32, 1.5), y_vals[0], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), y_vals[1], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 5.0), y_vals[2], 1e-6);
-}
-
-test "api.module: isModuleType detects bind+forward protocol" {
-    const Good = struct {
-        pub fn bind() void {}
-        pub fn forward() void {}
-    };
-
-    const MissingBind = struct {
-        pub fn forward() void {}
-    };
-
-    try std.testing.expect(api.isModuleType(nn.Linear));
-    try std.testing.expect(api.isModuleType(Good));
-    try std.testing.expect(!api.isModuleType(MissingBind));
-}
-
-test "api.module: moduleDynFrom converts nn.Linear" {
-    const allocator: std.mem.Allocator = std.testing.allocator;
-
-    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
-    defer ctx.deinit();
-
-    const x_t: api.Tensor = try ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }});
-    const w_t: api.Tensor = try ctx.fromArray([3][2]f32{
-        .{ 1.0, 3.0 },
-        .{ -2.0, 4.0 },
-        .{ 0.5, -1.5 },
-    });
-    const b_t: api.Tensor = try ctx.fromArray([3]f32{ 0.25, -0.5, 1.0 });
-
-    var bld = api.Builder.init(&ctx);
-    defer bld.deinit();
-
-    const X: api.TensorRef = try bld.param(x_t);
-
-    var linear: nn.Linear = try nn.Linear.bind(&bld, .{ .weight = w_t, .bias = b_t }, .{});
-    var dyn_mod: api.ModuleDyn = api.moduleDynFrom(nn.Linear, &linear);
-
-    try std.testing.expect(api.isForwardModuleType(nn.Linear));
-    try std.testing.expectEqualStrings("Linear", dyn_mod.name());
-
-    const Y: api.TensorRef = try dyn_mod.forward(&bld, X);
-
-    // `moduleDynFrom` marks the vtable `self_scoping`, so ModuleDyn does not add
-    // a scope of its own — the wrapped `nn.Linear.forward` already opens
-    // `Linear#0`. Without that flag this would double-nest as
-    // `Linear#0/Linear#0/...`.
-    try std.testing.expect(bld.valueName(Y) != null);
-    try std.testing.expectEqualStrings("Linear#0/add#2", bld.valueName(Y).?);
-
-    var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
-    defer model.deinit();
-
-    const out_t: api.Tensor = try model.runOutputTensor(0);
-    var out: [3]f32 = undefined;
-    try out_t.read(&out);
-
-    // [2, -1] @ W + b => [-0.75, -8.5, 3.5]
-    try std.testing.expectApproxEqAbs(@as(f32, -0.75), out[0], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, -8.5), out[1], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 3.5), out[2], 1e-6);
-}
-
-test "api: module scopes auto-generate persisted debug names (nn.Linear)" {
+test "api: a named layer's op names persist in the package" {
     const allocator: std.mem.Allocator = std.testing.allocator;
 
     var export_ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
@@ -2572,14 +2495,15 @@ test "api: module scopes auto-generate persisted debug names (nn.Linear)" {
     defer bld.deinit();
 
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
-    const linear: nn.Linear = try nn.Linear.bind(&bld, .{ .weight = w_t }, .{});
+    const linear: nn.Linear = .{ .weight = w_t, .name = "proj" };
     const Y: api.TensorRef = try linear.forward(&bld, X);
 
-    try std.testing.expect(bld.valueName(Y) != null);
-    try std.testing.expectEqualStrings("Linear#0/matmul#1", bld.valueName(Y).?);
+    const want: []const u8 = bld.valueName(Y).?;
+    try std.testing.expect(std.mem.startsWith(u8, want, "proj/matmul#"));
 
+    // An output's value is named after the output, so export one made after it.
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
-        .{ .name = "y", .tensor = Y },
+        .{ .name = "y", .tensor = try bld.relu(Y) },
     }, .{});
 
     var mapped = try package_file.MappedPackage.open(allocator, file);
@@ -2590,7 +2514,7 @@ test "api: module scopes auto-generate persisted debug names (nn.Linear)" {
     for (pkg.debug_names) |entry| {
         if (entry.value == Y.value) {
             found = true;
-            try std.testing.expectEqualStrings("Linear#0/matmul#1", entry.name);
+            try std.testing.expectEqualStrings(want, entry.name);
         }
     }
     try std.testing.expect(found);
@@ -2614,95 +2538,12 @@ test "api: a package file is memory-mapped, not read into memory" {
     const X = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
     const W = try bld.param(try ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1, 0, 0, 1 }));
     try ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
-        .{ .name = "y", .tensor = try bld.matmul(X, W, 1.0, 0.0) },
+        .{ .name = "y", .tensor = try bld.matmul(X, W, 1.0) },
     }, .{});
 
     var mapped = try package_file.MappedPackage.open(allocator, file);
     defer mapped.deinit();
     try std.testing.expect(mapped.isMapped());
-}
-
-test "api.module: custom module can use introspection scope helpers" {
-    const allocator: std.mem.Allocator = std.testing.allocator;
-
-    var export_ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
-    defer export_ctx.deinit();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const file = try createTestFile(tmp.dir, "custom_helper_scope.aion", .{ .read = true, .truncate = true });
-    defer file.close(std.testing.io);
-
-    const Custom = struct {
-        gain: api.TensorRef,
-
-        fn forwardInner(self: @This(), bld: *api.Builder, x: api.TensorRef) api.Builder.Error!api.TensorRef {
-            const gx: api.TensorRef = try bld.add(x, self.gain);
-            return bld.relu(gx);
-        }
-
-        pub fn bind(bld: *api.Builder, gain_t: api.Tensor) api.Builder.Error!@This() {
-            return .{ .gain = try bld.param(gain_t) };
-        }
-
-        pub fn forward(self: @This(), bld: *api.Builder, x: api.TensorRef) api.Builder.Error!api.TensorRef {
-            return api.withModuleScope(@This(), bld, null, forwardInner, .{ self, bld, x });
-        }
-    };
-
-    // Build custom graph and export without explicit module declarations.
-    var bld = api.Builder.init(&export_ctx);
-    defer bld.deinit();
-
-    const x_t: api.Tensor = try export_ctx.fromArray([1][2]f32{.{ -2.0, 3.0 }});
-    const gain_t: api.Tensor = try export_ctx.fromArray([2]f32{ 1.0, 1.0 });
-    const X: api.TensorRef = try bld.param(x_t);
-
-    const cmod: Custom = try Custom.bind(&bld, gain_t);
-    const Y: api.TensorRef = try cmod.forward(&bld, X);
-
-    try std.testing.expectEqualStrings("Custom", api.moduleTypeName(Custom));
-    try std.testing.expect(bld.valueName(Y) != null);
-    try std.testing.expectEqualStrings("Custom#0/relu#1", bld.valueName(Y).?);
-
-    try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
-
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    const pkg = &mapped.package;
-
-    var found: bool = false;
-    for (pkg.debug_names) |entry| {
-        if (entry.value == Y.value) {
-            found = true;
-            try std.testing.expectEqualStrings("Custom#0/relu#1", entry.name);
-        }
-    }
-    try std.testing.expect(found);
-}
-
-test "api.module: withModuleScope closes scope on error" {
-    const allocator: std.mem.Allocator = std.testing.allocator;
-
-    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
-    defer ctx.deinit();
-
-    var bld = api.Builder.init(&ctx);
-    defer bld.deinit();
-
-    const Dummy = struct {};
-
-    const Impl = struct {
-        fn fail(bld0: *api.Builder) api.Builder.Error!void {
-            _ = bld0;
-            return api.Builder.Error.InvalidArgument;
-        }
-    };
-
-    try std.testing.expect(!bld.hasActiveScope());
-    try std.testing.expectError(api.Builder.Error.InvalidArgument, api.withModuleScope(Dummy, &bld, null, Impl.fail, .{&bld}));
-    try std.testing.expect(!bld.hasActiveScope());
 }
 
 test "api: explicit builder scope prefixes debug names" {
@@ -2737,17 +2578,23 @@ test "api: explicit builder scope prefixes debug names" {
     defer mapped.deinit();
     const pkg = &mapped.package;
 
-    var found: bool = false;
+    // The output's value is named after the output; the value before it keeps
+    // its scoped name.
+    var found: usize = 0;
     for (pkg.debug_names) |entry| {
+        if (entry.value == Y1.value) {
+            found += 1;
+            try std.testing.expectEqualStrings("my.custom.module/relu#0", entry.name);
+        }
         if (entry.value == Y2.value) {
-            found = true;
-            try std.testing.expectEqualStrings("my.custom.module/mul#1", entry.name);
+            found += 1;
+            try std.testing.expectEqualStrings("y", entry.name);
         }
     }
-    try std.testing.expect(found);
+    try std.testing.expectEqual(@as(usize, 2), found);
 }
 
-test "api: an explicit builder scope nests above the nn auto module scope" {
+test "api: an explicit builder scope nests above a named layer's" {
     const allocator: std.mem.Allocator = std.testing.allocator;
 
     var export_ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
@@ -2769,7 +2616,7 @@ test "api: an explicit builder scope nests above the nn auto module scope" {
     defer bld.deinit();
 
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
-    const linear: nn.Linear = try nn.Linear.bind(&bld, .{ .weight = w_t }, .{});
+    const linear: nn.Linear = .{ .weight = w_t, .name = "proj" };
 
     const scope = try bld.beginScope("user.block");
     defer bld.endScope(scope);
@@ -2777,12 +2624,13 @@ test "api: an explicit builder scope nests above the nn auto module scope" {
 
     // Scopes nest rather than the outer one suppressing the layer's own: the
     // layer stays identifiable inside the block it was used in.
-    const want: []const u8 = "user.block/Linear#0/matmul#1";
-    try std.testing.expect(bld.valueName(Y) != null);
-    try std.testing.expectEqualStrings(want, bld.valueName(Y).?);
+    const want: []const u8 = bld.valueName(Y).?;
+    try std.testing.expect(std.mem.startsWith(u8, want, "user.block/proj/matmul#"));
+    try std.testing.expect(bld.hasParamNamed("user.block/proj/weight"));
 
+    // An output's value is named after the output, so export one made after it.
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
-        .{ .name = "y", .tensor = Y },
+        .{ .name = "y", .tensor = try bld.relu(Y) },
     }, .{});
 
     var mapped = try package_file.MappedPackage.open(allocator, file);
@@ -2816,14 +2664,16 @@ test "api: matmul aligns operand ranks so a 2-D weight serves a 3-D activation" 
 
     const X: api.TensorRef = try bld.param(x_t);
     const W: api.TensorRef = try bld.param(w_t);
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, 2 }, bld.knownShape(Y).?);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     var out: [4]f32 = undefined;
     try out_t.read(&out);
     // Identity weight, so the activation passes through unchanged.
@@ -2852,14 +2702,16 @@ test "api: a quantized 2-D weight serves a 3-D activation without reshaping" {
 
     const X: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 1, 2, k }, &x_vals));
     const W: api.TensorRef = try bld.param(try ctx.fromF32Quantized(.q8_0, &[_]usize{ k, n }, 0, &w_vals));
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, n }, bld.knownShape(Y).?);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     var out: [2 * n]f32 = undefined;
     try out_t.read(&out);
 
@@ -2902,12 +2754,14 @@ test "api: an authored q8_0 weight feeds the matmul at any rank" {
             &[_]usize{ 1, K, N };
         const X: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 1, S, K }, &x_vals));
         const W: api.TensorRef = try bld.param(try ctx.fromF32Quantized(.q8_0, w_shape, rank - 2, w_vals));
-        const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+        const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
         var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
         defer model.deinit();
+        var session = try model.createSession();
+        defer session.deinit();
 
-        const out_t: api.Tensor = try model.runOutputTensor(0);
+        const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
         const out: []f32 = try allocator.alloc(f32, S * N);
         defer allocator.free(out);
         try out_t.read(out);
@@ -2934,7 +2788,7 @@ test "api: matmul still rejects a genuine inner-dim mismatch" {
     // Rank alignment must not paper over a real shape error: K=2 vs K=3.
     const X: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 1, 2, 2 }, &[_]f32{ 1, 2, 3, 4 }));
     const W: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 3, 2 }, &[_]f32{ 1, 2, 3, 4, 5, 6 }));
-    try std.testing.expectError(error.ShapeMismatch, bld.matmul(X, W, 1.0, 0.0));
+    try std.testing.expectError(error.ShapeMismatch, bld.matmul(X, W, 1.0));
 }
 
 test "api: builder constants are cached and named independently of scope" {
@@ -2969,7 +2823,7 @@ test "api: builder constants are cached and named independently of scope" {
     try std.testing.expectError(error.InvalidArgument, bld.zeros(0));
 }
 
-test "api: scopes nest and number siblings per parent" {
+test "api: scopes nest and restart op numbering" {
     const allocator: std.mem.Allocator = std.testing.allocator;
 
     var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
@@ -2982,26 +2836,25 @@ test "api: scopes nest and number siblings per parent" {
     try std.testing.expectEqualStrings("", bld.scopePath());
 
     var names: [4][]const u8 = undefined;
-    var block_idx: usize = 0;
-    while (block_idx < 2) : (block_idx += 1) {
-        const outer = try bld.beginAutoScope("Block");
+    for (0..2) |block_idx| {
+        var block_buf: [16]u8 = undefined;
+        const outer = try bld.beginScope(try std.fmt.bufPrint(&block_buf, "block{d}", .{block_idx}));
         defer bld.endScope(outer);
-
-        var inner_idx: usize = 0;
-        while (inner_idx < 2) : (inner_idx += 1) {
-            const inner = try bld.beginAutoScope("Lin");
+        for (0..2) |inner_idx| {
+            var lin_buf: [16]u8 = undefined;
+            const inner = try bld.beginScope(try std.fmt.bufPrint(&lin_buf, "lin{d}", .{inner_idx}));
             defer bld.endScope(inner);
             const y: api.TensorRef = try bld.relu(X);
             names[block_idx * 2 + inner_idx] = bld.valueName(y).?;
         }
     }
 
-    // Sibling counters restart under each parent, and op counters restart in each
-    // scope — so the two blocks produce the same inner names under their own path.
-    try std.testing.expectEqualStrings("Block#0/Lin#0/relu#0", names[0]);
-    try std.testing.expectEqualStrings("Block#0/Lin#1/relu#0", names[1]);
-    try std.testing.expectEqualStrings("Block#1/Lin#0/relu#0", names[2]);
-    try std.testing.expectEqualStrings("Block#1/Lin#1/relu#0", names[3]);
+    // Op counters restart in each scope, so the blocks produce the same inner names
+    // under their own path.
+    try std.testing.expectEqualStrings("block0/lin0/relu#0", names[0]);
+    try std.testing.expectEqualStrings("block0/lin1/relu#0", names[1]);
+    try std.testing.expectEqualStrings("block1/lin0/relu#0", names[2]);
+    try std.testing.expectEqualStrings("block1/lin1/relu#0", names[3]);
 
     // Every scope closed, so the path is empty again and root numbering resumes.
     try std.testing.expect(!bld.hasActiveScope());
@@ -3044,7 +2897,7 @@ test "api: paramNamed gives params a semantic, scope-qualified debug name" {
 
         W = try bld.paramNamed(w_t, "weight", .{});
         B = try bld.paramNamed(b_t, "bias", .{});
-        MM = try bld.matmul(X, W, 1.0, 0.0);
+        MM = try bld.matmul(X, W, 1.0);
         Y = try bld.add(MM, B);
     }
 
@@ -3103,7 +2956,7 @@ test "api: builder.param auto-generates persisted debug names" {
     try std.testing.expect(bld.valueName(W) != null);
     try std.testing.expectEqualStrings(expected, bld.valueName(W).?);
 
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
 
     var mapped = try package_file.MappedPackage.open(allocator, file);
@@ -3149,8 +3002,10 @@ test "api: sequenceAppend mutates cache in-place" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 4, 1, 2 }, out_t.getShape());
 
     var out_vals: [8]f32 = undefined;
@@ -3193,8 +3048,10 @@ test "api: sequenceAppend rolling policy wraps" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
 
     var out_vals: [4]f32 = undefined;
     try out_t.read(&out_vals);
@@ -3233,8 +3090,10 @@ test "api: sequenceAppend growable policy expands physical capacity" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 8, 1, 1 }, out_t.getShape());
 
     var out_vals: [8]f32 = undefined;
@@ -3303,8 +3162,10 @@ test "api: attention matches deterministic windowed-causal averages" {
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Out}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 2, 4, 1 }, out_t.getShape());
 
     var out_vals: [1 * 2 * 4 * 1]f32 = undefined;
@@ -3421,18 +3282,18 @@ test "api: loaded host weights are views of the mapping, copied on write" {
     defer bld.deinit();
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
     const W: api.TensorRef = try bld.name(try bld.param(w_t), "w");
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
 
     var load_ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
     defer load_ctx.deinit();
 
     const run = struct {
-        fn f(ctx: *api.Context, model: *api.LoadedModel) ![3]f32 {
-            try model.bindInput("x", try ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }}));
-            try model.run();
+        fn f(ctx: *api.Context, session: *api.Session) ![3]f32 {
+            const given_2 = try ctx.fromArray([1][2]f32{.{ 2.0, -1.0 }});
+            try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_2 } }});
             var out: [3]f32 = undefined;
-            try (try model.outputTensor("y")).read(&out);
+            try (try session.outputTensor("y")).read(&out);
             return out;
         }
     }.f;
@@ -3440,25 +3301,29 @@ test "api: loaded host weights are views of the mapping, copied on write" {
     {
         var model = try load_ctx.loadModel(file, .{});
         defer model.deinit();
+        var session = try model.createSession();
+        defer session.deinit();
 
         const w = try model.initializerTensorByDebugName("w");
         const meta = try load_ctx.store.getConst(w.tensorId());
         try std.testing.expect(meta.shared != null);
         try std.testing.expect(!meta.owns_data);
         try std.testing.expect(std.mem.isAligned(@intFromPtr(meta.data.ptr), 64));
-        try std.testing.expectEqualSlices(f32, &[_]f32{ -1.0, -8.0, 2.5 }, &try run(&load_ctx, &model));
+        try std.testing.expectEqualSlices(f32, &[_]f32{ -1.0, -8.0, 2.5 }, &try run(&load_ctx, &session));
 
         try w.writeF32(&[_]f32{ 1, 0, 0, 0, 1, 0 });
         const after = try load_ctx.store.getConst(w.tensorId());
         try std.testing.expect(after.shared == null);
         try std.testing.expect(after.owns_data);
-        try std.testing.expectEqualSlices(f32, &[_]f32{ 2.0, -1.0, 0.0 }, &try run(&load_ctx, &model));
+        try std.testing.expectEqualSlices(f32, &[_]f32{ 2.0, -1.0, 0.0 }, &try run(&load_ctx, &session));
     }
 
     // The file still holds the original weight.
     var again = try load_ctx.loadModel(file, .{});
     defer again.deinit();
-    try std.testing.expectEqualSlices(f32, &[_]f32{ -1.0, -8.0, 2.5 }, &try run(&load_ctx, &again));
+    var again_session = try again.createSession();
+    defer again_session.deinit();
+    try std.testing.expectEqualSlices(f32, &[_]f32{ -1.0, -8.0, 2.5 }, &try run(&load_ctx, &again_session));
 }
 
 // A tensor letting go of mapped bytes hands their pages back to the OS
@@ -3491,6 +3356,8 @@ test "api: pages a released mapped weight gives back still read correctly" {
     defer ctx.deinit();
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // An export of weight `a` shares its mapped bytes; the weight then lets go of them
     // (a write copies it), which discards those pages while the export still reads them.
@@ -3505,11 +3372,11 @@ test "api: pages a released mapped weight gives back still read correctly" {
     const x = try allocator.alloc(f32, n);
     defer allocator.free(x);
     @memset(x, 1);
-    try model.bindInput("x", try ctx.fromF32(&[_]usize{n}, x));
-    try model.run();
+    const given_3 = try ctx.fromF32(&[_]usize{n}, x);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_3 } }});
     const y = try allocator.alloc(f32, n);
     defer allocator.free(y);
-    try (try model.outputTensor("y")).read(y);
+    try (try session.outputTensor("y")).read(y);
     for (y, vals) |got, v| try std.testing.expectEqual(1 + 2 * v, got);
 }
 
@@ -3607,15 +3474,17 @@ test "api: a shared model output is a snapshot of its run" {
     const X = try bld.param(x);
     var model = try ctx.compile(&bld, &[_]api.TensorRef{try bld.add(X, X)}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    try model.run();
-    const first = try (try model.outputTensorAt(0)).share();
+    try session.run(&.{});
+    const first = try (try session.outputTensorAt(0)).share();
     defer first.release();
 
     try x.writeF32(&.{ 10, 20, 30 });
-    try model.run();
+    try session.run(&.{});
     var second: [3]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&second);
+    try (try session.outputTensorAt(0)).read(&second);
     try std.testing.expectEqualSlices(f32, &.{ 20, 40, 60 }, &second);
     try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6 }, std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(first.bytes))));
 }
@@ -3662,7 +3531,7 @@ test "api: export/load keeps q8_0 weights packed (dtype + byte size) and runs" {
     const X = try bld.name(try bld.input(.f32, &[_]usize{ M, K }), "x");
     const W = try bld.name(try bld.param(wq), "w");
     const B = try bld.name(try bld.param(bf), "bias");
-    const Y = try bld.add(try bld.matmul(X, W, 1.0, 0.0), B);
+    const Y = try bld.add(try bld.matmul(X, W, 1.0), B);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3674,6 +3543,8 @@ test "api: export/load keeps q8_0 weights packed (dtype + byte size) and runs" {
     defer load_ctx.deinit();
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // Initializer-backed weights must keep their dtype AND their exact stored
     // byte size: q8_0 stays packed (34 B per 32-element block), f32 stays scalar.
@@ -3702,12 +3573,11 @@ test "api: export/load keeps q8_0 weights packed (dtype + byte size) and runs" {
     var xv: [M * K]f32 = undefined;
     for (&xv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.05;
     const x_t = try load_ctx.fromF32(&[_]usize{ M, K }, &xv);
-    try model.bindInput("x", x_t);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
     var got: [M * N]f32 = undefined;
     {
-        const t = try model.outputTensor("y");
+        const t = try session.outputTensor("y");
         try t.read(&got);
     }
     const w_deq = try dequantQ8KN(allocator, w_packed, K, N);
@@ -3754,27 +3624,25 @@ test "api: exportModel + loadModel roundtrip for If control-flow model" {
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const cond_t: api.Tensor = try load_ctx.vector([_]i32{1});
     const then_t: api.Tensor = try load_ctx.vector([_]f32{42.0});
     const else_t: api.Tensor = try load_ctx.vector([_]f32{7.0});
-    try model.bindInput("cond", cond_t);
-    try model.bindInput("then_v", then_t);
-    try model.bindInput("else_v", else_t);
-    try model.run();
+    try session.run(&.{ .{ .name = "cond", .value = .{ .tensor = cond_t } }, .{ .name = "then_v", .value = .{ .tensor = then_t } }, .{ .name = "else_v", .value = .{ .tensor = else_t } } });
 
     var vals: [1]f32 = undefined;
     {
-        const out_t: api.Tensor = try model.outputTensor("out");
+        const out_t: api.Tensor = try session.outputTensor("out");
         try out_t.read(&vals);
     }
     try std.testing.expectApproxEqAbs(@as(f32, 42.0), vals[0], 1e-6);
 
     const cond_zero: api.Tensor = try load_ctx.vector([_]i32{0});
-    try model.bindInput("cond", cond_zero);
-    try model.run();
+    try session.run(&.{ .{ .name = "then_v", .value = .{ .tensor = then_t } }, .{ .name = "else_v", .value = .{ .tensor = else_t } }, .{ .name = "cond", .value = .{ .tensor = cond_zero } } });
     {
-        const out_t: api.Tensor = try model.outputTensor("out");
+        const out_t: api.Tensor = try session.outputTensor("out");
         try out_t.read(&vals);
     }
     try std.testing.expectApproxEqAbs(@as(f32, 7.0), vals[0], 1e-6);
@@ -3809,16 +3677,16 @@ test "api: exportModel + loadModel roundtrip for Loop control-flow model" {
 
     var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const carried_t: api.Tensor = try load_ctx.vector([_]f32{1.0});
     const inc_t: api.Tensor = try load_ctx.vector([_]f32{2.0});
-    try model.bindInput("carried", carried_t);
-    try model.bindInput("inc", inc_t);
-    try model.run();
+    try session.run(&.{ .{ .name = "carried", .value = .{ .tensor = carried_t } }, .{ .name = "inc", .value = .{ .tensor = inc_t } } });
 
     var vals: [1]f32 = undefined;
     {
-        const out_t: api.Tensor = try model.outputTensor("out");
+        const out_t: api.Tensor = try session.outputTensor("out");
         try out_t.read(&vals);
     }
     // 1.0 + 2.0 * 4 trips = 9.0 (matches graph-level loop test).
@@ -3846,20 +3714,21 @@ test "api: fromF32Quantized authors a q8_0 matmul matching the dequant reference
     defer bld.deinit();
     const X = try bld.name(try bld.input(.f32, &[_]usize{ M, K }), "x");
     const W = try bld.param(wq);
-    const Y = try bld.matmul(X, W, 1.0, 0.0);
+    const Y = try bld.matmul(X, W, 1.0);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     var xv: [M * K]f32 = undefined;
     for (&xv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.05;
     const x_t = try ctx.fromF32(&[_]usize{ M, K }, &xv);
-    try model.bindInput("x", x_t);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x_t } }});
 
     var got: [M * N]f32 = undefined;
     {
-        const t = try model.runOutputTensor(0);
+        const t = try session.runOutputTensor(&.{.{ .name = "x", .value = .{ .tensor = x_t } }}, 0);
         try t.read(&got);
     }
 
@@ -3900,6 +3769,8 @@ test "api: builder op-parity wrappers compile and run (cast / gate / elemwiseBin
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     var av: [N]f16 = undefined;
     for (&av, 0..) |*v, i| v.* = @floatFromInt(i + 2);
@@ -3908,14 +3779,11 @@ test "api: builder op-parity wrappers compile and run (cast / gate / elemwiseBin
     const a_t = try ctx.fromF16(&[_]usize{ 1, N }, &av);
     const b_t = try ctx.fromF32(&[_]usize{ 1, N }, &bv);
     const c_t = try ctx.fromF32(&[_]usize{ 1, N }, &cv);
-    try model.bindInput("a", a_t);
-    try model.bindInput("b", b_t);
-    try model.bindInput("c", c_t);
-    try model.run();
+    try session.run(&.{ .{ .name = "a", .value = .{ .tensor = a_t } }, .{ .name = "b", .value = .{ .tensor = b_t } }, .{ .name = "c", .value = .{ .tensor = c_t } } });
 
     var got: [N]f32 = undefined;
     {
-        const t = try model.runOutputTensor(0);
+        const t = try session.runOutputTensor(&.{ .{ .name = "a", .value = .{ .tensor = a_t } }, .{ .name = "b", .value = .{ .tensor = b_t } }, .{ .name = "c", .value = .{ .tensor = c_t } } }, 0);
         try t.read(&got);
     }
     for (0..N) |i| {
@@ -3945,12 +3813,14 @@ test "api: builder control-flow wrappers compile and run (If + Loop, in-process)
 
         var model = try ctx.compile(&bld, &[_]api.TensorRef{out}, .{});
         defer model.deinit();
-        try model.bindInput("cond", try ctx.vector([_]i32{1}));
-        try model.bindInput("then_v", try ctx.vector([_]f32{42.0}));
-        try model.bindInput("else_v", try ctx.vector([_]f32{7.0}));
-        try model.run();
+        var session = try model.createSession();
+        defer session.deinit();
+        const given_4 = try ctx.vector([_]i32{1});
+        const given_5 = try ctx.vector([_]f32{42.0});
+        const given_6 = try ctx.vector([_]f32{7.0});
+        try session.run(&.{ .{ .name = "cond", .value = .{ .tensor = given_4 } }, .{ .name = "then_v", .value = .{ .tensor = given_5 } }, .{ .name = "else_v", .value = .{ .tensor = given_6 } } });
         var v: [1]f32 = undefined;
-        try (try model.outputTensor("out")).read(&v);
+        try (try session.outputTensor("out")).read(&v);
         try std.testing.expectApproxEqAbs(@as(f32, 42.0), v[0], 1e-6);
     }
 
@@ -3967,12 +3837,101 @@ test "api: builder control-flow wrappers compile and run (If + Loop, in-process)
 
         var model = try ctx.compile(&bld, &[_]api.TensorRef{out}, .{});
         defer model.deinit();
-        try model.bindInput("carried", try ctx.vector([_]f32{1.0}));
-        try model.bindInput("inc", try ctx.vector([_]f32{2.0}));
-        try model.run();
+        var session = try model.createSession();
+        defer session.deinit();
+        const carried_t = try ctx.vector([_]f32{1.0});
+        const given_7 = try ctx.vector([_]f32{2.0});
+        try session.run(&.{ .{ .name = "carried", .value = .{ .tensor = carried_t } }, .{ .name = "inc", .value = .{ .tensor = given_7 } } });
         var v: [1]f32 = undefined;
-        try (try model.outputTensor("out")).read(&v);
+        try (try session.outputTensor("out")).read(&v);
         try std.testing.expectApproxEqAbs(@as(f32, 9.0), v[0], 1e-6);
+
+        // The loop runs its carry in a copy: the caller's tensor keeps its value,
+        // so the next run starts from it again, and from what the caller writes.
+        try carried_t.read(&v);
+        try std.testing.expectEqual(@as(f32, 1.0), v[0]);
+        try session.run(&.{ .{ .name = "carried", .value = .{ .tensor = carried_t } }, .{ .name = "inc", .value = .{ .tensor = given_7 } } });
+        try (try session.outputTensor("out")).read(&v);
+        try std.testing.expectApproxEqAbs(@as(f32, 9.0), v[0], 1e-6);
+        try carried_t.write(&[_]f32{0.0});
+        try session.run(&.{ .{ .name = "carried", .value = .{ .tensor = carried_t } }, .{ .name = "inc", .value = .{ .tensor = given_7 } } });
+        try (try session.outputTensor("out")).read(&v);
+        try std.testing.expectApproxEqAbs(@as(f32, 8.0), v[0], 1e-6);
+    }
+}
+
+test "api: a loop's carries are its own, whatever starts or ends them" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const a = try bld.name(try bld.input(.f32, &[_]usize{1}), "a");
+    const b = try bld.name(try bld.input(.f32, &[_]usize{1}), "b");
+    const inc = try bld.name(try bld.input(.f32, &[_]usize{1}), "inc");
+    const w = try bld.paramNamed(try ctx.vector([_]f32{3.0}), "w", .{});
+
+    // Two loops from one initial value, which is read again after both.
+    try bld.beginRegion();
+    const summed_body = try bld.endRegion(&[_]api.TensorRef{try bld.add(a, inc)});
+    const summed = try bld.loop(a, summed_body, 4);
+    try bld.beginRegion();
+    const doubled_body = try bld.endRegion(&[_]api.TensorRef{try bld.add(a, a)});
+    const doubled = try bld.loop(a, doubled_body, 3);
+    const after = try bld.add(a, inc);
+
+    // Carries that trade places, and a body returning an outer value.
+    try bld.beginRegion();
+    const swap_body = try bld.endRegion(&[_]api.TensorRef{ b, a });
+    var swapped: [2]api.TensorRef = undefined;
+    try bld.loopMulti(&[_]api.TensorRef{ a, b }, swap_body, 3, null, false, &swapped);
+    try bld.beginRegion();
+    const outer_body = try bld.endRegion(&[_]api.TensorRef{inc});
+    const reset = try bld.loop(b, outer_body, 2);
+
+    // A loop alone reading a value computed for it, which it may change in place.
+    const twice = try bld.add(a, a);
+    try bld.beginRegion();
+    const chained_body = try bld.endRegion(&[_]api.TensorRef{try bld.add(twice, inc)});
+    const chained = try bld.loop(twice, chained_body, 2);
+
+    // A loop from a weight, which every run reads unchanged.
+    try bld.beginRegion();
+    const from_w_body = try bld.endRegion(&[_]api.TensorRef{try bld.add(w, inc)});
+    const from_w = try bld.loop(w, from_w_body, 2);
+
+    const outs = [_]api.TensorRef{
+        try bld.name(summed, "summed"),              try bld.name(doubled, "doubled"), try bld.name(after, "after"),
+        try bld.name(swapped[0], "sw_a"),            try bld.name(swapped[1], "sw_b"), try bld.name(reset, "reset"),
+        try bld.name(try bld.add(inc, inc), "inc2"), try bld.name(from_w, "from_w"),   try bld.name(chained, "chained"),
+    };
+    var model = try ctx.compile(&bld, &outs, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+    const ta = try ctx.vector([_]f32{1.0});
+    const tb = try ctx.vector([_]f32{5.0});
+    const ti = try ctx.vector([_]f32{2.0});
+    const want = [_]struct { []const u8, f32 }{
+        .{ "summed", 9.0 }, // 1 + 2 * 4
+        .{ "doubled", 8.0 }, // 1 doubled 3 times, from the same `a`
+        .{ "after", 3.0 }, // `a` itself is untouched by both loops
+        .{ "sw_a", 5.0 }, .{ "sw_b", 1.0 }, // three swaps leave them traded
+        .{ "reset", 2.0 }, .{ "inc2", 4.0 }, // `inc` returned as a carry, and left as it was
+        .{ "from_w", 7.0 }, // 3 + 2 * 2, from a weight that stays 3
+        .{ "chained", 6.0 }, // 2 * 1 + 2 * 2
+    };
+    for (0..2) |_| {
+        try session.run(&.{ .{ .name = "a", .value = .{ .tensor = ta } }, .{ .name = "b", .value = .{ .tensor = tb } }, .{ .name = "inc", .value = .{ .tensor = ti } } });
+        for (want) |wv| {
+            var v: [1]f32 = undefined;
+            try (try session.outputTensor(wv[0])).read(&v);
+            std.testing.expectApproxEqAbs(wv[1], v[0], 1e-6) catch |e| {
+                std.debug.print("output {s}\n", .{wv[0]});
+                return e;
+            };
+        }
     }
 }
 
@@ -3995,18 +3954,20 @@ test "api: symbolic input dim lets one compiled model serve multiple shapes" {
     var wv: [K * N]f32 = undefined;
     for (&wv, 0..) |*v, i| v.* = @floatFromInt(i + 1);
     const W = try bld.param(try ctx.fromF32(&[_]usize{ K, N }, &wv));
-    const Y = try bld.name(try bld.matmul(X, W, 1.0, 0.0), "y");
+    const Y = try bld.name(try bld.matmul(X, W, 1.0), "y");
 
     try bld.symbolicDim(X, 0, "seq");
     var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const runFor = struct {
-        fn go(c: *api.Context, m: *api.Model, comptime M: usize, w: []const f32) !void {
+        fn go(c: *api.Context, m: *api.Session, comptime M: usize, w: []const f32) !void {
             var xv: [M * K]f32 = undefined;
             for (&xv, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast(i % 7)) - 3);
-            try m.bindInput("x", try c.fromF32(&[_]usize{ M, K }, &xv));
-            try m.run();
+            const given_8 = try c.fromF32(&[_]usize{ M, K }, &xv);
+            try m.run(&.{.{ .name = "x", .value = .{ .tensor = given_8 } }});
             var got: [M * N]f32 = undefined;
             try (try m.outputTensor("y")).read(&got);
             for (0..M) |mm| {
@@ -4020,13 +3981,13 @@ test "api: symbolic input dim lets one compiled model serve multiple shapes" {
     }.go;
 
     // Same compiled model, three different row counts — no recompile from scratch.
-    try runFor(&ctx, &model, 2, &wv);
-    try runFor(&ctx, &model, 5, &wv);
-    try runFor(&ctx, &model, 1, &wv);
+    try runFor(&ctx, &session, 2, &wv);
+    try runFor(&ctx, &session, 5, &wv);
+    try runFor(&ctx, &session, 1, &wv);
     const warm = model.planCacheStats();
     try std.testing.expectEqual(@as(u64, 3), warm.builds);
     try std.testing.expectEqual(@as(usize, 3), warm.entries);
-    try runFor(&ctx, &model, 2, &wv);
+    try runFor(&ctx, &session, 2, &wv);
     const reused = model.planCacheStats();
     try std.testing.expectEqual(warm.builds, reused.builds);
 }
@@ -4051,20 +4012,22 @@ test "api: symbolic compile still optimizes (parallel projections fuse) across s
     for (&wkv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.1;
     const Wq = try bld.param(try ctx.fromF32(&[_]usize{ K, Nq }, &wqv));
     const Wk = try bld.param(try ctx.fromF32(&[_]usize{ K, Nk }, &wkv));
-    const Q = try bld.matmul(X, Wq, 1.0, 0.0);
-    const Kp = try bld.matmul(X, Wk, 1.0, 0.0);
+    const Q = try bld.matmul(X, Wq, 1.0);
+    const Kp = try bld.matmul(X, Wk, 1.0);
     const Y = try bld.name(try bld.concat(&[_]api.TensorRef{ Q, Kp }, 1), "y");
 
     try bld.symbolicDim(X, 0, "seq");
     var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const check = struct {
-        fn go(c: *api.Context, m: *api.Model, comptime M: usize, wq: []const f32, wk: []const f32) !void {
+        fn go(c: *api.Context, m: *api.Session, comptime M: usize, wq: []const f32, wk: []const f32) !void {
             var xv: [M * K]f32 = undefined;
             for (&xv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.1;
-            try m.bindInput("x", try c.fromF32(&[_]usize{ M, K }, &xv));
-            try m.run();
+            const given_9 = try c.fromF32(&[_]usize{ M, K }, &xv);
+            try m.run(&.{.{ .name = "x", .value = .{ .tensor = given_9 } }});
             var got: [M * (Nq + Nk)]f32 = undefined;
             try (try m.outputTensor("y")).read(&got);
             for (0..M) |mm| {
@@ -4082,8 +4045,8 @@ test "api: symbolic compile still optimizes (parallel projections fuse) across s
         }
     }.go;
 
-    try check(&ctx, &model, 2, &wqv, &wkv);
-    try check(&ctx, &model, 3, &wqv, &wkv);
+    try check(&ctx, &session, 2, &wqv, &wkv);
+    try check(&ctx, &session, 3, &wqv, &wkv);
 }
 
 test "api: eager inference exposes shapes during authoring (placeholder propagates)" {
@@ -4102,7 +4065,7 @@ test "api: eager inference exposes shapes during authoring (placeholder propagat
     var wv: [4 * 3]f32 = undefined;
     for (&wv, 0..) |*v, i| v.* = @floatFromInt(i);
     const W = try bld.param(try ctx.fromF32(&[_]usize{ 4, 3 }, &wv));
-    const Y = try bld.matmul(X, W, 1.0, 0.0);
+    const Y = try bld.matmul(X, W, 1.0);
 
     // Input shape = placeholder.
     try std.testing.expectEqualSlices(usize, &[_]usize{ 8, 4 }, bld.knownShape(X).?);
@@ -4125,7 +4088,7 @@ test "api: eager inference reports a shape error at the offending op" {
     for (&wv, 0..) |*v, i| v.* = @floatFromInt(i);
     const W = try bld.param(try ctx.fromF32(&[_]usize{ 3, 3 }, &wv));
     // The error is raised right here, not deferred to compile.
-    try std.testing.expectError(error.ShapeMismatch, bld.matmul(A, W, 1.0, 0.0));
+    try std.testing.expectError(error.ShapeMismatch, bld.matmul(A, W, 1.0));
 }
 
 test "api: compile lowers only what the requested outputs need" {
@@ -4150,15 +4113,17 @@ test "api: compile lowers only what the requested outputs need" {
 
     const W: api.TensorRef = try bld.param(try ctx.fromF32Quantized(.q8_0, &[_]usize{ k, n }, 0, &w_vals));
     const X: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 1, k }, &x_vals));
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
     // Dead branch: never reaches an output.
     _ = try bld.unsqueeze(W, 0);
 
     var model = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    const out_t: api.Tensor = try model.runOutputTensor(0);
+    const out_t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     var out: [n]f32 = undefined;
     try out_t.read(&out);
 
@@ -4183,13 +4148,15 @@ test "api: authoring survives compilation" {
 
     const X: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 1, 2 }, &[_]f32{ 3.0, 4.0 }));
     const W: api.TensorRef = try bld.param(try ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 }));
-    const Y: api.TensorRef = try bld.matmul(X, W, 1.0, 0.0);
+    const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
     {
         var m1 = try ctx.compile(&bld, &[_]api.TensorRef{Y}, .{});
         defer m1.deinit();
+        var m1_session = try m1.createSession();
+        defer m1_session.deinit();
         var got: [2]f32 = undefined;
-        try (try m1.runOutputTensor(0)).read(&got);
+        try (try m1_session.runOutputTensor(&.{}, 0)).read(&got);
         try std.testing.expectApproxEqAbs(@as(f32, 3.0), got[0], 1e-6);
     }
 
@@ -4201,8 +4168,10 @@ test "api: authoring survives compilation" {
     {
         var m2 = try ctx.compile(&bld, &[_]api.TensorRef{Z}, .{});
         defer m2.deinit();
+        var m2_session = try m2.createSession();
+        defer m2_session.deinit();
         var got: [2]f32 = undefined;
-        try (try m2.runOutputTensor(0)).read(&got);
+        try (try m2_session.runOutputTensor(&.{}, 0)).read(&got);
         try std.testing.expectApproxEqAbs(@as(f32, 6.0), got[0], 1e-6);
         try std.testing.expectApproxEqAbs(@as(f32, 8.0), got[1], 1e-6);
     }
@@ -4259,8 +4228,8 @@ const SharedProj = struct {
         const Q = try self.bld.name(try self.bld.param(wq), "q");
         const Kp = try self.bld.name(try self.bld.param(wk), "k");
         self.out = try self.bld.add(
-            try self.bld.matmul(X, Q, 1.0, 0.0),
-            try self.bld.matmul(X, Kp, 1.0, 0.0),
+            try self.bld.matmul(X, Q, 1.0),
+            try self.bld.matmul(X, Kp, 1.0),
         );
         self.q = Q;
         self.k = Kp;
@@ -4282,9 +4251,10 @@ const SharedProj = struct {
     fn runWith(self: *SharedProj, passes: api.OptPolicy, out: *[M * N]f32) !void {
         var model = try self.ctx.compile(&self.bld, &[_]api.TensorRef{self.out}, .{ .passes = passes });
         defer model.deinit();
-        try model.bindInput("x", self.x);
-        try model.run();
-        const t = try model.outputTensorAt(0);
+        var session = try model.createSession();
+        defer session.deinit();
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
+        const t = try session.outputTensorAt(0);
         try t.read(out);
     }
 };
@@ -4325,11 +4295,12 @@ test "api: reclaim leaves a weight another live model still reads" {
 
     var plain = try self.ctx.compile(&self.bld, &[_]api.TensorRef{self.out}, .{ .passes = .empty });
     defer plain.deinit();
-    try plain.bindInput("x", self.x);
-    try plain.run();
+    var plain_session = try plain.createSession();
+    defer plain_session.deinit();
+    try plain_session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
     var reference: [P.M * P.N]f32 = undefined;
     {
-        const t = try plain.outputTensorAt(0);
+        const t = try plain_session.outputTensorAt(0);
         try t.read(&reference);
     }
 
@@ -4340,10 +4311,10 @@ test "api: reclaim leaves a weight another live model still reads" {
     for (reference, relaid) |r, v| try std.testing.expectApproxEqAbs(r, v, 1e-4);
 
     // `plain` never recompiled: it reads the same weights it was compiled against.
-    try plain.run();
+    try plain_session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
     var again: [P.M * P.N]f32 = undefined;
     {
-        const t = try plain.outputTensorAt(0);
+        const t = try plain_session.outputTensorAt(0);
         try t.read(&again);
     }
     try std.testing.expectEqualSlices(f32, &reference, &again);
@@ -4360,12 +4331,13 @@ test "api: a compiled model's weights can be swapped in place" {
 
     var model = try self.ctx.compile(&self.bld, &[_]api.TensorRef{self.out}, .{});
     defer model.deinit();
-    try model.bindInput("x", self.x);
+    var session = try model.createSession();
+    defer session.deinit();
 
     var reference: [P.M * P.N]f32 = undefined;
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
     {
-        const t = try model.outputTensorAt(0);
+        const t = try session.outputTensorAt(0);
         try t.read(&reference);
     }
 
@@ -4377,9 +4349,9 @@ test "api: a compiled model's weights can be swapped in place" {
     try model.overwriteInitializerByValue(self.q.value, self.scratch);
 
     var swapped: [P.M * P.N]f32 = undefined;
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
     {
-        const t = try model.outputTensorAt(0);
+        const t = try session.outputTensorAt(0);
         try t.read(&swapped);
     }
     // Observable: q contributed something, and it is gone.
@@ -4388,9 +4360,9 @@ test "api: a compiled model's weights can be swapped in place" {
     // Swapping back restores it, with no recompile in between.
     try model.overwriteInitializerByValue(self.q.value, self.q_backup);
     var restored: [P.M * P.N]f32 = undefined;
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
     {
-        const t = try model.outputTensorAt(0);
+        const t = try session.outputTensorAt(0);
         try t.read(&restored);
     }
     try std.testing.expectEqualSlices(f32, &reference, &restored);
@@ -4434,9 +4406,9 @@ test "api: two threads on one context see only their own diagnostic" {
     try std.testing.expectEqualStrings("EmptyOutput", shared.b_code);
 }
 
-test "api: binding a model input names the input and the mismatch" {
-    // Binding is the most common run-time failure and used to report a bare
-    // InvalidArgument. Each rejection must say WHICH input and WHAT disagreed.
+test "api: an input a run is given names the input and the mismatch" {
+    // A wrong input is the most common run-time failure. Each rejection must say
+    // WHICH input and WHAT disagreed, for a tensor and a host view alike.
     const allocator: std.mem.Allocator = std.testing.allocator;
     var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
     defer ctx.deinit();
@@ -4446,23 +4418,23 @@ test "api: binding a model input names the input and the mismatch" {
     const x = try bld.name(try bld.input(.f32, &[_]usize{ 1, 4 }), "x");
     var model = try ctx.compile(&bld, &[_]api.TensorRef{try bld.copy(x)}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const diagnostic = @import("../diagnostic.zig");
     var vals: [4]f32 = @splat(0.0);
 
     // Unknown name: says what the model does take.
-    diagnostic.current().clear();
     const ok_shape = try ctx.fromF32(&[_]usize{ 1, 4 }, &vals);
-    try std.testing.expectError(error.InvalidArgument, model.bindInput("nope", ok_shape));
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{.{ .name = "nope", .value = .{ .tensor = ok_shape } }}));
     try std.testing.expectEqualStrings("UnknownInput", diagnostic.current().code);
-    try std.testing.expectEqualStrings("bind_input", diagnostic.current().operation);
+    try std.testing.expectEqualStrings("input", diagnostic.current().operation);
     try std.testing.expect(std.mem.find(u8, diagnostic.current().message(), "\"nope\"") != null);
     try std.testing.expect(std.mem.find(u8, diagnostic.current().message(), "\"x\"") != null);
 
     // Wrong rank: names the input and reports both ranks.
-    diagnostic.current().clear();
     const bad_rank = try ctx.fromF32(&[_]usize{ 1, 2, 2 }, &vals);
-    try std.testing.expectError(error.InvalidArgument, model.bindInput("x", bad_rank));
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{.{ .name = "x", .value = .{ .tensor = bad_rank } }}));
     try std.testing.expectEqualStrings("InputRankMismatch", diagnostic.current().code);
     const msg = diagnostic.current().message();
     try std.testing.expect(std.mem.find(u8, msg, "input \"x\"") != null);
@@ -4470,12 +4442,84 @@ test "api: binding a model input names the input and the mismatch" {
     try std.testing.expect(std.mem.find(u8, msg, "{ 1, 2, 2 }") != null);
 
     // Wrong dtype: names the input and both dtypes.
-    diagnostic.current().clear();
     const ints: [4]i32 = @splat(0);
     const bad_dtype = try ctx.fromPackedScalar(.i32, &[_]usize{ 1, 4 }, std.mem.sliceAsBytes(ints[0..]));
-    try std.testing.expectError(error.InvalidArgument, model.bindInput("x", bad_dtype));
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{.{ .name = "x", .value = .{ .tensor = bad_dtype } }}));
     try std.testing.expectEqualStrings("InputDTypeMismatch", diagnostic.current().code);
     try std.testing.expect(std.mem.find(u8, diagnostic.current().message(), "dtype=i32") != null);
+
+    // A host view of integers for a float input: the same, named by its element.
+    const int_view = api.HostView.contiguous(.i32, &.{ 1, 4 }, std.mem.sliceAsBytes(ints[0..]));
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{.{ .name = "x", .value = .{ .view = int_view } }}));
+    try std.testing.expectEqualStrings("InputDTypeMismatch", diagnostic.current().code);
+
+    // The same input twice in one run.
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{
+        .{ .name = "x", .value = .{ .tensor = ok_shape } },
+        .{ .name = "x", .value = .{ .tensor = ok_shape } },
+    }));
+    try std.testing.expectEqualStrings("InputGivenTwice", diagnostic.current().code);
+
+    // A failed run holds nothing of what it was given: the next one runs.
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = ok_shape } }});
+}
+
+test "api: a run reads host views in place or converted, and state is set, not given" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+
+    // y = x + x; state_out = state_in + x, carried.
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const X = try bld.name(try bld.input(.f32, &[_]usize{ 2, 2 }), "x");
+    const StateIn = try bld.name(try bld.input(.f32, &[_]usize{ 2, 2 }), "state_in");
+    const Y = try bld.name(try bld.add(X, X), "y");
+    const StateOut = try bld.name(try bld.add(StateIn, X), "state_out");
+    var model = try ctx.compile(&bld, &[_]api.TensorRef{ Y, StateOut }, .{
+        .output_aliases = &[_]api.OutputAlias{.{ .input = StateIn, .output = StateOut }},
+    });
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+
+    const diagnostic = @import("../diagnostic.zig");
+    var got: [4]f32 = undefined;
+
+    // An f32 row-major view: lent, and left as the caller had it.
+    var xs = [_]f32{ 1, 2, 3, 4 };
+    try session.run(&.{.{ .name = "x", .value = .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) } }});
+    try (try session.outputTensor("y")).read(&got);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &xs);
+
+    // f64 and transposed: converted on the way in. The state carried on from run 1.
+    var xd = [_]f64{ 1, 3, 2, 4 };
+    const transposed: api.HostView = .{ .data = std.mem.sliceAsBytes(&xd).ptr, .elem = .f64, .shape = &.{ 2, 2 }, .strides = &.{ 1, 2 } };
+    try session.run(&.{.{ .name = "x", .value = .{ .view = transposed } }});
+    try (try session.outputTensor("state_out")).read(&got);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, &got);
+
+    // set_state: the next run starts from the value set.
+    var seed = [_]f32{ 10, 20, 30, 40 };
+    try session.setState("state_in", .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&seed)) });
+    seed = @splat(0); // copied in: the caller's memory is free again
+    try session.run(&.{.{ .name = "x", .value = .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) } }});
+    try (try session.outputTensor("state_out")).read(&got);
+    try std.testing.expectEqualSlices(f32, &.{ 11, 22, 33, 44 }, &got);
+
+    // A reset drops a value set and not yet run from.
+    try session.setState("state_in", .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) });
+    try session.resetState();
+    try session.run(&.{.{ .name = "x", .value = .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) } }});
+    try (try session.outputTensor("state_out")).read(&got);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, &got);
+
+    // State is set, never given to a run; a run's input is never set as state.
+    try std.testing.expectError(error.InvalidArgument, session.run(&.{.{ .name = "state_in", .value = .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) } }}));
+    try std.testing.expectEqualStrings("StateInput", diagnostic.current().code);
+    try std.testing.expectError(error.InvalidArgument, session.setState("x", .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) }));
+    try std.testing.expectEqualStrings("NotState", diagnostic.current().code);
 }
 
 test "api: a diagnostic names the values the author named" {
@@ -4568,14 +4612,16 @@ test "api: a quantized weight blocks along the axis its reader contracts over" {
             else
                 try bld.paramNamed(try ctx.fromF32(&shape, &w_vals), "w", .{ .quantize = .q8_0 });
             const y = switch (case) {
-                .matmul => try bld.matmul(try bld.param(x), w, 1.0, 0.0),
-                .transposed => try bld.matmul(try bld.param(x), try bld.transpose2d(w), 1.0, 0.0),
+                .matmul => try bld.matmul(try bld.param(x), w, 1.0),
+                .transposed => try bld.matmul(try bld.param(x), try bld.transpose2d(w), 1.0),
                 .gather => try bld.sliceLastDim(try bld.gather(w, try bld.param(idx), 0, 0), 0, 8),
             };
             var model = try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
             defer model.deinit();
-            try model.run();
-            try (try model.outputTensorAt(0)).read(&out[by_hand]);
+            var session = try model.createSession();
+            defer session.deinit();
+            try session.run(&.{});
+            try (try session.outputTensorAt(0)).read(&out[by_hand]);
 
             const ext = bld.innerGraph().values.items[@intCast(w.value)].external.?;
             try std.testing.expectEqual(@as(u8, @intCast(axis)), (try ctx.store.getConst(@intCast(ext))).quant_axis);
@@ -4602,24 +4648,25 @@ test "api: a tensor's data goes when its last holder lets go" {
     const w = try ctx.fromF32(&[_]usize{ 8, 64 }, &w_vals);
     const x = try ctx.fromF32(&[_]usize{ 1, 64 }, &vals);
     var bld = api.Builder.init(&ctx);
-    const y = try bld.matmul(try bld.name(try bld.input(.f32, &[_]usize{ 1, 64 }), "x"), try bld.transpose2d(try bld.param(w)), 1.0, 0.0);
+    const y = try bld.matmul(try bld.name(try bld.input(.f32, &[_]usize{ 1, 64 }), "x"), try bld.transpose2d(try bld.param(w)), 1.0);
     w.release();
     try std.testing.expect(try ctx.store.tensorHasBacking(w.id));
     var model = try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
+    var session = try model.createSession();
     // The program may read `w` through a derived copy; either way the builder going
     // leaves the model its weight (checked by the run below).
     bld.deinit();
 
-    // A model holds its bound input for as long as it is bound.
-    try model.bindInput("x", x);
+    // A run holds nothing of its inputs: released after it, they are gone.
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = x } }});
     x.release();
-    try model.run();
+    try std.testing.expect(!try ctx.store.tensorHasBacking(x.id));
     var got: [8]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&got);
+    try (try session.outputTensorAt(0)).read(&got);
     for (got) |g| try std.testing.expectApproxEqAbs(@as(f32, 8.0), g, 1e-4);
+    session.deinit();
     model.deinit();
     model = undefined;
-    try std.testing.expect(!try ctx.store.tensorHasBacking(x.id));
     // Nothing holds or reads `w` now, so neither its bytes nor a copy derived from it stay.
     try std.testing.expect(!try ctx.store.tensorHasBacking(w.id));
     try std.testing.expect(ctx.store.derivedLocate(w.id) == null);
@@ -4640,7 +4687,7 @@ test "api: a quantized weight's released f32 source goes once it is quantized" {
     const w = try bld.paramNamed(src, "w", .{ .quantize = .q8_0 });
     src.release();
     try std.testing.expect(try ctx.store.tensorHasBacking(src.id));
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0, 0.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
     try std.testing.expect(!try ctx.store.tensorHasBacking(src.id));
 }
 
@@ -4715,7 +4762,7 @@ test "api: an exported package reads its weights from the store as it writes the
     defer bld.deinit();
     const x = try bld.name(try bld.input(.f32, &[_]usize{ 1, 64 }), "x");
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 8, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
-    const y = try bld.matmul(x, try bld.transpose2d(w), 1.0, 0.0);
+    const y = try bld.matmul(x, try bld.transpose2d(w), 1.0);
     const outputs = [_]api.NamedTensorRef{.{ .name = "y", .tensor = y }};
 
     var pkg = try package_export.buildPackage(allocator, &ctx.store, &bld, &outputs, .{});
@@ -4730,11 +4777,13 @@ test "api: an exported package reads its weights from the store as it writes the
     try package_file.writeFile(file, &pkg);
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
     const xv: [64]f32 = @splat(0.5);
-    try model.bindInput("x", try ctx.fromF32(&[_]usize{ 1, 64 }, &xv));
-    try model.run();
+    const given_10 = try ctx.fromF32(&[_]usize{ 1, 64 }, &xv);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_10 } }});
     var got: [8]f32 = undefined;
-    try (try model.outputTensor("y")).read(&got);
+    try (try session.outputTensor("y")).read(&got);
     for (0..8) |r| {
         var want: f32 = 0;
         for (0..64) |kk| want += 0.5 * w_vals[r * 64 + kk];
@@ -4755,7 +4804,7 @@ test "api: a quantized weight is bound when its first reader is added" {
     defer bld.deinit();
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 8, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
     try std.testing.expect(bld.innerGraph().values.items[@intCast(w.value)].external == null);
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0, 0.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
     const ext = bld.innerGraph().values.items[@intCast(w.value)].external orelse return error.TestExpectedBound;
     try std.testing.expectEqual(@as(u8, 1), (try ctx.store.getConst(@intCast(ext))).quant_axis);
 }
@@ -4783,7 +4832,7 @@ test "api: a weight bound from a bf16 host view quantizes like its values" {
     const w = try bld.paramView(.q8_0, view, "w", null);
     // Nothing is read yet: no stored tensor exists until an op fixes the axis.
     try std.testing.expect(bld.innerGraph().values.items[@intCast(w.value)].external == null);
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0, 0.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
 
     const ext = bld.innerGraph().values.items[@intCast(w.value)].external.?;
     const got = try allocator.alloc(u8, 8 * 64 / 32 * 34);
@@ -4808,9 +4857,9 @@ test "api: a quantized weight read along two axes is rejected" {
     defer bld.deinit();
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 64, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
     const xr = try bld.param(x);
-    _ = try bld.matmul(xr, w, 1.0, 0.0);
+    _ = try bld.matmul(xr, w, 1.0);
     // The first reader fixed the axis, so the second fails where it is added.
-    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0, 0.0));
+    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0));
 }
 
 // A compiled program holds the tensor its weight was quantized into, so a reader
@@ -4829,10 +4878,12 @@ test "api: a quantized weight read along a second axis after a compile is reject
     defer bld.deinit();
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 64, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
     const xr = try bld.param(x);
-    var first = try ctx.compile(&bld, &[_]api.TensorRef{try bld.matmul(xr, w, 1.0, 0.0)}, .{});
+    var first = try ctx.compile(&bld, &[_]api.TensorRef{try bld.matmul(xr, w, 1.0)}, .{});
     defer first.deinit();
+    var first_session = try first.createSession();
+    defer first_session.deinit();
 
-    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0, 0.0));
+    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0));
 }
 
 // With no reader to decide, a weight takes the matmul-B axis; a reader that needs
@@ -4848,8 +4899,10 @@ test "api: a quantized weight keeps the axis a compile defaulted it to" {
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 64, 64 }, &w_vals), "w", .{ .quantize = .q8_0 });
     var first = try ctx.compile(&bld, &[_]api.TensorRef{w}, .{});
     defer first.deinit();
+    var first_session = try first.createSession();
+    defer first_session.deinit();
     const xr = try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals));
-    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0, 0.0));
+    try std.testing.expectError(error.InvalidArgument, bld.matmul(xr, try bld.transpose2d(w), 1.0));
 }
 
 // The name is qualified where the weight is declared, as `paramNamed` does, so a
@@ -4866,7 +4919,7 @@ test "api: a quantized weight keeps the scope it was declared in" {
     const w = try bld.paramNamed(try ctx.fromF32(&[_]usize{ 4, 32 }, &w_vals), "weight", .{ .quantize = .q8_0 });
     bld.endScope(scope);
     const head = try bld.beginScope("head");
-    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 32 }, w_vals[0..32])), try bld.transpose2d(w), 1.0, 0.0);
+    _ = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 32 }, w_vals[0..32])), try bld.transpose2d(w), 1.0);
     bld.endScope(head);
     try std.testing.expectEqualStrings("embed/weight", bld.valueName(w).?);
 }
@@ -4885,13 +4938,15 @@ test "api: a quantized weight's f32 source stays the caller's" {
     var bld = api.Builder.init(&ctx);
     defer bld.deinit();
     const w = try bld.paramNamed(src, "w", .{ .quantize = .q8_0 });
-    const y = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0, 0.0);
+    const y = try bld.matmul(try bld.param(try ctx.fromF32(&[_]usize{ 1, 64 }, &x_vals)), try bld.transpose2d(w), 1.0);
     var model = try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
     defer model.deinit();
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    try session.run(&.{});
 
     var got: [8]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&got);
+    try (try session.outputTensorAt(0)).read(&got);
     for (got) |g| try std.testing.expectApproxEqRel(@as(f32, 8.0), g, 1e-2);
     var back: [8 * 64]f32 = undefined;
     try src.read(&back);
@@ -4910,14 +4965,14 @@ test "api: output tensors are snapshots of their run, and a held one outlives la
     defer bld.deinit();
     const X = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
     const W = try bld.param(try ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 2, 0, 0, 2 }));
-    const Y = try bld.name(try bld.matmul(X, W, 1.0, 0.0), "y");
+    const Y = try bld.name(try bld.matmul(X, W, 1.0), "y");
     try bld.symbolicDim(X, 0, "rows");
 
     const runRows = struct {
-        fn go(c: *api.Context, m: *api.Model, comptime rows: usize, v: f32) !void {
+        fn go(c: *api.Context, m: *api.Session, comptime rows: usize, v: f32) !void {
             const xv: [rows * 2]f32 = @splat(v);
-            try m.bindInput("x", try c.fromF32(&[_]usize{ rows, 2 }, &xv));
-            try m.run();
+            const given_11 = try c.fromF32(&[_]usize{ rows, 2 }, &xv);
+            try m.run(&.{.{ .name = "x", .value = .{ .tensor = given_11 } }});
         }
     }.go;
     const first = struct {
@@ -4930,26 +4985,27 @@ test "api: output tensors are snapshots of their run, and a held one outlives la
 
     {
         var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{Y}, .{});
+        var session = try model.createSession();
 
         // Held across later runs AND later fetches: keeps its own run's value.
-        try runRows(&ctx, &model, 1, 1.0);
-        const a = try model.outputTensor("y");
+        try runRows(&ctx, &session, 1, 1.0);
+        const a = try session.outputTensor("y");
         a.hold();
-        try runRows(&ctx, &model, 1, 3.0);
-        const b = try model.outputTensor("y");
+        try runRows(&ctx, &session, 1, 3.0);
+        const b = try session.outputTensor("y");
         try std.testing.expect(a.id != b.id);
         try std.testing.expectEqual(@as(f32, 2.0), try first(a));
         try std.testing.expectEqual(@as(f32, 6.0), try first(b));
 
         // Unheld fetches share one buffer: a fetch-read loop allocates nothing.
-        try runRows(&ctx, &model, 1, 4.0);
-        const c = try model.outputTensor("y");
+        try runRows(&ctx, &session, 1, 4.0);
+        const c = try session.outputTensor("y");
         try std.testing.expectEqual(b.id, c.id);
         try std.testing.expectEqual(@as(f32, 8.0), try first(c));
 
         // A shape change must not free a held snapshot.
-        try runRows(&ctx, &model, 3, 5.0);
-        const d = try model.outputTensor("y");
+        try runRows(&ctx, &session, 3, 5.0);
+        const d = try session.outputTensor("y");
         try std.testing.expectEqual(@as(usize, 3), d.shape[0]);
         try std.testing.expectEqual(@as(f32, 10.0), try first(d));
         try std.testing.expectEqual(@as(f32, 2.0), try first(a));
@@ -4959,9 +5015,10 @@ test "api: output tensors are snapshots of their run, and a held one outlives la
         try std.testing.expect(!(try ctx.store.tensorHasBacking(a.id)));
 
         // A held output outlives its model.
-        try runRows(&ctx, &model, 1, 7.0);
-        const e = try model.outputTensor("y");
+        try runRows(&ctx, &session, 1, 7.0);
+        const e = try session.outputTensor("y");
         e.hold();
+        session.deinit();
         model.deinit();
         try std.testing.expectEqual(@as(f32, 14.0), try first(e));
         e.release();
@@ -5005,9 +5062,11 @@ test "api: large elementwise, unary and cast ops agree with a reference under th
         const half = try bld.cast(sum, .f16);
         var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{ sum, gelu, half }, .{});
         defer model.deinit();
-        try model.bindInput("x", try ctx.fromF32(case.a, av));
-        try model.bindInput("y", try ctx.fromF32(case.b, bv));
-        try model.run();
+        var session = try model.createSession();
+        defer session.deinit();
+        const given_12 = try ctx.fromF32(case.a, av);
+        const given_13 = try ctx.fromF32(case.b, bv);
+        try session.run(&.{ .{ .name = "x", .value = .{ .tensor = given_12 } }, .{ .name = "y", .value = .{ .tensor = given_13 } } });
 
         const got_sum = try allocator.alloc(f32, na);
         defer allocator.free(got_sum);
@@ -5015,9 +5074,9 @@ test "api: large elementwise, unary and cast ops agree with a reference under th
         defer allocator.free(got_gelu);
         const got_half = try allocator.alloc(f16, na);
         defer allocator.free(got_half);
-        try (try model.outputTensorAt(0)).read(got_sum);
-        try (try model.outputTensorAt(1)).read(got_gelu);
-        try (try model.outputTensorAt(2)).read(got_half);
+        try (try session.outputTensorAt(0)).read(got_sum);
+        try (try session.outputTensorAt(1)).read(got_gelu);
+        try (try session.outputTensorAt(2)).read(got_half);
 
         // Reference: numpy-style right-aligned broadcasting of `y` onto `x`'s shape.
         const rank = case.a.len;
@@ -5091,11 +5150,13 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
     };
     var model = try ctx.compileOn(.cpu, &bld, &outs, .{});
     defer model.deinit();
-    try model.bindInput("x", try ctx.fromF32(&.{ B, T, D }, xv));
-    try model.bindInput("gamma", try ctx.fromF32(&.{D}, &gv));
-    try model.bindInput("beta", try ctx.fromF32(&.{D}, &bv));
-    try model.bindInput("m", try ctx.fromF32(&.{ R, C }, mv));
-    try model.run();
+    var session = try model.createSession();
+    defer session.deinit();
+    const given_14 = try ctx.fromF32(&.{ B, T, D }, xv);
+    const given_15 = try ctx.fromF32(&.{D}, &gv);
+    const given_16 = try ctx.fromF32(&.{D}, &bv);
+    const given_17 = try ctx.fromF32(&.{ R, C }, mv);
+    try session.run(&.{ .{ .name = "x", .value = .{ .tensor = given_14 } }, .{ .name = "gamma", .value = .{ .tensor = given_15 } }, .{ .name = "beta", .value = .{ .tensor = given_16 } }, .{ .name = "m", .value = .{ .tensor = given_17 } } });
 
     const got = try allocator.alloc(f32, n);
     defer allocator.free(got);
@@ -5106,7 +5167,7 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
     }.f;
 
     // Softmax over the last axis, then over T.
-    try (try model.outputTensorAt(0)).read(got);
+    try (try session.outputTensorAt(0)).read(got);
     for (0..B) |b| for (0..T) |t| {
         var mx: f64 = -std.math.inf(f64);
         for (0..D) |d| mx = @max(mx, xv[at(b, t, d)]);
@@ -5114,7 +5175,7 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
         for (0..D) |d| sum += @exp(@as(f64, xv[at(b, t, d)]) - mx);
         for (0..D) |d| try std.testing.expectApproxEqRel(@exp(@as(f64, xv[at(b, t, d)]) - mx) / sum, got[at(b, t, d)], 2e-3);
     };
-    try (try model.outputTensorAt(1)).read(got);
+    try (try session.outputTensorAt(1)).read(got);
     for (0..B) |b| for (0..D) |d| {
         var mx: f64 = -std.math.inf(f64);
         for (0..T) |t| mx = @max(mx, xv[at(b, t, d)]);
@@ -5125,7 +5186,7 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
 
     // RMSNorm, then LayerNorm, over D.
     for ([_]bool{ false, true }, 2..) |centered, slot| {
-        try (try model.outputTensorAt(slot)).read(got);
+        try (try session.outputTensorAt(slot)).read(got);
         for (0..B) |b| for (0..T) |t| {
             var mean: f64 = 0;
             for (0..D) |d| mean += xv[at(b, t, d)];
@@ -5140,13 +5201,13 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
     }
 
     // Sum over D, mean over T, mean of everything.
-    try (try model.outputTensorAt(4)).read(got[0 .. B * T]);
+    try (try session.outputTensorAt(4)).read(got[0 .. B * T]);
     for (0..B) |b| for (0..T) |t| {
         var sum: f64 = 0;
         for (0..D) |d| sum += xv[at(b, t, d)];
         try std.testing.expectApproxEqAbs(sum, got[b * T + t], 1e-3);
     };
-    try (try model.outputTensorAt(5)).read(got[0 .. B * D]);
+    try (try session.outputTensorAt(5)).read(got[0 .. B * D]);
     var total: f64 = 0;
     for (0..B) |b| for (0..D) |d| {
         var sum: f64 = 0;
@@ -5154,11 +5215,11 @@ test "api: large softmax, norm, reduce and transpose ops agree with a reference 
         total += sum;
         try std.testing.expectApproxEqAbs(sum / T, got[b * D + d], 1e-4);
     };
-    try (try model.outputTensorAt(6)).read(got[0..1]);
+    try (try session.outputTensorAt(6)).read(got[0..1]);
     try std.testing.expectApproxEqAbs(total / n, got[0], 1e-4);
 
     // Transpose: exact.
-    try (try model.outputTensorAt(7)).read(got[0 .. R * C]);
+    try (try session.outputTensorAt(7)).read(got[0 .. R * C]);
     for (0..C) |c| for (0..R) |r| try std.testing.expectEqual(mv[r * C + c], got[c * R + r]);
 }
 
@@ -5201,14 +5262,16 @@ test "api: matmuls agree with a reference under threads on every route" {
         const w_t = try ctx.fromF32(case.w, wv);
         const w = try bld.paramNamed(w_t, "w", .{ .quantize = if (case.q8) .q8_0 else null });
         w_t.release();
-        const y = try bld.matmul(x, w, 1.0, 0.0);
+        const y = try bld.matmul(x, w, 1.0);
         var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{y}, .{});
         defer model.deinit();
-        try model.bindInput("x", try ctx.fromF32(case.a, av));
-        try model.run();
+        var session = try model.createSession();
+        defer session.deinit();
+        const given_18 = try ctx.fromF32(case.a, av);
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_18 } }});
         const got = try allocator.alloc(f32, rows * n);
         defer allocator.free(got);
-        try (try model.outputTensorAt(0)).read(got);
+        try (try session.outputTensorAt(0)).read(got);
 
         // Batched B: C's leading dim picks B's batch; otherwise B is shared by every row.
         const batched = rw == 3;
@@ -5221,4 +5284,229 @@ test "api: matmuls agree with a reference under threads on every route" {
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), got[r * n + j], tol);
         };
     }
+}
+
+/// `state_out = state_in + x @ w`, with `state_out` carried back into `state_in`:
+/// a weight shared by every session, and a recurrent state each keeps its own.
+fn exportAccumulator(ctx: *api.Context, file: std.Io.File) !void {
+    var bld = api.Builder.init(ctx);
+    defer bld.deinit();
+    const w_t: api.Tensor = try ctx.fromArray([2][2]f32{ .{ 1.0, 0.0 }, .{ 0.0, 2.0 } });
+    const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
+    const StateIn: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "state_in");
+    const W: api.TensorRef = try bld.name(try bld.param(w_t), "w");
+    const StateOut: api.TensorRef = try bld.add(StateIn, try bld.matmul(X, W, 1.0));
+    try ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
+        .{ .name = "state_out", .tensor = StateOut },
+    }, .{ .output_aliases = &[_]api.OutputAlias{.{ .input = StateIn, .output = StateOut }} });
+}
+
+fn expectState(session: *api.Session, e0: f32, e1: f32) !void {
+    const out: api.Tensor = try session.outputTensor("state_out");
+    var vals: [2]f32 = undefined;
+    try out.read(&vals);
+    try std.testing.expectApproxEqAbs(e0, vals[0], 1e-6);
+    try std.testing.expectApproxEqAbs(e1, vals[1], 1e-6);
+}
+
+test "api: sessions on one model keep their own state and share its weights and plan" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(tmp.dir, "accumulator.aion", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+    try exportAccumulator(&ctx, file);
+
+    var model = try ctx.loadModel(file, .{});
+    defer model.deinit();
+
+    var a = try model.createSession();
+    defer a.deinit();
+    const xa: api.Tensor = try ctx.fromArray([1][2]f32{.{ 1.0, 1.0 }});
+    try a.run(&.{.{ .name = "x", .value = .{ .tensor = xa } }});
+    try expectState(&a, 1.0, 2.0);
+
+    // A second session costs its own state and nothing of the model's: no new
+    // plan, no new tensor in the weights' store until it hands out an output.
+    const xb: api.Tensor = try ctx.fromArray([1][2]f32{.{ 10.0, 10.0 }});
+    const weights_before = ctx.store.tensors.count();
+    var b = try model.createSession();
+    defer b.deinit();
+    try b.run(&.{.{ .name = "x", .value = .{ .tensor = xb } }});
+    try std.testing.expectEqual(weights_before, ctx.store.tensors.count());
+    try std.testing.expectEqual(@as(u64, 1), model.planCacheStats().builds);
+    try expectState(&b, 10.0, 20.0);
+
+    // Interleaved runs each carry their own accumulator.
+    try a.run(&.{.{ .name = "x", .value = .{ .tensor = xa } }});
+    try expectState(&a, 2.0, 4.0);
+    try b.run(&.{.{ .name = "x", .value = .{ .tensor = xb } }});
+    try expectState(&b, 20.0, 40.0);
+
+    // The run reads what the caller's tensor holds now: inputs are read in place.
+    try xa.write(&[_]f32{ 0.5, 0.0 });
+    try a.run(&.{.{ .name = "x", .value = .{ .tensor = xa } }});
+    try expectState(&a, 2.5, 4.0);
+
+    // Resetting one session leaves the other's state alone.
+    try a.resetState();
+    try a.run(&.{.{ .name = "x", .value = .{ .tensor = xa } }});
+    try expectState(&a, 0.5, 0.0);
+    try b.run(&.{.{ .name = "x", .value = .{ .tensor = xb } }});
+    try expectState(&b, 30.0, 60.0);
+}
+
+/// An accumulator over `width` features whose weight doubles its input: each run
+/// adds `2 * x` to the carried state, so after `n` runs it holds `2 * n * x`.
+fn exportWideAccumulator(ctx: *api.Context, file: std.Io.File, width: usize) !void {
+    var bld = api.Builder.init(ctx);
+    defer bld.deinit();
+    const w_t: api.Tensor = try ctx.tensor(.f32, &[_]usize{ width, width });
+    {
+        const w = try std.testing.allocator.alloc(f32, width * width);
+        defer std.testing.allocator.free(w);
+        @memset(w, 0);
+        for (0..width) |i| w[i * width + i] = 2.0;
+        try w_t.write(w);
+    }
+    const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, width }), "x");
+    const StateIn: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, width }), "state_in");
+    const W: api.TensorRef = try bld.name(try bld.param(w_t), "w");
+    const StateOut: api.TensorRef = try bld.add(StateIn, try bld.matmul(X, W, 1.0));
+    try ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
+        .{ .name = "state_out", .tensor = StateOut },
+    }, .{ .output_aliases = &[_]api.OutputAlias{.{ .input = StateIn, .output = StateOut }} });
+}
+
+/// Runs one session `runs` times the way the C ABI does: holding the context's
+/// lock, which the run lets go of while its program executes.
+const ConcurrentRunner = struct {
+    session: *api.Session,
+    inputs: []const api.Input = &.{},
+    lock: *std.Io.Mutex,
+    runs: usize,
+    failure: ?anyerror = null,
+
+    fn main(self: *ConcurrentRunner) void {
+        for (0..self.runs) |_| {
+            std.Io.Threaded.mutexLockUncancelable(self.lock);
+            defer std.Io.Threaded.mutexUnlock(self.lock);
+            self.session.runUnlocking(self.inputs, self.lock) catch |e| {
+                self.failure = e;
+                return;
+            };
+        }
+    }
+};
+
+/// Sessions of one model on `threads` threads at once each end where the same
+/// runs one after another would: no run sees another's activations or state.
+fn expectConcurrentSessionsMatchSerial(ctx: *api.Context, file: std.Io.File, width: usize, threads: comptime_int, runs: usize) !void {
+    var model = try ctx.loadModel(file, .{});
+    defer model.deinit();
+    var lock: std.Io.Mutex = .init;
+
+    var sessions: [threads]api.Session = undefined;
+    var made: usize = 0;
+    defer for (sessions[0..made]) |*s| s.deinit();
+    var inputs: [threads]api.Tensor = undefined;
+    const x = try std.testing.allocator.alloc(f32, width);
+    defer std.testing.allocator.free(x);
+    for (&sessions, &inputs, 0..) |*s, *in, i| {
+        s.* = try model.createSession();
+        made += 1;
+        in.* = try ctx.tensor(.f32, &[_]usize{ 1, width });
+        @memset(x, @floatFromInt(i + 1));
+        try in.write(x);
+    }
+
+    var given: [threads][1]api.Input = undefined;
+    var runners: [threads]ConcurrentRunner = undefined;
+    var handles: [threads]std.Thread = undefined;
+    for (&runners, &handles, &sessions, &given, &inputs) |*r, *h, *s, *g, in| {
+        g.* = .{.{ .name = "x", .value = .{ .tensor = in } }};
+        r.* = .{ .session = s, .inputs = g, .lock = &lock, .runs = runs };
+        h.* = try std.Thread.spawn(.{}, ConcurrentRunner.main, .{r});
+    }
+    for (handles) |h| h.join();
+
+    const got = try std.testing.allocator.alloc(f32, width);
+    defer std.testing.allocator.free(got);
+    for (&runners, &sessions, 0..) |r, *s, i| {
+        if (r.failure) |e| return e;
+        const out: api.Tensor = try s.outputTensor("state_out");
+        try out.read(got);
+        const want: f32 = @floatFromInt(2 * runs * (i + 1));
+        for (got) |v| try std.testing.expectEqual(want, v);
+    }
+    // Every instance was compiled because the others were busy, and one plan
+    // serves them all.
+    const stats = model.planCacheStats();
+    try std.testing.expectEqual(@as(usize, 1), stats.entries);
+    try std.testing.expectEqual(@as(u64, stats.instances), stats.builds);
+    try std.testing.expect(stats.instances >= 1 and stats.instances <= threads);
+}
+
+test "api: sessions run on several threads at once, on shared and on separate lanes" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const width = 256;
+    // Two runs execute at once (two lanes of two threads); the others wait.
+    {
+        var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 4, .lanes = 2 });
+        defer ctx.deinit();
+        const file = try createTestFile(tmp.dir, "wide_lanes.aion", .{ .read = true, .truncate = true });
+        defer file.close(std.testing.io);
+        try exportWideAccumulator(&ctx, file, width);
+        try expectConcurrentSessionsMatchSerial(&ctx, file, width, 4, 200);
+    }
+    // One lane: runs take turns executing, their bookkeeping still overlaps.
+    {
+        var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 2, .lanes = 1 });
+        defer ctx.deinit();
+        const file = try createTestFile(tmp.dir, "wide_one_lane.aion", .{ .read = true, .truncate = true });
+        defer file.close(std.testing.io);
+        try exportWideAccumulator(&ctx, file, width);
+        try expectConcurrentSessionsMatchSerial(&ctx, file, width, 3, 100);
+    }
+}
+
+test "api: a held output outlives its session, an unheld one lasts until the next run" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(tmp.dir, "accumulator.aion", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+    try exportAccumulator(&ctx, file);
+
+    var model = try ctx.loadModel(file, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    const given_19 = try ctx.fromArray([1][2]f32{.{ 1.0, 1.0 }});
+
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_19 } }});
+    const first = try session.outputTensor("state_out");
+    // Fetching again within a run gives the same snapshot.
+    try std.testing.expectEqual(first.id, (try session.outputTensor("state_out")).id);
+    first.hold();
+
+    // The carry is written in place by the next run; the held snapshot keeps its value.
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_19 } }});
+    try expectState(&session, 2.0, 4.0);
+    var vals: [2]f32 = undefined;
+    try first.read(&vals);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 1.0, 2.0 }, &vals);
+
+    session.deinit();
+    try first.read(&vals);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 1.0, 2.0 }, &vals);
+    first.release();
+    try std.testing.expect(!(try ctx.store.tensorHasBacking(first.id)));
 }

@@ -4,24 +4,27 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Iterable, Mapping, Optional, TypeAlias, Union, overload
+from typing import TYPE_CHECKING, Iterable, Mapping, TypeAlias, Union
 
 from .device import DeviceLike, _is_cpu, _normalize_device
-from ._ffi.handles import ModelHandle
+from ._ffi.dlpack import HostView, host_view
+from ._ffi.handles import ModelHandle, SessionHandle
 from ._ffi.runtime import (
-    bind_model_input,
+    create_session,
     destroy_model,
+    destroy_session,
     load_model,
     model_count,
     model_dtype,
     model_name,
     model_output_is_state,
-    model_output_tensor,
-    model_position,
     model_rank,
-    reset_model_state,
-    run_model,
-    set_model_position,
+    reset_session_state,
+    run_session,
+    session_output_tensor,
+    session_position,
+    set_session_position,
+    set_session_state,
     set_state_input_policy,
 )
 from .enums import AionDType
@@ -31,7 +34,8 @@ if TYPE_CHECKING:
     from .context import Context
     from .tensor import Tensor
 
-# What model I/O accepts: a numpy array (or array-like) or an existing Tensor.
+# What a run or set_state takes: a numpy array or any other ``__dlpack__``
+# exporter (an aion Tensor too), or nested sequences of numbers.
 InputValue: TypeAlias = Union["Tensor", ArrayLike]
 
 
@@ -42,11 +46,18 @@ class TensorSpec:
     rank: int
 
 
-class LoadedModel:
-    """Owns an `AionLoadedModel*` handle; keeps the owning Context alive."""
+class Model:
+    """A model's weights and compiled programs, shared by its sessions.
+
+    A model runs nothing itself: `session()` opens one request against it, with
+    its own recurrent state and position. Every session of a model
+    shares its weights and compiled programs, so a second one costs its state,
+    not another copy of the model. Sessions keep their model alive, so closing a
+    model with sessions still open frees it only once they close too.
+    """
 
     def __init__(self, ctx: "Context", ptr: ModelHandle) -> None:
-        # Strong ref: model must keep its Context alive.
+        # Strong ref: a model must keep its Context alive.
         self._ctx_owner = ctx
         self._ctx_owner._register_child(self)
         self._m: ModelHandle | None = ptr
@@ -55,6 +66,8 @@ class LoadedModel:
         # builder's weight tensors, so the builder must outlive the model. When
         # set, it is closed together with the model.
         self._authoring_builder = None
+        self._input_dtype_map: dict[str, AionDType] | None = None
+        self._default_outputs: list[str] | None = None
 
     def _attach_authoring_builder(self, builder: object) -> None:
         # A traced/compiled model shares the builder's weight tensor *handles*, but
@@ -70,12 +83,12 @@ class LoadedModel:
 
     def _require_handle(self) -> ModelHandle:
         if self._m is None:
-            raise RuntimeError("LoadedModel is closed")
+            raise RuntimeError("Model is closed")
         return self._m
 
     @property
     def context(self) -> "Context":
-        """Owning context for this loaded model."""
+        """Owning context for this model."""
 
         return self._ctx_owner
 
@@ -99,7 +112,7 @@ class LoadedModel:
         # collected once nothing else references it.
         self._authoring_builder = None
 
-    def __enter__(self) -> "LoadedModel":
+    def __enter__(self) -> "Model":
         return self
 
     def __exit__(
@@ -128,23 +141,23 @@ class LoadedModel:
         growable: bool = False,
         initial_cache_capacity: int = 8,
         auto_positions: bool = True,
-    ) -> "LoadedModel":
+    ) -> "Model":
         """Load a model onto `device` (default CPU).
 
         The GPU it targets must be registered on `ctx` (see `Context(gpus=...)`
-        or `Context.gpu()`). The model's backend and weight layout follow the device;
-        keep binding CPU input tensors — the runtime migrates them on `run()` and
-        flushes outputs back to host for reading. Do NOT bind a device-resident
-        tensor (from `tensor.to("gpu")`) as a model input.
+        or `Context.gpu()`). The model's backend and weight layout follow the
+        device; inputs stay host tensors, uploaded for each run, and outputs are
+        read back when fetched.
 
-        Role-declared state (models converted with input roles):
+        Role-declared state (models converted with input roles), applied to
+        every session:
         - `cache_capacity`: capacity in tokens for every sequence-cache input
           whose capacity axis is a free dim symbol; the runtime allocates and
-          zeroes those caches itself (no `bind_input` needed).
+          zeroes those caches itself (nothing to set).
         - `growable=True`: start those caches at `initial_cache_capacity` tokens
           and grow them on demand up to `cache_capacity`.
         - `auto_positions`: feed role-declared `cache_write_index` /
-          `cache_visible_end` / `positions` inputs from the runtime-tracked
+          `cache_visible_end` / `positions` inputs from the session's tracked
           position (advanced per run by the tokens input's sequence length).
           Binding one of those inputs manually always overrides its auto value.
         """
@@ -171,6 +184,11 @@ class LoadedModel:
         )
         return cls(ctx, handle)
 
+    def session(self) -> "Session":
+        """Open a session: one sequence's inputs, state and position."""
+        handle = create_session(self._require_handle())
+        return Session(self, handle)
+
     def input_count(self) -> int:
         return model_count(self._require_handle(), "input")
 
@@ -179,44 +197,130 @@ class LoadedModel:
 
     def input_names(self) -> list[str]:
         n = self.input_count()
-        return [model_name(self._ctx_owner.ptr, self._require_handle(), "input", i) for i in range(n)]
+        return [model_name(self._require_handle(), "input", i) for i in range(n)]
 
     def output_names(self) -> list[str]:
         n = self.output_count()
-        return [model_name(self._ctx_owner.ptr, self._require_handle(), "output", i) for i in range(n)]
+        return [model_name(self._require_handle(), "output", i) for i in range(n)]
 
     def input_specs(self) -> list[TensorSpec]:
         names = self.input_names()
-        out: list[TensorSpec] = []
-        for i, name in enumerate(names):
-            out.append(TensorSpec(name=name, dtype=self.input_dtype(i), rank=self.input_rank(i)))
-        return out
+        return [TensorSpec(name=name, dtype=self.input_dtype(i), rank=self.input_rank(i)) for i, name in enumerate(names)]
 
     def output_specs(self) -> list[TensorSpec]:
         names = self.output_names()
-        out: list[TensorSpec] = []
-        for i, name in enumerate(names):
-            out.append(TensorSpec(name=name, dtype=self.output_dtype(i), rank=self.output_rank(i)))
-        return out
+        return [TensorSpec(name=name, dtype=self.output_dtype(i), rank=self.output_rank(i)) for i, name in enumerate(names)]
 
     def input_dtype(self, index: int) -> AionDType:
-        return model_dtype(self._ctx_owner.ptr, self._require_handle(), "input", index)
+        return model_dtype(self._require_handle(), "input", index)
 
     def input_rank(self, index: int) -> int:
-        return model_rank(self._ctx_owner.ptr, self._require_handle(), "input", index)
+        return model_rank(self._require_handle(), "input", index)
 
     def output_dtype(self, index: int) -> AionDType:
-        return model_dtype(self._ctx_owner.ptr, self._require_handle(), "output", index)
+        return model_dtype(self._require_handle(), "output", index)
 
     def output_rank(self, index: int) -> int:
-        return model_rank(self._ctx_owner.ptr, self._require_handle(), "output", index)
+        return model_rank(self._require_handle(), "output", index)
 
-    def bind_input(self, name: str, tensor: "Tensor") -> None:
+    def output_is_state(self, index: int) -> bool:
+        """Whether output `index` is io-aliased recurrent state (a `next_*` carry
+        the runtime already writes back into its input slot every run)."""
+        return model_output_is_state(self._require_handle(), index)
+
+    def _input_dtypes(self) -> dict[str, AionDType]:
+        """Each input's declared dtype by name; a model's signature never changes."""
+        if self._input_dtype_map is None:
+            self._input_dtype_map = {spec.name: spec.dtype for spec in self.input_specs()}
+        return self._input_dtype_map
+
+    def _default_output_names(self) -> list[str]:
+        """All outputs except io-aliased state carries (KV caches etc.), which the
+        runtime already persists: copying them out per run is pure overhead.
+        All outputs when every output is a state carry."""
+        if self._default_outputs is None:
+            names = self.output_names()
+            non_state = [n for i, n in enumerate(names) if not self.output_is_state(i)]
+            self._default_outputs = non_state if non_state else names
+        return self._default_outputs
+
+
+class Session:
+    """One request against a `Model`: its recurrent state (KV caches, a
+    stream's carry), position and last outputs. A run is given its inputs.
+
+    Open one per concurrent sequence with `Model.session()`.
+    """
+
+    def __init__(self, model: Model, ptr: SessionHandle) -> None:
+        self._model = model
+        self._ctx_owner = model._ctx_owner
+        # The model's signature, read now: a session outlives a closed `Model`
+        # (the core keeps the model alive for it) and never reads its handle.
+        self._input_dtypes = model._input_dtypes()
+        self._default_outputs = model._default_output_names()
+        self._ctx_owner._register_child(self)
+        self._s: SessionHandle | None = ptr
+        self._closed = False
+
+    @property
+    def model(self) -> Model:
+        return self._model
+
+    @property
+    def ptr(self) -> SessionHandle:
+        return self._require_handle()
+
+    def _require_handle(self) -> SessionHandle:
+        if self._s is None:
+            raise RuntimeError("Session is closed")
+        return self._s
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        handle = self._s
+        if handle is not None and not self._ctx_owner._closed:
+            destroy_session(handle)
+        try:
+            self._ctx_owner._unregister_child(self)
+        except Exception:
+            pass
+        self._s = None
+        self._closed = True
+
+    def __enter__(self) -> "Session":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __del__(self) -> None:  # pragma: no cover
+        try:
+            if not getattr(self, "_closed", True):
+                self.close()
+        except Exception:
+            pass
+
+    def _view(self, name: str, value: InputValue) -> HostView:
         if not isinstance(name, str):
-            raise TypeError("name must be a str")
-        bind_model_input(
-            self._ctx_owner.ptr, self._require_handle(), name, tensor.ptr
-        )
+            raise TypeError("input names must be str")
+        # Host data is read as the input's declared dtype (float64 arrays as
+        # float32, int64 token ids as int32, ...) by the core, in one pass.
+        return host_view(value, self._input_dtypes.get(name))
+
+    def set_state(self, name: str, value: InputValue) -> None:
+        """Set the value recurrent-state input `name` starts the next run from,
+        copied in: a KV cache restored or taken from another session's state
+        output, a stream's first carry. Its shape sets the state's size; later
+        runs carry the state on from there. ``reset_state`` drops it if no run
+        has started from it yet."""
+        set_session_state(self._require_handle(), name, self._view(name, value))
 
     def set_state_input_growable(
         self,
@@ -231,13 +335,12 @@ class LoadedModel:
 
         The state slot starts at `initial_capacity` tokens and the runtime grows
         it (device-resident growth included) up to `max_capacity` as writes cross
-        the current size — so callers need not pre-allocate the maximum. `growth_*`
+        the current size, so callers need not pre-allocate the maximum. `growth_*`
         is the geometric factor (default 2x).
         """
         if not isinstance(name, str):
             raise TypeError("name must be a str")
         set_state_input_policy(
-            self._ctx_owner.ptr,
             self._require_handle(),
             name,
             kind="growable",
@@ -252,148 +355,60 @@ class LoadedModel:
         if not isinstance(name, str):
             raise TypeError("name must be a str")
         set_state_input_policy(
-            self._ctx_owner.ptr,
             self._require_handle(),
             name,
             kind="rolling",
             retained_history=retained_history,
         )
 
-    def output_is_state(self, index: int) -> bool:
-        """Whether output `index` is io-aliased recurrent state (a `next_*` carry
-        the runtime already writes back into its input slot every run)."""
-        return model_output_is_state(
-            self._ctx_owner.ptr, self._require_handle(), index
-        )
-
     @property
     def position(self) -> int:
         """Tokens consumed so far by position auto-management (0 when disabled)."""
-        return model_position(self._ctx_owner.ptr, self._require_handle())
+        return session_position(self._require_handle())
 
     def set_position(self, tokens: int) -> None:
-        """Overwrite the auto-tracked position (session restore / rollback)."""
-        set_model_position(self._ctx_owner.ptr, self._require_handle(), tokens)
-
-    def _input_dtypes(self) -> dict[str, AionDType]:
-        """Each input's declared dtype by name; a loaded model's signature never changes."""
-        cached = getattr(self, "_input_dtype_map", None)
-        if cached is None:
-            cached = self._input_dtype_map = {spec.name: spec.dtype for spec in self.input_specs()}
-        return cached
-
-    def _default_output_names(self) -> list[str]:
-        """All outputs except io-aliased state carries (KV caches etc.), which the
-        runtime already persists — copying them out per run is pure overhead.
-        Falls back to all outputs when every output is a state carry."""
-        cached = getattr(self, "_default_outputs", None)
-        if cached is not None:
-            return cached
-        names = self.output_names()
-        non_state = [n for i, n in enumerate(names) if not self.output_is_state(i)]
-        result = non_state if non_state else names
-        self._default_outputs = result
-        return result
-
-    def run_tensors(
-        self,
-        inputs: Mapping[str, "Tensor"],
-        *,
-        outputs: Iterable[str] | None = None,
-    ) -> "dict[str, Tensor]":
-        """Run the model and return output tensors.
-
-        By default only non-state outputs are returned (io-aliased carries like
-        `next_k_cache.*` are skipped — the runtime persists them itself); pass
-        `outputs=[...]` to select any output explicitly.
-        Caller owns the returned output tensor *handles* and must `close()` them.
-        """
-
-        for name, t in inputs.items():
-            self.bind_input(name, t)
-
-        self.run()
-
-        out_names = list(outputs) if outputs is not None else self._default_output_names()
-        return {name: self.output_tensor(name) for name in out_names}
-
-    def run_numpy(
-        self,
-        inputs: Mapping[str, InputValue],
-        *,
-        outputs: Iterable[str] | None = None,
-    ) -> dict[str, NDArray]:
-        """Run the model with Tensor or NumPy inputs and return NumPy outputs.
-
-        By default only non-state outputs are returned (io-aliased carries like
-        `next_k_cache.*` are skipped — the runtime persists them itself); pass
-        `outputs=[...]` to select any output explicitly.
-        Output tensor handles are closed internally; returned arrays own their data.
-        """
-
-        from .tensor import Tensor
-
-        temps: list[Tensor] = []
-        # Host data becomes each input's declared dtype (float64 arrays as float32,
-        # int64 token ids as int32, ...), not whatever the data's own dtype maps to.
-        dtypes = self._input_dtypes()
-        try:
-            for name, v in inputs.items():
-                if isinstance(v, Tensor):
-                    t = v
-                else:
-                    t = Tensor(v, ctx=self._ctx_owner, dtype=dtypes.get(name))
-                    temps.append(t)
-                self.bind_input(name, t)
-
-            self.run()
-
-            out_names = list(outputs) if outputs is not None else self._default_output_names()
-            outs: dict[str, NDArray] = {}
-            for name in out_names:
-                t_out = self.output_tensor(name)
-                try:
-                    outs[name] = t_out.numpy()
-                finally:
-                    t_out.close()
-            return outs
-        finally:
-            for t in temps:
-                try:
-                    t.close()
-                except Exception:
-                    pass
-
-    @overload
-    def run(self) -> None: ...
-    @overload
-    def run(self, inputs: Mapping[str, InputValue], *, outputs: Iterable[str] | None = None) -> dict[str, NDArray]: ...
+        """Overwrite the auto-tracked position (restore / rollback)."""
+        set_session_position(self._require_handle(), tokens)
 
     def run(
         self,
-        inputs: Optional[Mapping[str, InputValue]] = None,
+        inputs: Mapping[str, InputValue] | None = None,
         *,
         outputs: Iterable[str] | None = None,
-    ) -> Optional[dict[str, NDArray]]:
-        """Run the model.
+    ) -> dict[str, NDArray]:
+        """Run the model on `inputs` and return outputs as NumPy arrays.
 
-        - `run()` (no args): execute using already-bound input tensors and return
-          `None` (the low-level fast path).
-        - `run({"x": arr})`: bind numpy/Tensor inputs, execute, and return a
-          `{name: numpy}` dict (sugar over `run_numpy`).
+        The run reads each input only during the call: in place when it already
+        is what the input stores (its dtype, row-major), otherwise converted. An
+        input not given is zeros; position controls follow ``position``;
+        recurrent state is carried by the session (see ``set_state``) and is
+        never given here.
+
+        Returns the non-state outputs by default (io-aliased carries such as
+        ``next_k_cache.*`` stay inside the session); ``outputs=[...]`` names
+        which to return, ``outputs=()`` none. ``output_tensor`` fetches one
+        without copying it into NumPy.
         """
-        if inputs is None:
-            run_model(self._ctx_owner.ptr, self._require_handle())
-            return None
-        return self.run_numpy(inputs, outputs=outputs)
+        given = [(name, self._view(name, value)) for name, value in (inputs or {}).items()]
+        run_session(self._require_handle(), given)
+        out_names = list(outputs) if outputs is not None else self._default_outputs
+        outs: dict[str, NDArray] = {}
+        for name in out_names:
+            t = self.output_tensor(name)
+            try:
+                outs[name] = t.numpy()
+            finally:
+                t.close()
+        return outs
 
     def reset_state(self) -> None:
-        """Zero all recurrent (io-aliased) input state — KV caches, LSTM h/c, etc.
+        """Zero all recurrent (io-aliased) input state (KV caches, LSTM h/c, ...)
+        and rewind the position.
 
         Call this between independent sequences (e.g. utterances) instead of
-        reloading the model. No-op before the first ``run()``.
+        opening a new session. No-op before the first ``run()``.
         """
-        reset_model_state(self._ctx_owner.ptr, self._require_handle())
+        reset_session_state(self._require_handle())
 
     def output_tensor(self, name: str) -> "Tensor":
         """The most recent run's output ``name``, as a snapshot you own.
@@ -405,7 +420,5 @@ class LoadedModel:
             raise TypeError("name must be a str")
         from .tensor import Tensor
 
-        handle = model_output_tensor(
-            self._ctx_owner.ptr, self._require_handle(), name
-        )
+        handle = session_output_tensor(self._require_handle(), name)
         return Tensor._from_handle(self._ctx_owner, handle)

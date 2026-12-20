@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const tier_kinds = @import("src/aion/backend/cpu/multiversion/tier_kinds.zig");
+/// The package version, `aion_version_major/minor/patch` in the C ABI.
+const version = std.SemanticVersion.parse(@import("build.zig.zon").version) catch unreachable;
 
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
@@ -16,11 +18,11 @@ pub fn build(b: *std.Build) void {
     // for restricting supported target set are available.
     const target = b.standardTargetOptions(.{});
 
-    // target.query.cpu_features_add.addFeature(@intFromEnum(std.Target.x86.Feature.avxvnni));
+    // target.query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.avxvnni));
     // // add also avxvnniint8
-    // target.query.cpu_features_add.addFeature(@intFromEnum(std.Target.x86.Feature.avxvnniint8));
+    // target.query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.avxvnniint8));
     // // also add avxvnniint16
-    // target.query.cpu_features_add.addFeature(@intFromEnum(std.Target.x86.Feature.avxvnniint16));
+    // target.query.cpu_features_add.addFeature(@backingInt(std.Target.x86.Feature.avxvnniint16));
 
     // // Print default features
     // {
@@ -96,8 +98,8 @@ pub fn build(b: *std.Build) void {
             q.cpu_model = .{ .explicit = std.Target.Cpu.Model.generic(.aarch64) };
             q.cpu_features_add = std.Target.Cpu.Feature.Set.empty;
             q.cpu_features_sub = std.Target.Cpu.Feature.Set.empty;
-            q.cpu_features_add.addFeature(@intFromEnum(floor));
-            inline for (extra) |f| q.cpu_features_add.addFeature(@intFromEnum(@field(std.Target.aarch64.Feature, @tagName(f))));
+            q.cpu_features_add.addFeature(@backingInt(floor));
+            inline for (extra) |f| q.cpu_features_add.addFeature(@backingInt(@field(std.Target.aarch64.Feature, @tagName(f))));
             return q;
         }
     }.make;
@@ -154,6 +156,9 @@ pub fn build(b: *std.Build) void {
     // compiles the in-tree gpu code; `-Dgpu=false` excludes it entirely (no wgpu
     // fetch/link). Drives `build_options.enable_gpu`, read by root.zig.
     const want_gpu = b.option(bool, "gpu", "Build the WebGPU (wgpu-native) backend (default true; -Dgpu=false to skip)") orelse true;
+    // For finding races in development: the test suites and the `aion` module
+    // they import, with ThreadSanitizer. Not for builds anything ships from.
+    const tsan = b.option(bool, "tsan", "Build the test suites (and the aion module) with ThreadSanitizer") orelse false;
     // Resolve the prebuilt wgpu package up front. Null when disabled, on an
     // unsupported target, or on the lazy-fetch's first pass (build re-runs once
     // fetched). `enable_gpu` follows this so the in-tree gpu code is only enabled
@@ -191,11 +196,13 @@ pub fn build(b: *std.Build) void {
         .target = main_target,
         .optimize = optimize,
         .link_libc = if (main_target.result.os.tag != .windows) true else null,
+        .sanitize_thread = tsan,
         .imports = &.{},
     });
     const aion_build_options = b.addOptions();
     aion_build_options.addOption(bool, "multiversion", want_multiversion);
     aion_build_options.addOption(bool, "enable_gpu", enable_gpu);
+    aion_build_options.addOption(std.SemanticVersion, "version", version);
     aion_mod.addImport("build_options", aion_build_options.createModule());
 
     // When the GPU feature is on, the `aion` module carries the translate-c'd
@@ -242,8 +249,8 @@ pub fn build(b: *std.Build) void {
             const tier_opts = bld.addOptions();
             tier_opts.addOption(u32, "lanes", lanes);
             tier_opts.addOption([]const u8, "tier_name", name);
-            tier_opts.addOption(u8, "quant_enc", @intFromEnum(quant));
-            tier_opts.addOption(u8, "f32_gemm", @intFromEnum(f32_gemm));
+            tier_opts.addOption(u8, "quant_enc", @backingInt(quant));
+            tier_opts.addOption(u8, "f32_gemm", @backingInt(f32_gemm));
 
             const tier_mod = bld.createModule(.{
                 .root_source_file = bld.path("src/tier_kernels_root.zig"),
@@ -278,7 +285,7 @@ pub fn build(b: *std.Build) void {
             q.cpu_model = .{ .explicit = &@field(std.Target.x86.cpu, tier.x86_model) };
             q.cpu_features_add = std.Target.Cpu.Feature.Set.empty;
             q.cpu_features_sub = std.Target.Cpu.Feature.Set.empty;
-            inline for (tier.requires) |f| q.cpu_features_add.addFeature(@intFromEnum(@field(std.Target.x86.Feature, @tagName(f))));
+            inline for (tier.requires) |f| q.cpu_features_add.addFeature(@backingInt(@field(std.Target.x86.Feature, @tagName(f))));
             TierBuild.add(b, &tier_objs, &n_tiers, optimize, pic, tier.name, tier.lanes, tier.quant, tier.f32_gemm, b.resolveTargetQuery(q));
         }
     } else if (want_arm_multiversion) {
@@ -310,6 +317,7 @@ pub fn build(b: *std.Build) void {
         // create GPU devices when built with `-Dgpu`. The core object references
         // no wgpu symbols; see the `aion_wgpu_linked` member below.
         bo.addOption(bool, "enable_gpu", enable_gpu);
+        bo.addOption(std.SemanticVersion, "version", version);
         lib_mod.addOptions("build_options", bo);
     }
     if (wgpu_dep) |wd| {
@@ -410,9 +418,11 @@ pub fn build(b: *std.Build) void {
     b.graph.poisonCache();
 
     const test_step = b.step("test", "Run tests");
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain one of these") orelse &.{};
     const test_build_options = b.addOptions();
     test_build_options.addOption(bool, "multiversion", false);
     test_build_options.addOption(bool, "enable_gpu", false);
+    test_build_options.addOption(std.SemanticVersion, "version", version);
 
     const lib_tests = b.addTest(.{
         .name = "aion-test",
@@ -420,8 +430,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/tests.zig"),
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = tsan,
             .imports = &.{.{ .name = "build_options", .module = test_build_options.createModule() }},
         }),
+        .filters = test_filters,
     });
     // Test processes run one at a time (the GPU suite below chains after this
     // one): this Zig snapshot's build runner, on Windows, can miss a test
@@ -472,6 +484,8 @@ pub fn build(b: *std.Build) void {
     if (wgpu_dep) |wd| {
         const gpu_check = b.step("gpu-check", "Type-check the GPU backend (for zls)");
         const gpu_test = addGpuTest(b, target, optimize, aion_mod, wd, gpu_check);
+        gpu_test.root_module.sanitize_thread = tsan;
+        gpu_test.filters = test_filters;
 
         const gpu_test_step = b.step("gpu-test", "Build and run the GPU tests");
         gpu_test_step.dependOn(&addSerialRun(b, wd, gpu_test, null).step);
@@ -542,6 +556,24 @@ pub fn build(b: *std.Build) void {
             bench_examples_step.dependOn(&run_ex_bench.step);
         }
     }
+
+    // ---------------------------------------------------------------------
+    // nn parity: the models `tests/nn_parity/check.py` requires Python, Zig and
+    // Rust to export identically.
+    //   zig build nn-parity -- OUT_DIR
+    // ---------------------------------------------------------------------
+    const parity_exe = b.addExecutable(.{
+        .name = "aion-nn-parity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/nn_parity/models.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "aion", .module = aion_mod }},
+        }),
+    });
+    const run_parity = b.addRunArtifact(parity_exe);
+    run_parity.addPassthruArgs();
+    b.step("nn-parity", "Export the nn parity models (tests/nn_parity) to the folder given after --").dependOn(&run_parity.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
@@ -724,4 +756,3 @@ fn addGpuBench(
     check_step.dependOn(&bench.step); // compile-only, for zls build-on-save
     return run;
 }
-

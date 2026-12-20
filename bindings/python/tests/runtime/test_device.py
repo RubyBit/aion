@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 import aion
@@ -45,71 +46,26 @@ def test_device_to_str():
     assert _device_to_str(int(AionDeviceKind.AION_DEVICE_GPU), 2) == "gpu:2"
 
 
-# --- CPU-path behavior (always runs) -----------------------------------------
-
-def test_cpu_tensor_reports_cpu_device():
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor([1.0, 2.0, 3.0], ctx=ctx) as t:
-            assert t.device() == "cpu"
-
-
-def test_to_gpu_without_registered_gpu_raises():
-    # No GPU registered on this context -> migrating to gpu is an error, not a crash.
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor([1.0, 2.0], ctx=ctx) as t:
-            with pytest.raises(aion.AionError):
-                t.to("gpu")
-            # Tensor stays host-resident and readable.
-            assert t.device() == "cpu"
-            assert t.tolist() == pytest.approx([1.0, 2.0])
-
-
-def test_to_cpu_is_idempotent_noop():
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor([1.0, 2.0], ctx=ctx) as t:
-            t.to("cpu")  # already on cpu -> no-op, must not raise
-            assert t.device() == "cpu"
-
-
 # --- GPU-path behavior (skipped without a usable GPU) ------------------------
 
-def test_tensor_to_roundtrip_gpu():
-    ctx = _gpu_ctx_or_skip()
-    with ctx:
-        vals = [float(i) - 3.0 for i in range(8)]
-        with aion.Tensor(vals, ctx=ctx) as t:
-            t.to("gpu")
-            assert t.device() == "gpu:0"
-            # Host reads are blocked while device-resident.
-            with pytest.raises(aion.AionError):
-                t.tolist()
-            # Migrate back; bytes must survive the H2D + D2H round-trip.
-            t.to("cpu")
-            assert t.device() == "cpu"
-            assert t.tolist() == pytest.approx(vals)
-
-
-def test_tensor_construct_on_gpu():
-    ctx = _gpu_ctx_or_skip()
-    with ctx:
-        with aion.Tensor([1.0, 2.0, 3.0, 4.0], ctx=ctx, device="gpu") as t:
-            assert t.device() == "gpu:0"
-            t.to("cpu")
-            assert t.tolist() == pytest.approx([1.0, 2.0, 3.0, 4.0])
-
-
-def test_model_load_on_gpu_matches_cpu_introspection(tiny_model_path):
-    model_path = tiny_model_path
+def test_model_on_gpu_matches_cpu(tiny_model):
+    """Host tensors in, host snapshots out: a GPU model reads the same inputs and
+    hands back the same outputs as the CPU one."""
     with aion.Context(thread_count=1) as cpu_ctx:
-        with aion.LoadedModel.load(cpu_ctx, str(model_path)) as m_cpu:
+        with aion.Model.load(cpu_ctx, str(tiny_model.path)) as m_cpu:
             cpu_ins = m_cpu.input_names()
             cpu_outs = m_cpu.output_names()
+            with m_cpu.session() as s_cpu:
+                want = s_cpu.run({"x": tiny_model.x})["y"]
 
     ctx = _gpu_ctx_or_skip()
     with ctx:
-        with aion.LoadedModel.load(ctx, str(model_path), device="gpu") as m_gpu:
+        with aion.Model.load(ctx, str(tiny_model.path), device="gpu") as m_gpu:
             assert m_gpu.input_names() == cpu_ins
             assert m_gpu.output_names() == cpu_outs
+            with m_gpu.session() as s_gpu:
+                got = s_gpu.run({"x": tiny_model.x})["y"]
+    np.testing.assert_allclose(got, want, rtol=1e-3, atol=1e-3)
 
 
 def test_gpu_adapters_index_opens_that_adapter():

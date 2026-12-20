@@ -38,11 +38,15 @@ jobs:
       - name: Zig test suite (GPU backend built; GPU tests skip without an adapter)
         run: zig build test --summary all
 
-      - name: Rust crate, CPU only
-        run: cargo test --test link
+      - name: Rust crates, CPU only
+        run: |
+          cargo test --test link
+          cargo test -p aion-engine --features half,ndarray
 
-      - name: Rust crate, GPU (wgpu-native linked as a shared library)
-        run: cargo test --test link --features gpu -- --nocapture
+      - name: Rust crates, GPU (wgpu-native linked as a shared library)
+        run: |
+          cargo test --test link --features gpu -- --nocapture
+          cargo test -p aion-engine --features gpu --test gpu -- --nocapture
 
       # One platform is enough, and Xcode always has the libclang bindgen needs.
       - name: Rust bindings drift check (bindings.rs vs aion.h)
@@ -62,3 +66,8 @@ jobs:
       - name: ABI header drift check (aion.h vs aion_ffi.h)
         working-directory: bindings/python
         run: uv run --no-sync python tools/check_ffi_header.py
+
+      # The same nn models built in each language must export identical files.
+      - name: nn parity (Python, Zig and Rust export identical packages)
+        working-directory: bindings/python
+        run: uv run --no-sync python ../../tests/nn_parity/check.py

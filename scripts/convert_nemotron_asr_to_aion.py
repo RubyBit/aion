@@ -144,21 +144,17 @@ class _Loader:
 
 
 def q8_linear(b: Builder, w_torch: np.ndarray) -> TensorRef:
-    """PyTorch linear `[out, in]` -> a q8_0 param of that layout, blocked along `in`,
-    for `x @ w.T` written directly on the Builder (the RNN-T decode loop: control
-    flow is the low-level escape hatch). The encoder's go through `nn.Linear`."""
-    return b.param(np.ascontiguousarray(w_torch), dtype=aion.q8_0, quant_axis=1)
+    """PyTorch linear `[out, in]` -> a q8_0 param of that layout, for `x @ w.T`
+    written directly on the Builder (the RNN-T decode loop: control flow is the
+    low-level escape hatch), so blocked along `in`. The encoder's go through
+    `nn.Linear`."""
+    return b.param(np.ascontiguousarray(w_torch), dtype=aion.q8_0)
 
 
 def q8_embed(b: Builder, table: np.ndarray) -> TensorRef:
-    """Embedding table `[V, D]` -> q8_0 param blocked along the feature dim D."""
-    v, d = int(table.shape[0]), int(table.shape[1])
-    return b.param(
-        np.ascontiguousarray(table),
-        dtype=aion.q8_0,
-        shape=(v, d),
-        quant_axis=1,
-    )
+    """Embedding table `[V, D]` -> q8_0 param, blocked along the feature dim D
+    by the gather that reads it."""
+    return b.param(np.ascontiguousarray(table), dtype=aion.q8_0)
 
 
 def ln(loader: _Loader, base: str, name: str) -> nn.LayerNorm:
@@ -181,7 +177,7 @@ class ConformerLayer(nn.Module):
     """
 
     def __init__(self, loader: _Loader, li: int, *, t_kv: int,
-                 mask: Optional[TensorRef] = None, conv_pad_left: int = 0,
+                 conv_pad_left: int = 0,
                  window: aion.AttentionWindow = aion.AttentionWindow.FULL) -> None:
         # The caller opens a `layers.{li}` scope around the body, so every parameter
         # below lands under it without this type having to know its own index.
@@ -209,7 +205,7 @@ class ConformerLayer(nn.Module):
             np.ascontiguousarray(pe_proj),
             get(f"{pf}.self_attn.pos_bias_u"),
             get(f"{pf}.self_attn.pos_bias_v"),
-            scale=ATT_SCALE, mask=mask, window=window,
+            scale=ATT_SCALE, window=window,
                 dtype=aion.q8_0, name="self_attn")
 
         # Pointwise convs are k=1, i.e. matmuls, so they are stored q8_0 and take the
@@ -527,7 +523,7 @@ def _stream_conformer_layers(loader, b, h, att_left, chunk, t_kv, cache_mask, k_
         # The same layer definition the batch encoder uses. Only the two steps that
         # consult a cache are written out here.
         with b.scope(f"layers.{li}"):
-            layer = ConformerLayer(loader, li, t_kv=t_kv, mask=cache_mask)
+            layer = ConformerLayer(loader, li, t_kv=t_kv)
             h = layer.ff1(h)
 
             # Project only the new chunk's frames, then prepend the cached K/V. Q/K/V
@@ -536,7 +532,7 @@ def _stream_conformer_layers(loader, b, h, att_left, chunk, t_kv, cache_mask, k_
             q, k_c, v_c = layer.self_attn.project(layer.norm_self_att(h))
             k = b.concat([k_in[li], k_c], axis=1)                   # [1,t_kv,H,D]
             v = b.concat([v_in[li], v_c], axis=1)
-            h = h + layer.self_attn.attend(q, k, v)
+            h = h + layer.self_attn.attend(q, k, v, mask=cache_mask)
             k_out.append(b.slice(k, (0, chunk, 0, 0), (1, att_left, N_HEADS, HEAD_DIM)))  # last att_left
             v_out.append(b.slice(v, (0, chunk, 0, 0), (1, att_left, N_HEADS, HEAD_DIM)))
 

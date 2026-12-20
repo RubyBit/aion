@@ -40,7 +40,7 @@ def ensure_gpu_runtime() -> None:
             "The installed aion-wgpu package has no wgpu-native library; reinstall "
             "it (`uv sync --reinstall-package aion-wgpu` in a checkout).",
         )
-    raise_for_status(lib.aion_gpu_load(os.fsencode(path)), what=f"aion_gpu_load({path})")
+    raise_for_status(lib.aion_gpu_load(os.fsencode(path)))
 
 
 def gpu_adapters() -> list[GpuAdapter]:
@@ -51,12 +51,12 @@ def gpu_adapters() -> list[GpuAdapter]:
     """
     ensure_gpu_runtime()
     count = ffi.new("size_t*")
-    raise_for_status(lib.aion_gpu_adapters(ffi.NULL, 0, count), what="aion_gpu_adapters")
+    raise_for_status(lib.aion_gpu_adapters(ffi.NULL, 0, count))
     n = int(count[0])
     if n == 0:
         return []
     infos = ffi.new("AionGpuAdapterInfo[]", n)
-    raise_for_status(lib.aion_gpu_adapters(infos, n, count), what="aion_gpu_adapters")
+    raise_for_status(lib.aion_gpu_adapters(infos, n, count))
     return [
         GpuAdapter(
             index=i,

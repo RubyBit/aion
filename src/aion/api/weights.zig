@@ -5,8 +5,8 @@ const package_file = @import("../storage/aion_file.zig");
 
 const api_errors = @import("errors.zig");
 
-const types_mod = @import("loaded_model/types.zig");
-const params_mod = @import("loaded_model/params.zig");
+const types_mod = @import("model/types.zig");
+const params_mod = @import("model/params.zig");
 
 pub const Tensor = types_mod.Tensor;
 pub const StorageManager = types_mod.StorageManager;

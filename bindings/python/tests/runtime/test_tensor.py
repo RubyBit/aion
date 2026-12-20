@@ -1,115 +1,102 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor construction, host conversion, and in-place helpers."""
+"""A model's outputs as Python data: the only `aion.Tensor` there is."""
 from __future__ import annotations
 
 import sys
 
+import numpy as np
 import pytest
 
 import aion
+from conftest import output_of
 
 
-def test_tensor_item():
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor(42.5, ctx=ctx) as t:
-            assert t.item() == pytest.approx(42.5)
-            assert t.tolist() == pytest.approx([42.5])
+@pytest.fixture()
+def ctx():
+    with aion.Context(thread_count=1) as c:
+        yield c
 
 
-def test_tensor_copy_from_and_tolist():
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor.empty(ctx, (2, 3), dtype=aion.float32) as t:
-            values = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
-            assert t.copy_from(values) is t
-            assert t.tolist() == values
+def test_a_tensor_is_only_ever_a_model_output():
+    with pytest.raises(TypeError, match="model output"):
+        aion.Tensor()
 
 
-def test_tensor_constructor_simple_list_api():
-    with aion.Tensor([[1.0, 2.0], [3.0, 4.0]]) as t:
-        assert t.shape == (2, 2)
-        assert t.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+def test_an_output_reads_back_as_python_numbers(ctx):
+    with output_of(ctx, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) as t:
+        assert t.shape == (2, 3) and t.ndim == 2 and t.numel() == 6
+        assert t.dtype == aion.float32
+        assert t.tolist() == [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    with output_of(ctx, 42.5) as t:  # rank 0 data is one element, shape (1,)
+        assert t.shape == (1,)
+        assert t.item() == pytest.approx(42.5)
 
 
-def test_tensor_constructor_scalar_api():
-    with aion.Tensor(3.5) as t:
-        assert t.item() == pytest.approx(3.5)
-
-
-def test_tensor_item_rejects_multiple_elements():
-    with aion.Tensor([1.0, 2.0]) as t:
+def test_item_needs_exactly_one_element(ctx):
+    with output_of(ctx, [1.0, 2.0]) as t:
         with pytest.raises(ValueError, match="requires one element"):
             t.item()
 
 
-def test_tensor_zeros_helper_api():
-    with aion.Tensor.zeros((2, 3)) as t:
-        assert t.shape == (2, 3)
-        assert t.tolist() == [[0.0] * 3, [0.0] * 3]
-
-
-def test_tensor_zero_inplace_api():
-    with aion.Tensor([1.0, 2.0, 3.0]) as t:
-        t.zero()
-        assert t.tolist() == [0.0, 0.0, 0.0]
-
-
-def test_tensor_zero_and_fill_aliases_api():
-    with aion.Tensor([1.0, 2.0, 3.0]) as t:
-        t.fill(0.25)
-        assert t.tolist() == [0.25, 0.25, 0.25]
-        t.zero()
-        assert t.tolist() == [0.0, 0.0, 0.0]
-
-
 @pytest.mark.parametrize(
-    ("dtype", "value", "expected"),
+    ("dtype", "values"),
     [
-        (aion.float32, 1.25, [[1.25, 1.25, 1.25]] * 2),
-        (aion.float16, 1.5, [[1.5, 1.5, 1.5]] * 2),
-        (aion.int8, -7, [[-7, -7, -7]] * 2),
-        (aion.int32, 42, [[42, 42, 42]] * 2),
+        (aion.float32, [1.25, -2.0]),
+        (aion.float16, [1.5, -2.25]),
+        (aion.int8, [-7, 100]),
+        (aion.int32, [42, -1 << 20]),
     ],
 )
-def test_copy_from_scalar_broadcasts(dtype, value, expected):
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor.empty(ctx, (2, 3), dtype=dtype) as tensor:
-            assert tensor.copy_from(value) is tensor
-            assert tensor.tolist() == expected
-
-
-@pytest.mark.parametrize(
-    ("dtype", "value", "expected"),
-    [
-        (aion.float32, 1.25, [1.25, 1.25]),
-        (aion.float16, 1.5, [1.5, 1.5]),
-        (aion.int8, -7, [-7, -7]),
-        (aion.int32, 42, [42, 42]),
-    ],
-)
-def test_copy_from_scalar_broadcasts_without_numpy(
-    monkeypatch, dtype, value, expected
-):
-    monkeypatch.setitem(sys.modules, "numpy", None)  # `import numpy` now fails
-
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor.empty(ctx, (2,), dtype=dtype) as tensor:
-            tensor.copy_from(value)
-            assert tensor.tolist() == expected
-
-
-def test_copy_from_non_scalar_requires_exact_shape():
-    with aion.Context(thread_count=1) as ctx:
-        with aion.Tensor.empty(ctx, (2, 2)) as tensor:
-            with pytest.raises(ValueError, match="shape mismatch"):
-                tensor.copy_from([1.0, 2.0, 3.0, 4.0])
+def test_every_scalar_dtype_reads_back(ctx, dtype, values):
+    with output_of(ctx, values, dtype=dtype) as t:
+        assert t.dtype == dtype
+        assert t.tolist() == values
+        assert t.numpy().tolist() == values
 
 
 @pytest.mark.parametrize("dtype", [aion.float16, aion.int8])
-def test_non_numpy_constructor_supports_all_scalar_dtypes(monkeypatch, dtype):
+def test_reading_back_needs_no_numpy(ctx, monkeypatch, dtype):
     monkeypatch.setitem(sys.modules, "numpy", None)  # `import numpy` now fails
+    with output_of(ctx, [1, 2], dtype=dtype) as t:
+        assert t.tolist() == [1, 2]
 
-    with aion.Tensor([1, 2], dtype=dtype) as tensor:
-        assert tensor.tolist() == [1, 2]
+
+def test_numpy_copies_out(ctx):
+    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+    with output_of(ctx, arr) as t:
+        out = t.numpy()
+        assert out.dtype == np.float32 and out.shape == (2, 3)
+        assert np.array_equal(out, arr)
+        out[0, 0] = 9.0  # a copy: the tensor is unchanged
+        assert t.numpy()[0, 0] == 0.0
+
+
+def test_a_quantized_output_has_no_python_values(ctx):
+    with output_of(ctx, np.ones((32, 1), np.float32), dtype=aion.q8_0) as t:
+        assert t.dtype == aion.q8_0
+        with pytest.raises(NotImplementedError, match="q8_0"):
+            t.tolist()
+        with pytest.raises(NotImplementedError, match="q8_0"):
+            t.numpy()
+
+
+def test_repr_uses_the_dtype_name(ctx):
+    with output_of(ctx, [1.0], dtype=aion.float16) as t:
+        assert "dtype=float16" in repr(t)
+    assert "closed" in repr(t)
+
+
+@pytest.mark.parametrize(
+    ("numpy_dtype", "expected"),
+    [
+        (np.float32, aion.float32),
+        (np.dtype(np.float16), aion.float16),
+        (np.int8, aion.int8),
+        (np.dtype(np.int32), aion.int32),
+    ],
+)
+def test_numpy_dtypes_name_aion_dtypes(numpy_dtype, expected):
+    assert aion.normalize_dtype(numpy_dtype) == expected
 
 
 def test_dtype_strings_and_raw_ordinals_are_rejected():
@@ -117,8 +104,3 @@ def test_dtype_strings_and_raw_ordinals_are_rejected():
         aion.normalize_dtype("f16")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="raw dtype ordinals are not supported"):
         aion.normalize_dtype(1)  # type: ignore[arg-type]
-
-
-def test_tensor_repr_uses_friendly_dtype_name():
-    with aion.Tensor([1.0], dtype=aion.float16) as tensor:
-        assert "dtype=float16" in repr(tensor)

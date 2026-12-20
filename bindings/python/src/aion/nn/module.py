@@ -14,10 +14,9 @@ import contextlib
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator
-from typing import TYPE_CHECKING, Any, Generic, Optional
+from typing import TYPE_CHECKING, Any, Generic, Optional, Union
 
 from ..builder import Builder, TensorRef, WeightData
-from ..dtype import float32
 from ..types import DTypeLike, Shape
 
 
@@ -61,8 +60,12 @@ def _forward_unimplemented(self: "Module[Any]", *args: Any, **kwargs: Any) -> An
 class Parameter:
     """A weight held as data, bound as a named graph param on first use.
 
-    Binding is cached per builder, so re-compiling the same module under a new
-    builder rebinds correctly and two concurrent graphs never share value ids.
+    A `Parameter` is a weight's identity: bound twice into one builder, it is one
+    weight, so a layer called twice reads one weight and a table tied to an output
+    head is one table. Two `Parameter`s over the same array are two weights; tie by
+    passing the `Parameter` itself (`nn.Linear(embed.weight)`). The binding is
+    cached per builder, so re-compiling the same module under a new builder
+    rebinds, and nothing outlives the `Parameter` itself.
     """
 
     __slots__ = ("data", "kwargs", "_cache")
@@ -71,10 +74,10 @@ class Parameter:
         self,
         data: WeightData,
         *,
-        dtype: DTypeLike = float32,
+        dtype: DTypeLike | None = None,
     ) -> None:
         self.data: WeightData = data
-        # Passed through to `Builder.param_named`, which leaves a quantized weight's
+        # Passed through to `Builder.param`, which leaves a quantized weight's
         # blocking to the op that reads it.
         self.kwargs: dict[str, Any] = {"dtype": dtype}
         self._cache: weakref.WeakKeyDictionary[Builder, TensorRef] = weakref.WeakKeyDictionary()
@@ -89,13 +92,33 @@ class Parameter:
         """Bind under `<current scope>/<name>`, or return the existing binding."""
         v = self._cache.get(b)
         if v is None:
-            v = b.param_named(self.data, name, **self.kwargs)
+            v = b.param(self.data, name, **self.kwargs)
             self._cache[b] = v
         return v
 
     def binding(self, b: Builder) -> Optional[TensorRef]:
         """The value this parameter was bound to under `b`, if it has been."""
         return self._cache.get(b)
+
+
+# What a layer takes for a weight: data, or the `Parameter` another layer holds,
+# which ties the two.
+WeightArg = Union[WeightData, Parameter]
+
+
+def as_parameter(data: WeightArg, *, dtype: DTypeLike | None = None) -> Parameter:
+    """`data` as a weight: a `Parameter` as it is (its own dtype stands), anything
+    else wrapped in a new one stored as `dtype`."""
+    return data if isinstance(data, Parameter) else Parameter(data, dtype=dtype)
+
+
+def shape_of(data: WeightArg) -> tuple[int, ...]:
+    """A weight's shape, before it is bound."""
+    if isinstance(data, Parameter):
+        return data.shape
+    from .._ffi.dlpack import data_shape
+
+    return data_shape(data)
 
 
 class Module(Generic[_Out]):
@@ -138,29 +161,20 @@ class Module(Generic[_Out]):
     # --- scope -------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _scoped(self, b: Builder) -> Generator[str, None, None]:
-        """Enter this layer's scope, fixing its identity on first use.
+    def _scoped(self, b: Builder) -> Generator[None, None, None]:
+        """Enter this layer's scope: its name, from its attribute or given.
 
-        A named layer (the usual case, from its attribute name) enters the same
-        scope every call. An unnamed root layer falls back to an auto-numbered
-        segment, which is resolved once and then reused — otherwise a second
-        `forward` would emit ops under a different path than its parameters.
+        An unnamed layer adds no path of its own. Its weights land in its caller's
+        scope, and two unnamed layers there name the same weight twice, which the
+        builder refuses: nothing is numbered, so adding a layer renames no other
+        weight.
         """
-        explicit = self._layer_name
-        if explicit is not None:
-            with b.scope(explicit) as seg:
-                yield seg
+        name = self._layer_name
+        if name is None:
+            yield
             return
-
-        cache = self.__dict__.setdefault("__auto_segments", weakref.WeakKeyDictionary())
-        seg = cache.get(b)
-        if seg is None:
-            with b.auto_scope(type(self).__name__) as resolved:
-                cache[b] = resolved
-                yield resolved
-            return
-        with b.scope(seg):
-            yield seg
+        with b.scope(name):
+            yield
 
     # --- introspection ------------------------------------------------------
 
@@ -232,12 +246,14 @@ class ModuleList(Module):
     """An ordered list of submodules, registered so they are reachable.
 
     Needed because a plain Python list is not registered — the same rule PyTorch
-    has — and a transformer is a list of blocks. Children are named by index, so
-    paths read `layers/3/attn/weight`.
+    has — and a transformer is a list of blocks. A child is named by its index,
+    unless it was named explicitly, so paths read `layers/3/attn/weight`.
     """
 
     def __init__(self, modules: "list[Module[Any]] | None" = None) -> None:
         self._items: list[Module[Any]] = []
+        # Each child's own segment: its explicit name, else its index.
+        self._segments: list[str] = []
         for m in modules or []:
             self.append(m)
 
@@ -246,18 +262,17 @@ class ModuleList(Module):
         self._items.append(m)
         # Register so `named_parameters` walks it, keyed by index.
         self.__dict__.setdefault("_modules", OrderedDict())[str(idx)] = m
-        m._layer_name = self._child_name(idx)
-        return self
-
-    def _child_name(self, idx: int) -> str:
+        segment = m._layer_name if m._layer_name is not None else str(idx)
+        self._segments.append(segment)
         own = self._layer_name
-        return f"{own}/{idx}" if own else str(idx)
+        m._layer_name = f"{own}/{segment}" if own else segment
+        return self
 
     def _on_named(self, name: str) -> None:
         # The list itself is iterated, never called, so its segment can only reach
         # the graph by living in each child's name.
-        for idx, m in enumerate(self._items):
-            m._layer_name = f"{name}/{idx}"
+        for m, segment in zip(self._items, self._segments):
+            m._layer_name = f"{name}/{segment}"
 
     def __len__(self) -> int:
         return len(self._items)
@@ -272,15 +287,17 @@ class ModuleList(Module):
 class Sequential(Module):
     """Chain single-input/single-output layers in order.
 
-    Children are named by position, so a `self.block = nn.Sequential(...)` yields
-    `block/0/weight`, `block/1/weight`, ...
+    A child is named by its position unless it was named explicitly, so a
+    `self.block = nn.Sequential(...)` yields `block/0/weight`, `block/1/weight`, ...
     """
 
-    def __init__(self, *layers: "Module[Any]") -> None:
+    def __init__(self, *layers: "Module[Any]", name: Optional[str] = None) -> None:
+        self._layer_name = name
         self._items: list[Module[Any]] = list(layers)
         for i, m in enumerate(self._items):
             self.__dict__.setdefault("_modules", OrderedDict())[str(i)] = m
-            m._layer_name = str(i)
+            if m._layer_name is None:
+                m._layer_name = str(i)
 
     def __len__(self) -> int:
         return len(self._items)
@@ -297,20 +314,22 @@ class Sequential(Module):
 
 
 class Residual(Module):
-    """`x + scale * body(x)`.
+    """`x + scale * body(x)`, `body` named `body`.
 
     `scale` covers the macaron-Conformer convention of adding half of a branch. It
     is bound as a shared one-element constant, so it costs one float for the whole
     model rather than a vector per use.
     """
 
-    def __init__(self, body: "Module[TensorRef]", scale: float = 1.0) -> None:
+    def __init__(self, body: "Module[TensorRef]", scale: float = 1.0, *, name: Optional[str] = None) -> None:
+        self._layer_name = name
         self.body = body
         self.scale = float(scale)
 
     def forward(self, x: TensorRef) -> TensorRef:
         b = builder_of(x)
-        y = self.body(x)
-        if self.scale != 1.0:
-            y = b.mul(y, b.constant(self.scale))
-        return b.add(x, y)
+        with self._scoped(b):
+            y = self.body(x)
+            if self.scale != 1.0:
+                y = b.mul(y, b.constant(self.scale))
+            return b.add(x, y)

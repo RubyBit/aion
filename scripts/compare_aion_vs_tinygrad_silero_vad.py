@@ -46,60 +46,23 @@ def run_aion(model_path: Path, *, chunks: int, num_samples: int, context_size: i
     signal = build_signal(chunks, num_samples, context_size)
     chunk_input_len = context_size + num_samples
 
-    with aion.load_model(str(model_path), thread_count=thread_count) as model:
-        ctx = model.context
-
-        x_t = aion.Tensor.empty(ctx, (1, chunk_input_len), dtype=aion.float32)
-        h_t = aion.Tensor.zeros((1, 128), ctx=ctx, dtype=aion.float32)
-        c_t = aion.Tensor.zeros((1, 128), ctx=ctx, dtype=aion.float32)
-
-        prob_t = None
-        next_h_t = None
-        next_c_t = None
-
+    with aion.load_model(str(model_path), thread_count=thread_count) as model, model.session() as session:
+        # This model returns its LSTM state instead of carrying it: each run is
+        # given the last run's next_h / next_c.
+        h = np.zeros((1, 128), np.float32)
+        c = np.zeros((1, 128), np.float32)
         probs = np.zeros(chunks, dtype=np.float32)
 
-        try:
-            h_t.zero()
-            c_t.zero()
-            h_in = h_t
-            c_in = c_t
+        for chunk_idx in range(chunks):
+            start = chunk_idx * num_samples
+            x = signal[start:start + chunk_input_len].reshape(1, chunk_input_len)
+            out = session.run({"x": x, "h": h, "c": c}, outputs=("prob", "next_h", "next_c"))
+            probs[chunk_idx] = float(out["prob"].reshape(-1)[0])
+            h, c = out["next_h"], out["next_c"]
 
-            for chunk_idx in range(chunks):
-                start = chunk_idx * num_samples
-                end = start + chunk_input_len
-                x = signal[start:end].reshape(1, chunk_input_len)
-
-                x_t.copy_from(x)
-                model.bind_input("x", x_t)
-                model.bind_input("h", h_in)
-                model.bind_input("c", c_in)
-                model.run()
-
-                if prob_t is None:
-                    prob_t = model.output_tensor("prob")
-                    next_h_t = model.output_tensor("next_h")
-                    next_c_t = model.output_tensor("next_c")
-
-                assert next_h_t is not None and next_c_t is not None  # fetched with prob_t above
-                probs[chunk_idx] = float(prob_t.numpy().reshape(-1)[0])
-                h_in = next_h_t
-                c_in = next_c_t
-
-                if print_probs:
-                    t_ms = (chunk_idx * num_samples * 1000.0) / 16_000.0
-                    print(f"aion    chunk={chunk_idx:03d} t={t_ms:8.1f}ms prob={probs[chunk_idx]:.6f}")
-
-        finally:
-            if prob_t is not None:
-                prob_t.close()
-            if next_h_t is not None:
-                next_h_t.close()
-            if next_c_t is not None:
-                next_c_t.close()
-            x_t.close()
-            h_t.close()
-            c_t.close()
+            if print_probs:
+                t_ms = (chunk_idx * num_samples * 1000.0) / 16_000.0
+                print(f"aion    chunk={chunk_idx:03d} t={t_ms:8.1f}ms prob={probs[chunk_idx]:.6f}")
 
     return RunResult(probs=probs)
 

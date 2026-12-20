@@ -11,10 +11,17 @@ use core::ptr;
 fn cpu_context() {
     unsafe {
         let mut ctx = ptr::null_mut();
-        assert_eq!(aion_context_create_cpu(1, &mut ctx), AionStatus::AION_OK);
+        assert_eq!(aion_context_create_cpu(1, 1, &mut ctx), AionStatus::AION_OK);
         assert!(!ctx.is_null());
         aion_context_destroy(ctx);
     }
+}
+
+/// The library reports build.zig.zon's `.version`; the crate must carry the same.
+#[test]
+fn version_matches_crate() {
+    let native = unsafe { format!("{}.{}.{}", aion_version_major(), aion_version_minor(), aion_version_patch()) };
+    assert_eq!(native, env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(not(feature = "gpu"))]

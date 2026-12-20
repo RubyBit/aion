@@ -52,6 +52,8 @@ pub const Pipelines = struct {
     entries: std.StringHashMap(Built), // key: "<kernel>\x00<entry>" (owned)
     /// The runtime checks modules are compiled with (see the module doc).
     checks: c.WGPUShaderRuntimeChecks,
+    /// Concurrent runs record on different threads and share these caches.
+    mutex: std.Io.Mutex = .init,
 
     const Self = @This();
 
@@ -96,6 +98,8 @@ pub const Pipelines = struct {
 
     /// Get-or-build the pipeline + bind-group layout for `entry` in `kernel`.
     pub fn get(self: *Self, kernel: KernelDesc, entry: [:0]const u8) error{ExecutionFailed}!Built {
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
         var key_buf: [128]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{s}\x00{s}", .{ kernel.name, entry }) catch return error.ExecutionFailed;
         if (self.entries.get(key)) |b| return b;

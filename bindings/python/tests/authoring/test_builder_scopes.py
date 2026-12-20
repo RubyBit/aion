@@ -37,7 +37,7 @@ def test_scopes_nest_and_qualify_parameter_names(b):
         assert b.scope_path == "layers.3"
         with b.scope("q_proj"):
             assert b.scope_path == "layers.3/q_proj"
-            w = b.param_named(np.eye(2, dtype=np.float32), "weight")
+            w = b.param(np.eye(2, dtype=np.float32), "weight")
     # Closed again once the blocks exit.
     assert b.scope_path == ""
     assert b.has_param_named("layers.3/q_proj/weight")
@@ -49,23 +49,6 @@ def test_scope_closes_even_when_the_body_raises(b):
         with b.scope("outer"):
             raise RuntimeError("boom")
     assert b.scope_path == ""
-
-
-def test_auto_scope_numbers_siblings_per_parent(b):
-    seen = []
-    for _ in range(2):
-        with b.auto_scope("Block"):
-            for _ in range(2):
-                with b.auto_scope("Lin"):
-                    seen.append(b.scope_path)
-
-    # Inner counters restart under each parent.
-    assert seen == [
-        "Block#0/Lin#0",
-        "Block#0/Lin#1",
-        "Block#1/Lin#0",
-        "Block#1/Lin#1",
-    ]
 
 
 def test_constants_are_cached_and_scope_independent(b):
@@ -86,7 +69,7 @@ def test_constants_are_cached_and_scope_independent(b):
 
 
 def test_constants_are_marked_synthesized_not_model_state(b):
-    w = b.param_named(np.eye(2, dtype=np.float32), "weight")
+    w = b.param(np.eye(2, dtype=np.float32), "weight")
     z = b.zeros(2)
 
     assert b.param_kind(w) == "user"
@@ -97,7 +80,7 @@ def test_constants_are_marked_synthesized_not_model_state(b):
 
 def test_param_named_rejects_an_empty_name(b):
     with pytest.raises(aion.AionError):
-        b.param_named(np.eye(2, dtype=np.float32), "")
+        b.param(np.eye(2, dtype=np.float32), "")
 
 
 def test_named_params_survive_export_and_load(ctx, tmp_path):
@@ -108,15 +91,16 @@ def test_named_params_survive_export_and_load(ctx, tmp_path):
     try:
         x = b.input((1, 2)).rename("x")
         with b.scope("fc"):
-            w = b.param_named(np.eye(2, dtype=np.float32), "weight")
+            w = b.param(np.eye(2, dtype=np.float32), "weight")
         y = (x @ w).rename("y")
         b.export(path, {"y": y})
     finally:
         b.close()
 
     m = aion.load_model(path)
+    s = m.session()
     try:
-        got = m.run_numpy({"x": np.array([[1.0, 2.0]], np.float32)})["y"]
+        got = s.run({"x": np.array([[1.0, 2.0]], np.float32)})["y"]
         assert np.allclose(got, [[1.0, 2.0]])
     finally:
         m.close()

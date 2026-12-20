@@ -268,11 +268,13 @@ fn relayoutWith(
     const row_bytes = blocks * bb;
     // Every block of the result is written below, so its bytes start unfilled.
     const opts: Tensor.InitOptions = .{ .quant_axis = 1, .block_order = order, .zero_fill = false };
-    // Made where it will be read, so a device target never stages the whole copy.
-    const out = if (mgr.deviceMemoryFor(target.device) != null)
-        try mgr.createDeviceTensor(src.dtype, &.{ n, k }, opts, target.device)
+    // Made where it will be read, so a device target never stages the whole copy. A
+    // derived weight is a weight, so it lives in the model's (root) store.
+    const weights = mgr.root();
+    const out = if (weights.deviceMemoryFor(target.device) != null)
+        try weights.createDeviceTensor(src.dtype, &.{ n, k }, opts, target.device)
     else
-        try mgr.createTensor(src.dtype, &.{ n, k }, opts);
+        try weights.createTensor(src.dtype, &.{ n, k }, opts);
     const view: derived.View = .{ .blocks = blocks, .cols = n, .block_bytes = bb, .transposed = !from_nt, .order = order };
     const pool = workers.get(gpa);
 

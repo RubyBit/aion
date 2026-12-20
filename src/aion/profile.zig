@@ -161,7 +161,7 @@ pub const Session = struct {
             self.dropped += 1;
             return null;
         };
-        return @enumFromInt(@as(u16, @intCast(raw)));
+        return @fromBackingInt(@as(u16, @intCast(raw)));
     }
 
     /// Recording failure never changes program execution; it is counted and
@@ -170,7 +170,7 @@ pub const Session = struct {
     pub fn record(self: *Session, event: Event) void {
         self.lock();
         defer self.mutex.unlock();
-        if (@intFromEnum(event.track) >= self.tracks.items.len) {
+        if (@backingInt(event.track) >= self.tracks.items.len) {
             self.dropped += 1;
             return;
         }
@@ -259,7 +259,7 @@ pub const Session = struct {
 
     fn reportTracks(self: *const Session) void {
         for (self.tracks.items, 0..) |track, raw_id| {
-            const id: TrackId = @enumFromInt(@as(u16, @intCast(raw_id)));
+            const id: TrackId = @fromBackingInt(@as(u16, @intCast(raw_id)));
             var first: u64 = std.math.maxInt(u64);
             var last: u64 = 0;
             var count: usize = 0;
@@ -366,7 +366,7 @@ pub const Session = struct {
         defer gaps.deinit(self.allocator);
         for (self.tracks.items, 0..) |track, raw_id| {
             if (track.clock != .device) continue;
-            const id: TrackId = @enumFromInt(@as(u16, @intCast(raw_id)));
+            const id: TrackId = @fromBackingInt(@as(u16, @intCast(raw_id)));
             for (self.events.items) |event| {
                 if (event.track != id) continue;
                 const end = event.start_ns +| event.duration_ns;
@@ -401,7 +401,7 @@ pub const Session = struct {
     fn reportTimeline(self: *const Session) void {
         std.debug.print("  timeline (per-track relative time, min {d:.3} us):\n", .{us(self.config.min_duration_ns)});
         for (self.tracks.items, 0..) |track, raw_id| {
-            const id: TrackId = @enumFromInt(@as(u16, @intCast(raw_id)));
+            const id: TrackId = @fromBackingInt(@as(u16, @intCast(raw_id)));
             var origin: u64 = std.math.maxInt(u64);
             var order: std.ArrayList(usize) = .empty;
             defer order.deinit(self.allocator);
@@ -438,7 +438,7 @@ pub const Session = struct {
     }
 
     fn trackName(self: *const Session, id: TrackId) []const u8 {
-        const index: usize = @intFromEnum(id);
+        const index: usize = @backingInt(id);
         return if (index < self.tracks.items.len) self.tracks.items[index].name else "unknown";
     }
 };

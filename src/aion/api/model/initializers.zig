@@ -70,4 +70,3 @@ fn quantAxisToU8(raw: i32, rank: usize) error{InvalidArgument}!u8 {
     if (as_usize > std.math.maxInt(u8)) return error.InvalidArgument;
     return @intCast(as_usize);
 }
-

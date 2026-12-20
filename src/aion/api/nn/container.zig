@@ -1,93 +1,58 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const std = @import("std");
+const layer = @import("layer.zig");
 
-const layer_mod = @import("layer.zig");
+const Builder = layer.Builder;
+const TensorRef = layer.TensorRef;
+const Error = layer.Error;
 
-pub const Builder = layer_mod.Builder;
-pub const TensorRef = layer_mod.TensorRef;
-pub const LayerName = layer_mod.LayerName;
-
-/// Chain single-input/single-output layers held in a struct, calling `forward` on
-/// each field in declaration order.
-///
-/// `Mods` is a struct type whose fields are layers, which keeps every layer's
-/// concrete type — no vtables, no allocation, no runtime dispatch:
+/// Single-input layers in order, each feeding the next: `layers` is a tuple of them,
+/// named by position (`block/0/weight`, `block/1/weight`).
 ///
 /// ```zig
-/// const Mlp = nn.Sequential(struct {
-///     fc1: nn.Linear,
-///     act: nn.Activation,
-///     fc2: nn.Linear,
-/// });
-/// const mlp: Mlp = .init(.{
-///     .fc1 = try nn.Linear.bind(&env, w1, b1, .{ .name = "fc1" }),
-///     .act = .{ .kind = .relu },
-///     .fc2 = try nn.Linear.bind(&env, w2, b2, .{ .name = "fc2" }),
-/// });
-/// const y = try mlp.forward(&bld, x);
+/// const mlp = nn.Sequential(@TypeOf(layers)){ .layers = layers, .name = "mlp" };
 /// ```
-///
-/// It adds no scope of its own: each layer already carries the identity it was
-/// bound under, so wrapping would desync a layer's parameter names (fixed at
-/// `bind`) from its op names. Pass `.name` when binding to choose the path.
-///
-/// Use `ModuleDyn` instead when the layer list is only known at runtime.
-pub fn Sequential(comptime Mods: type) type {
-    const info = @typeInfo(Mods);
-    if (info != .@"struct") @compileError("nn.Sequential expects a struct of layers");
-    if (info.@"struct".field_names.len == 0) @compileError("nn.Sequential needs at least one layer");
-
+pub fn Sequential(comptime Layers: type) type {
+    const info = @typeInfo(Layers);
+    if (info != .@"struct" or !info.@"struct".is_tuple) @compileError("nn.Sequential holds a tuple of layers");
     return struct {
-        mods: Mods,
+        layers: Layers,
+        name: ?[]const u8 = null,
 
-        const Self = @This();
-
-        pub fn init(mods: Mods) Self {
-            return .{ .mods = mods };
-        }
-
-        /// Present so the type satisfies the `bind`+`forward` module protocol.
-        pub fn bind(mods: Mods) Self {
-            return init(mods);
-        }
-
-        pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
-            var cur: TensorRef = x;
-            inline for (info.@"struct".field_names) |field_name| {
-                cur = try @field(self.mods, field_name).forward(bld, cur);
+        pub fn forward(self: @This(), bld: *Builder, x: TensorRef) Error!TensorRef {
+            const scope = try layer.enter(bld, self.name);
+            defer layer.leave(bld, scope);
+            var cur = x;
+            inline for (self.layers, 0..) |l, i| {
+                cur = try named(l, std.fmt.comptimePrint("{d}", .{i})).forward(bld, cur);
             }
             return cur;
         }
     };
 }
 
-/// `x + scale * body(x)`.
+/// A layer at a field or position, unless it is one with no name to take.
+fn named(l: anytype, field: []const u8) @TypeOf(l) {
+    return if (comptime @hasField(@TypeOf(l), "name")) layer.at(l, field) else l;
+}
+
+/// `x + scale * body(x)`, `body` named `body`.
 ///
-/// `scale` covers the macaron-Conformer convention of adding half of each
-/// feed-forward branch. It is bound as a shared one-element constant, so it costs
-/// one float for the whole model rather than a vector per use.
+/// `scale` covers the macaron-Conformer convention of adding half a branch. It is a
+/// shared one-element constant, so it costs one float for the whole model.
 pub fn Residual(comptime Body: type) type {
     return struct {
         body: Body,
-        scale: TensorRef = .{ .value = 0 },
-        has_scale: bool = false,
+        scale: f32 = 1.0,
+        name: ?[]const u8 = null,
 
-        const Self = @This();
-
-        pub fn bind(bld: *Builder, body: Body, scale_factor: f32) Builder.Error!Self {
-            if (!std.math.isFinite(scale_factor)) return Builder.Error.InvalidArgument;
-            if (scale_factor == 1.0) return .{ .body = body };
-            return .{ .body = body, .scale = try bld.constant(scale_factor), .has_scale = true };
-        }
-
-        /// Adds no scope of its own — `body` already carries its identity.
-        pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
-            const y: TensorRef = try self.body.forward(bld, x);
-            const scaled: TensorRef = if (self.has_scale)
-                try bld.mul(y, self.scale)
-            else
-                y;
-            return bld.add(x, scaled);
+        pub fn forward(self: @This(), bld: *Builder, x: TensorRef) Error!TensorRef {
+            if (!std.math.isFinite(self.scale)) return Error.InvalidArgument;
+            const scope = try layer.enter(bld, self.name);
+            defer layer.leave(bld, scope);
+            var y = try named(self.body, "body").forward(bld, x);
+            if (self.scale != 1.0) y = try bld.mul(y, try bld.constant(self.scale));
+            return bld.add(x, y);
         }
     };
 }

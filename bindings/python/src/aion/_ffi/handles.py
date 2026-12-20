@@ -34,7 +34,12 @@ class ModelHandle(_Handle):
 
 
 @final
+class SessionHandle(_Handle):
+    pass
+
+
+@final
 class BuilderHandle(_Handle):
     pass
 
-__all__ = ["BuilderHandle", "ContextHandle", "ModelHandle", "TensorHandle"]
+__all__ = ["BuilderHandle", "ContextHandle", "ModelHandle", "SessionHandle", "TensorHandle"]

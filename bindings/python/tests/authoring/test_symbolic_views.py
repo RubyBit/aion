@@ -33,9 +33,10 @@ def test_symbolic_slice_and_reshape_export_serves_many_sizes(ctx, tmp_path):
         b.export(str(path), None)
 
     model = aion.load_model(str(path), thread_count=1)
+    session = model.session()
     for bsz in (1, 2, 3, 5):
         xv = np.arange(bsz * 4, dtype=np.float32).reshape(bsz, 4)
-        got = model.run({"x": xv})["z"]
+        got = session.run({"x": xv})["z"]
         ref = xv[:, 1:3].reshape(bsz, 1, 2)
         assert got.shape == ref.shape
         assert np.allclose(got, ref)
@@ -54,5 +55,6 @@ def test_concrete_slice_reshape_still_work(ctx):
         x = b.input((4, 6)).rename("x")
         y = b.reshape(b.slice(x, (0, 0), (4, 4)), (4, 2, 2)).rename("y")
         m = b.compile({"y": y})
+        s = m.session()
         xv = np.arange(24, dtype=np.float32).reshape(4, 6)
-        assert np.allclose(m.run({"x": xv})["y"], xv[:, :4].reshape(4, 2, 2))
+        assert np.allclose(s.run({"x": xv})["y"], xv[:, :4].reshape(4, 2, 2))

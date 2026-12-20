@@ -35,7 +35,9 @@ const Fixture = struct {
 fn runOnce(fx: *Fixture, out: TensorRef, dst: []f32) !void {
     var model = try fx.ctx.compile(&fx.bld, &[_]TensorRef{out}, .{});
     defer model.deinit();
-    const t: api.Tensor = try model.runOutputTensor(0);
+    var session = try model.createSession();
+    defer session.deinit();
+    const t: api.Tensor = try session.runOutputTensor(&.{}, 0);
     try t.read(dst);
 }
 
@@ -51,10 +53,7 @@ test "api.nn: RMSNorm with gamma only synthesizes a zero beta" {
     const g_vals = [_]f32{ 2.0, 0.5, 1.0, -1.0 };
 
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, d }, &x_vals));
-    // No `bias` entry, so the source simply does not have one.
-    const norm = try nn.RMSNorm.bind(&fx.bld, .{
-        .weight = try fx.ctx.fromF32(&[_]usize{d}, &g_vals),
-    }, .{});
+    const norm: nn.RMSNorm = .{ .weight = try fx.ctx.fromF32(&[_]usize{d}, &g_vals) };
     const Y = try norm.forward(&fx.bld, X);
 
     var got: [d]f32 = undefined;
@@ -79,9 +78,8 @@ test "api.nn: parameterless RMSNorm normalizes without scaling" {
     const x_vals = [_]f32{ 3.0, 4.0, 0.0, 0.0 };
 
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, d }, &x_vals));
-    // An empty source: neither gamma nor beta, so identity scale and shift are
-    // synthesized and cached by the Builder.
-    const norm = try nn.RMSNorm.bind(&fx.bld, .{}, .{ .normalized_shape = &[_]usize{d} });
+    // Neither weight, so the builder's shared identity scale and shift stand in.
+    const norm: nn.RMSNorm = .{ .normalized_shape = &[_]usize{d} };
     const Y = try norm.forward(&fx.bld, X);
 
     var got: [d]f32 = undefined;
@@ -98,10 +96,9 @@ test "api.nn: RMSNorm without an explicit shape or gamma is rejected" {
     defer fx.deinit(allocator);
 
     // Nothing determines the normalized width, so this cannot be guessed.
-    try std.testing.expectError(
-        error.InvalidArgument,
-        nn.RMSNorm.bind(&fx.bld, .{}, .{}),
-    );
+    const X = try fx.bld.input(.f32, &[_]usize{ 1, 4 });
+    const norm: nn.RMSNorm = .{};
+    try std.testing.expectError(error.InvalidArgument, norm.forward(&fx.bld, X));
 }
 
 test "api.nn: LayerNorm applies gamma and beta" {
@@ -115,10 +112,10 @@ test "api.nn: LayerNorm applies gamma and beta" {
     const b_vals = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
 
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, d }, &x_vals));
-    const norm = try nn.LayerNorm.bind(&fx.bld, .{
+    const norm: nn.LayerNorm = .{
         .weight = try fx.ctx.fromF32(&[_]usize{d}, &g_vals),
         .bias = try fx.ctx.fromF32(&[_]usize{d}, &b_vals),
-    }, .{});
+    };
     const Y = try norm.forward(&fx.bld, X);
 
     var got: [d]f32 = undefined;
@@ -141,20 +138,22 @@ test "api.nn: the Builder shares one identity constant across same-width norms" 
 
     const d: usize = 8;
     const g = try fx.ctx.fromF32(&[_]usize{d}, &@as([d]f32, @splat(1.0)));
+    const X = try fx.bld.input(.f32, &[_]usize{ 1, d });
 
-    const n1 = try nn.RMSNorm.bind(&fx.bld, .{ .weight = g }, .{});
-    const n2 = try nn.RMSNorm.bind(&fx.bld, .{ .weight = g }, .{});
-    // A different width, so a different constant. (Gamma omitted; the width-8
-    // gamma here would be a genuine shape error.)
-    const n3 = try nn.RMSNorm.bind(&fx.bld, .{}, .{ .normalized_shape = &[_]usize{4} });
+    const n1: nn.RMSNorm = .{ .weight = g, .name = "n1" };
+    const n2: nn.RMSNorm = .{ .weight = g, .name = "n2" };
+    _ = try n1.forward(&fx.bld, X);
+    const before = fx.bld.graph.values.items.len;
+    _ = try n2.forward(&fx.bld, X);
+    // The second norm adds its op and nothing else: gamma is the one weight `g` was
+    // bound as, and the zero beta is the shared width-8 constant.
+    try std.testing.expectEqual(before + 1, fx.bld.graph.values.items.len);
 
-    // Same width -> the very same zero-beta value, so a 35-layer model pays for one.
-    try std.testing.expectEqual(n1.beta.value, n2.beta.value);
-    // Different width -> its own constant.
-    try std.testing.expect(n1.beta.value != n3.beta.value);
-
-    try std.testing.expectEqualStrings("const.zeros.8", fx.bld.valueName(n1.beta).?);
-    try std.testing.expectEqualStrings("const.zeros.4", fx.bld.valueName(n3.beta).?);
+    const zeros8 = try fx.bld.zeros(d);
+    const zeros4 = try fx.bld.zeros(4);
+    try std.testing.expect(zeros8.value != zeros4.value);
+    try std.testing.expectEqualStrings("const.zeros.8", fx.bld.valueName(zeros8).?);
+    try std.testing.expectEqualStrings("const.zeros.4", fx.bld.valueName(zeros4).?);
 }
 
 // ------------------------------------------------------- linear / embed -----
@@ -168,9 +167,7 @@ test "api.nn: Linear alpha folds the output scale into the matmul" {
     const w_vals = [_]f32{ 1.0, 0.0, 0.0, 1.0 }; // identity [2,2]
 
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 2 }, &x_vals));
-    const lin = try nn.Linear.bind(&fx.bld, .{
-        .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &w_vals),
-    }, .{ .alpha = 3.0 });
+    const lin: nn.Linear = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &w_vals), .alpha = 3.0 };
     const Y = try lin.forward(&fx.bld, X);
 
     var got: [2]f32 = undefined;
@@ -188,11 +185,18 @@ test "api.nn: Embedding lookup and a tied output head share one table" {
     const dim: usize = 2;
     const table = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 }; // rows: [1,2] [3,4] [5,6]
 
-    const emb = try nn.Embedding.bind(&fx.bld, .{
-        .weight = try fx.ctx.fromF32(&[_]usize{ vocab, dim }, &table),
-    }, .{});
+    const tab = try fx.ctx.fromF32(&[_]usize{ vocab, dim }, &table);
+    const emb: nn.Embedding = .{ .weight = tab, .name = "embed" };
     const ids = try fx.bld.param(try fx.ctx.from(&[_]usize{ 1, 2 }, &[_]i32{ 2, 0 }));
     const Looked = try emb.forward(&fx.bld, ids);
+
+    // A tied head holds the same tensor, so it reads the one weight the table was
+    // bound as: no second copy, and no `lm_head/weight`.
+    const head: nn.Linear = .{ .weight = tab, .name = "lm_head" };
+    const weights_before = fx.bld.weights.count();
+    _ = try head.forward(&fx.bld, try fx.bld.input(.f32, &[_]usize{ 1, dim }));
+    try std.testing.expectEqual(weights_before, fx.bld.weights.count());
+    try std.testing.expect(!fx.bld.hasParamNamed("lm_head/weight"));
 
     var got: [4]f32 = undefined;
     try runOnce(fx, Looked, &got);
@@ -200,10 +204,6 @@ test "api.nn: Embedding lookup and a tied output head share one table" {
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), got[1], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), got[2], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), got[3], 1e-6);
-
-    // A tied head reuses the very same parameter (no second copy of the table).
-    const head = try nn.Linear.bindShared(&fx.bld, emb.weightRef(), null, .{ .name = "lm_head" });
-    try std.testing.expectEqual(emb.weightRef().value, head.w.value);
 }
 
 // --------------------------------------------------------------- blocks -----
@@ -218,11 +218,12 @@ test "api.nn: GatedMLP gelu path computes gelu(gate) * up" {
     const x_vals = [_]f32{ 1.0, -1.0 };
 
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 2 }, &x_vals));
-    const mlp = try nn.GatedMLP.bind(&fx.bld, .{
+    const mlp: nn.GatedMLP = .{
         .gate_proj = .{ .weight = eye },
         .up_proj = .{ .weight = eye },
         .down_proj = .{ .weight = eye },
-    }, .{ .act = .gelu });
+        .act = .gelu,
+    };
     const Y = try mlp.forward(&fx.bld, X);
 
     var got: [2]f32 = undefined;
@@ -247,11 +248,11 @@ test "api.nn: GatedMLP silu path multiplies the two projections" {
     const x_vals = [_]f32{1.0};
 
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &x_vals));
-    const mlp = try nn.GatedMLP.bind(&fx.bld, .{
+    const mlp: nn.GatedMLP = .{
         .gate_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 1 }, &gate) },
         .up_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 1 }, &up) },
         .down_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 1, 2 }, &down) },
-    }, .{ .act = .silu });
+    };
     const Y = try mlp.forward(&fx.bld, X);
 
     var got: [1]f32 = undefined;
@@ -281,23 +282,26 @@ test "api.nn: a q8_0 GatedMLP runs against a rank-3 activation" {
     for (&down_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.05;
 
     const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 4, in }), "x");
-    const mlp = try nn.GatedMLP.bind(&fx.bld, .{
-        .gate_proj = .{ .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ ffn, in }, 1, &gate_vals) },
-        .up_proj = .{ .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ ffn, in }, 1, &up_vals) },
-        .down_proj = .{ .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ in, ffn }, 1, &down_vals) },
-    }, .{ .act = .silu });
+    // f32 weights the layers quantize as they bind, as a converter does.
+    const mlp: nn.GatedMLP = .{
+        .gate_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ ffn, in }, &gate_vals), .dtype = .q8_0 },
+        .up_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ ffn, in }, &up_vals), .dtype = .q8_0 },
+        .down_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ in, ffn }, &down_vals), .dtype = .q8_0 },
+    };
     const Y = try mlp.forward(&fx.bld, X);
 
     var model = try fx.ctx.compile(&fx.bld, &[_]TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     var x_vals: [4 * in]f32 = undefined;
     for (&x_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.1;
-    try model.bindInput("x", try fx.ctx.fromF32(&[_]usize{ 1, 4, in }, &x_vals));
-    try model.run();
+    const given_1 = try fx.ctx.fromF32(&[_]usize{ 1, 4, in }, &x_vals);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_1 } }});
 
     var got: [4 * in]f32 = undefined;
-    try (try model.outputTensorAt(0)).read(&got);
+    try (try session.outputTensorAt(0)).read(&got);
     for (got) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
@@ -332,11 +336,12 @@ test "api.nn: fusing a split GatedMLP reclaims the weights it replaced" {
         defer fx.deinit(allocator);
 
         const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 4, in }), "x");
-        const mlp = try nn.GatedMLP.bind(&fx.bld, .{
+        const mlp: nn.GatedMLP = .{
             .gate_proj = .{ .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ ffn, in }, 1, &gate_vals) },
             .up_proj = .{ .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ ffn, in }, 1, &up_vals) },
             .down_proj = .{ .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ in, ffn }, 1, &down_vals) },
-        }, .{ .name = "mlp" });
+            .name = "mlp",
+        };
         const Y = try fx.bld.name(try mlp.forward(&fx.bld, X), "y");
         try fx.ctx.exportModel(file, &fx.bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
     }
@@ -346,12 +351,14 @@ test "api.nn: fusing a split GatedMLP reclaims the weights it replaced" {
 
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
-    try model.bindInput("x", try ctx.fromF32(&[_]usize{ 1, 4, in }, &x_vals));
-    try model.run();
+    const given_2 = try ctx.fromF32(&[_]usize{ 1, 4, in }, &x_vals);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_2 } }});
 
     var before: [4 * in]f32 = undefined;
-    try (try model.outputTensor("y")).read(&before);
+    try (try session.outputTensor("y")).read(&before);
 
     // The fused-away weight is still addressable by name: reading it gathers the
     // columns back out of the fused tensor, since its own buffer is gone.
@@ -362,10 +369,10 @@ test "api.nn: fusing a split GatedMLP reclaims the weights it replaced" {
     // gate must change the output, or the write went somewhere unread.
     const zeros: api.Tensor = try ctx.fromF32Quantized(.q8_0, &[_]usize{ ffn, in }, 1, &@as([in * ffn]f32, @splat(0.0)));
     try model.overwriteInitializerByDebugName("mlp/gate_proj/weight", zeros);
-    try model.run();
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given_2 } }});
 
     var after: [4 * in]f32 = undefined;
-    try (try model.outputTensor("y")).read(&after);
+    try (try session.outputTensor("y")).read(&after);
 
     // silu(0) * up == 0, so the whole block collapses to zero.
     for (after) |v| try std.testing.expectApproxEqAbs(@as(f32, 0.0), v, 1e-6);
@@ -407,15 +414,17 @@ test "api.nn: a symbolic-shape model loads with a 2-D quantized weight" {
         // symbolic terms rather than as a public input's bound shape.
         var tab_vals: [vocab * k]f32 = undefined;
         for (&tab_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.1;
-        const emb = try nn.Embedding.bind(&fx.bld, .{
+        const emb: nn.Embedding = .{
             .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ vocab, k }, 1, &tab_vals),
-        }, .{ .name = "embed" });
+            .name = "embed",
+        };
         const X = try emb.forward(&fx.bld, Tokens);
 
         // The quantized weight feeds the matmul in the layout it was stored in.
-        const fc = try nn.Linear.bind(&fx.bld, .{
+        const fc: nn.Linear = .{
             .weight = try fx.ctx.fromF32Quantized(.q8_0, &[_]usize{ n, k }, 1, &w_vals),
-        }, .{ .name = "fc" });
+            .name = "fc",
+        };
         const Y = try fx.bld.name(try fc.forward(&fx.bld, X), "y");
 
         try fx.ctx.exportModel(file, &fx.bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{
@@ -428,13 +437,15 @@ test "api.nn: a symbolic-shape model loads with a 2-D quantized weight" {
 
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     const seq: usize = 3;
-    try model.bindInput("tokens", try ctx.from(&[_]usize{ 1, seq }, &[_]i32{ 1, 5, 9 }));
-    try model.run();
+    const given_3 = try ctx.from(&[_]usize{ 1, seq }, &[_]i32{ 1, 5, 9 });
+    try session.run(&.{.{ .name = "tokens", .value = .{ .tensor = given_3 } }});
 
     var got: [seq * n]f32 = undefined;
-    try (try model.outputTensor("y")).read(&got);
+    try (try session.outputTensor("y")).read(&got);
     for (got) |v| try std.testing.expect(std.math.isFinite(v));
 }
 
@@ -469,9 +480,10 @@ test "api.nn: a free axis survives a layer's reshape" {
         const Tokens = try fx.bld.name(try fx.bld.input(.i32, &[_]usize{ 1, 1 }), "tokens");
         try fx.bld.symbolicDim(Tokens, 1, "seq");
 
-        const emb = try nn.Embedding.bind(&fx.bld, .{
+        const emb: nn.Embedding = .{
             .weight = try fx.ctx.fromF32(&[_]usize{ vocab, model_dim }, &tab_vals),
-        }, .{ .name = "embed" });
+            .name = "embed",
+        };
         const X = try emb.forward(&fx.bld, Tokens);
 
         // The symbol reached a value two ops downstream of the input purely by
@@ -479,10 +491,16 @@ test "api.nn: a free axis survives a layer's reshape" {
         try std.testing.expectEqualStrings("seq", (try fx.bld.dimAt(X, 1)).symbol);
 
         // A reader layer: no K/V projections, so `project` returns Q alone.
-        const attn = try nn.Attention.bind(&fx.bld, .{
-            .q_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals) },
-            .o_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals) },
-        }, .{ .heads = heads, .kv_heads = 1, .head_dim = head_dim, .scale = 1.0 }, .{ .name = "self_attn" });
+        const proj = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals);
+        const attn: nn.Attention = .{
+            .q_proj = .{ .weight = proj },
+            .o_proj = .{ .weight = proj },
+            .heads = heads,
+            .kv_heads = 1,
+            .head_dim = head_dim,
+            .scale = 1.0,
+            .name = "self_attn",
+        };
 
         const projected = try attn.project(&fx.bld, X);
         try std.testing.expect(projected.k == null);
@@ -501,16 +519,18 @@ test "api.nn: a free axis survives a layer's reshape" {
     defer ctx.deinit();
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // One compile, two sequence lengths. Before the symbol was propagated the second
     // of these failed with `ShapeMismatch` inside the reshape.
     for ([_]usize{ 1, 5 }) |seq| {
         var ids: [5]i32 = undefined;
         for (0..seq) |i| ids[i] = @intCast(i + 1);
-        try model.bindInput("tokens", try ctx.from(&[_]usize{ 1, seq }, ids[0..seq]));
-        try model.run();
+        const given_4 = try ctx.from(&[_]usize{ 1, seq }, ids[0..seq]);
+        try session.run(&.{.{ .name = "tokens", .value = .{ .tensor = given_4 } }});
 
-        const out = try model.outputTensor("q");
+        const out = try session.outputTensor("q");
         var got: [5 * heads * head_dim]f32 = undefined;
         const want: usize = seq * heads * head_dim;
         try std.testing.expectEqual(want, out.elemCount());
@@ -543,30 +563,39 @@ test "api.nn: a free axis survives a reshape in a compiled model" {
     const Tokens = try fx.bld.name(try fx.bld.input(.i32, &[_]usize{ 1, 1 }), "tokens");
     try fx.bld.symbolicDim(Tokens, 1, "seq");
 
-    const emb = try nn.Embedding.bind(&fx.bld, .{
+    const emb: nn.Embedding = .{
         .weight = try fx.ctx.fromF32(&[_]usize{ vocab, model_dim }, &tab_vals),
-    }, .{ .name = "embed" });
+        .name = "embed",
+    };
     const X = try emb.forward(&fx.bld, Tokens);
 
-    const attn = try nn.Attention.bind(&fx.bld, .{
-        .q_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals) },
-        .o_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals) },
-    }, .{ .heads = heads, .kv_heads = 1, .head_dim = head_dim, .scale = 1.0 }, .{ .name = "self_attn" });
+    const proj = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals);
+    const attn: nn.Attention = .{
+        .q_proj = .{ .weight = proj },
+        .o_proj = .{ .weight = proj },
+        .heads = heads,
+        .kv_heads = 1,
+        .head_dim = head_dim,
+        .scale = 1.0,
+        .name = "self_attn",
+    };
 
     const projected = try attn.project(&fx.bld, X);
     const Y = try fx.bld.name(projected.q, "q");
 
     var model = try fx.ctx.compile(&fx.bld, &[_]TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // One compile, two sequence lengths.
     for ([_]usize{ 1, 5 }) |seq| {
         var ids: [5]i32 = undefined;
         for (0..seq) |i| ids[i] = @intCast(i + 1);
-        try model.bindInput("tokens", try fx.ctx.from(&[_]usize{ 1, seq }, ids[0..seq]));
-        try model.run();
+        const given_5 = try fx.ctx.from(&[_]usize{ 1, seq }, ids[0..seq]);
+        try session.run(&.{.{ .name = "tokens", .value = .{ .tensor = given_5 } }});
 
-        const out = try model.outputTensor("q");
+        const out = try session.outputTensor("q");
         var got: [5 * heads * head_dim]f32 = undefined;
         const want: usize = seq * heads * head_dim;
         try std.testing.expectEqual(want, out.elemCount());
@@ -585,17 +614,17 @@ test "api.nn: a compiled model's weights are addressable by debug name" {
 
     const w = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 2 }), "x");
-    const lin = try nn.Linear.bind(&fx.bld, .{
-        .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &w),
-    }, .{ .name = "proj" });
+    const lin: nn.Linear = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &w), .name = "proj" };
     const Y = try lin.forward(&fx.bld, X);
 
     var model = try fx.ctx.compile(&fx.bld, &[_]TensorRef{Y}, .{});
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
     try std.testing.expect(model.debugNames().len != 0);
 
     // The name the layer gave it: scopes join with "/".
-    try std.testing.expectEqualStrings("proj/weight", fx.bld.valueName(lin.w).?);
+    try std.testing.expect(fx.bld.hasParamNamed("proj/weight"));
     const weight = try model.initializerTensorByDebugName("proj/weight");
     var got: [4]f32 = undefined;
     try weight.read(&got);
@@ -610,9 +639,7 @@ test "api.nn: GLU gates one half of a projection with the other" {
     // in=1, out=4 -> halves of width 2. `[4, 1]`, one weight per output.
     const w = [_]f32{ 1.0, 2.0, 0.0, 100.0 };
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &[_]f32{1.0}));
-    const glu = try nn.GLU.bind(&fx.bld, .{
-        .proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 4, 1 }, &w) },
-    }, .{});
+    const glu: nn.GLU = .{ .proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 4, 1 }, &w) } };
     const Y = try glu.forward(&fx.bld, X);
 
     var got: [2]f32 = undefined;
@@ -629,11 +656,13 @@ test "api.nn: GatedMLP rejects gate and up projections of different widths" {
     defer fx.deinit(allocator);
 
     // The halves are multiplied elementwise, so unequal ffn widths cannot work.
-    try std.testing.expectError(error.InvalidArgument, nn.GatedMLP.bind(&fx.bld, .{
+    const mlp: nn.GatedMLP = .{
         .gate_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 3, 1 }, &[_]f32{ 1.0, 2.0, 3.0 }) },
         .up_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 1 }, &[_]f32{ 1.0, 2.0 }) },
         .down_proj = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &[_]f32{1.0}) },
-    }, .{}));
+    };
+    const X = try fx.bld.input(.f32, &[_]usize{ 1, 1 });
+    try std.testing.expectError(error.InvalidArgument, mlp.forward(&fx.bld, X));
 }
 
 // ----------------------------------------------------------- containers -----
@@ -644,24 +673,24 @@ test "api.nn: Sequential chains layers and Residual scales the branch" {
     defer fx.deinit(allocator);
 
     const eye = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 });
+    const eye2 = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 });
     const x_vals = [_]f32{ 1.0, -2.0 };
 
-    const Stack = nn.Sequential(struct {
-        fc1: nn.Linear,
-        act: nn.Activation,
-        fc2: nn.Linear,
-    });
-
-    const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 2 }, &x_vals));
-    const stack = Stack.init(.{
-        .fc1 = try nn.Linear.bind(&fx.bld, .{ .weight = eye }, .{ .name = "fc1" }),
-        .act = .{ .kind = .relu },
-        .fc2 = try nn.Linear.bind(&fx.bld, .{ .weight = eye }, .{ .name = "fc2" }),
-    });
+    const layers = .{
+        nn.Linear{ .weight = eye },
+        nn.Activation{ .kind = .relu },
+        nn.Linear{ .weight = eye2 },
+    };
+    const Stack = nn.Sequential(@TypeOf(layers));
 
     // x + 0.5 * relu(x), with identity projections.
-    const block = try nn.Residual(Stack).bind(&fx.bld, stack, 0.5);
+    const block: nn.Residual(Stack) = .{ .body = .{ .layers = layers }, .scale = 0.5, .name = "block" };
+    const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 2 }, &x_vals));
     const Y = try block.forward(&fx.bld, X);
+
+    // Children are named by position, under the residual's `body`.
+    try std.testing.expect(fx.bld.hasParamNamed("block/body/0/weight"));
+    try std.testing.expect(fx.bld.hasParamNamed("block/body/2/weight"));
 
     var got: [2]f32 = undefined;
     try runOnce(fx, Y, &got);
@@ -713,7 +742,7 @@ test "api.nn: identical scalars are bound once" {
 
 // ------------------------------------------------------------ depthwise -----
 
-test "api.nn: nn.depthwise derives groups and rejects a dense weight" {
+test "api.nn: Conv1D.depthwise derives groups and rejects a dense weight" {
     const allocator = std.testing.allocator;
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
@@ -721,11 +750,10 @@ test "api.nn: nn.depthwise derives groups and rejects a dense weight" {
     const channels: usize = 3;
     // [k=1, c_in/groups=1, c_out=3] scales each channel independently.
     const w = [_]f32{ 2.0, 3.0, 4.0 };
-    const dw = try nn.Conv1D.bind(&fx.bld, .{
-        .weight = try fx.ctx.fromF32(&[_]usize{ 1, 1, channels }, &w),
-    }, nn.depthwise(.{}));
+    const dense: nn.Conv1D = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 1, 1, channels }, &w) };
+    const dw = try dense.depthwise();
     // Derived from the weight, so "groups == channels" cannot be set wrong.
-    try std.testing.expectEqual(channels, dw.opts.groups);
+    try std.testing.expectEqual(channels, dw.groups);
 
     const x_vals = [_]f32{ 1.0, 1.0, 1.0 };
     const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 1, channels }, &x_vals));
@@ -736,62 +764,87 @@ test "api.nn: nn.depthwise derives groups and rejects a dense weight" {
     for (w, 0..) |wv, i| try std.testing.expectApproxEqAbs(wv, got[i], 1e-6);
 
     // c_in/groups != 1 is not depthwise.
-    try std.testing.expectError(error.InvalidArgument, nn.Conv1D.bind(&fx.bld, .{
-        .weight = try fx.ctx.fromF32(&[_]usize{ 1, 2, 2 }, &[_]f32{ 1, 2, 3, 4 }),
-    }, nn.depthwise(.{})));
+    const wide: nn.Conv1D = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 1, 2, 2 }, &[_]f32{ 1, 2, 3, 4 }) };
+    try std.testing.expectError(error.InvalidArgument, wide.depthwise());
 }
 
 // --------------------------------------------------------------- naming -----
 
-test "api.nn: parameter names are hierarchical and semantic" {
+test "api.nn: weights are named by the path of the layer that holds them" {
     const allocator = std.testing.allocator;
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
 
     const eye = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 });
-    const mlp = try nn.GatedMLP.bind(&fx.bld, .{
-        .gate_proj = .{ .weight = eye },
-        .up_proj = .{ .weight = eye },
-        .down_proj = .{ .weight = eye },
-    }, .{ .name = "mlp" });
-
-    try std.testing.expectEqualStrings("mlp/gate_proj/weight", fx.bld.valueName(mlp.gate.w).?);
-    try std.testing.expectEqualStrings("mlp/up_proj/weight", fx.bld.valueName(mlp.up.w).?);
-    try std.testing.expectEqualStrings("mlp/down_proj/weight", fx.bld.valueName(mlp.down.w).?);
-
-    // Unnamed layers auto-number per parent instead of colliding.
-    const a = try nn.Linear.bind(&fx.bld, .{ .weight = eye }, .{});
-    const b = try nn.Linear.bind(&fx.bld, .{ .weight = eye }, .{});
-    try std.testing.expectEqualStrings("Linear#0/weight", fx.bld.valueName(a.w).?);
-    try std.testing.expectEqualStrings("Linear#1/weight", fx.bld.valueName(b.w).?);
-
-    // A layer's ops land under the same path as its parameters.
+    const up = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 });
+    const down = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 });
     const X = try fx.bld.input(.f32, &[_]usize{ 1, 2 });
-    const Y = try a.forward(&fx.bld, X);
-    try std.testing.expectEqualStrings("Linear#0/matmul#1", fx.bld.valueName(Y).?);
+
+    // A composite names its children by field; nothing is numbered.
+    const mlp: nn.GatedMLP = .{
+        .gate_proj = .{ .weight = eye },
+        .up_proj = .{ .weight = up },
+        .down_proj = .{ .weight = down },
+        .name = "mlp",
+    };
+    _ = try mlp.forward(&fx.bld, X);
+    try std.testing.expect(fx.bld.hasParamNamed("mlp/gate_proj/weight"));
+    try std.testing.expect(fx.bld.hasParamNamed("mlp/up_proj/weight"));
+    try std.testing.expect(fx.bld.hasParamNamed("mlp/down_proj/weight"));
+
+    // A child given its own name keeps it.
+    const kept: nn.FeedForward = .{
+        .fc1 = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 3, 0, 0, 3 }), .name = "in" },
+        .fc2 = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 4, 0, 0, 4 }) },
+        .name = "ffn",
+    };
+    _ = try kept.forward(&fx.bld, X);
+    try std.testing.expect(fx.bld.hasParamNamed("ffn/in/weight"));
+    try std.testing.expect(fx.bld.hasParamNamed("ffn/fc2/weight"));
+
+    // An unnamed layer adds no path: its weight lands in the caller's scope, and its
+    // ops under the same path.
+    const s = try fx.bld.beginScope("block");
+    const bare: nn.Linear = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 2, 0, 0, 2 }) };
+    const Y = try bare.forward(&fx.bld, X);
+    fx.bld.endScope(s);
+    try std.testing.expect(fx.bld.hasParamNamed("block/weight"));
+    try std.testing.expect(std.mem.startsWith(u8, fx.bld.valueName(Y).?, "block/matmul#"));
 }
 
-test "api.nn: a literal, a shared Named, and a Params bind identically" {
-    // The three things a layer accepts as `params`. They differ only in who owns
-    // the storage, so they must produce the same parameter — otherwise the
-    // convenient spelling would be a subtly different one.
+test "api.nn: a layer called twice reads one weight" {
     const allocator = std.testing.allocator;
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
 
-    const eye = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1.0, 0.0, 0.0, 1.0 });
-    const shared = nn.Source(nn.Linear.Weights).from(.{ .weight = eye });
+    const fc: nn.Linear = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 2, 0, 0, 2 }), .name = "fc" };
+    const X = try fx.bld.param(try fx.ctx.fromF32(&[_]usize{ 1, 2 }, &[_]f32{ 1, -1 }));
+    const once = try fc.forward(&fx.bld, X);
+    const weights = fx.bld.weights.count();
+    const twice = try fc.forward(&fx.bld, once);
+    try std.testing.expectEqual(weights, fx.bld.weights.count());
 
-    // Literal: storage lives on `bind`'s frame, nothing to keep alive here.
-    const a = try nn.Linear.bind(&fx.bld, .{ .weight = eye }, .{ .name = "a" });
-    // A source built once and reused across layers.
-    const b = try nn.Linear.bind(&fx.bld, shared, .{ .name = "b" });
-    // An explicit `Params`, as a composite hands to its children.
-    const c = try nn.Linear.bind(&fx.bld, shared.at("c"), .{});
+    var got: [2]f32 = undefined;
+    try runOnce(fx, twice, &got);
+    try std.testing.expectEqualSlices(f32, &.{ 4, -4 }, &got);
+}
 
-    try std.testing.expectEqualStrings("a/weight", fx.bld.valueName(a.w).?);
-    try std.testing.expectEqualStrings("b/weight", fx.bld.valueName(b.w).?);
-    try std.testing.expectEqualStrings("c/weight", fx.bld.valueName(c.w).?);
+test "api.nn: two different weights under one name are refused, naming it" {
+    const allocator = std.testing.allocator;
+    const fx = try Fixture.init(allocator);
+    defer fx.deinit(allocator);
+
+    const X = try fx.bld.input(.f32, &[_]usize{ 1, 2 });
+    const a: nn.Linear = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1, 0, 0, 1 }) };
+    const b: nn.Linear = .{ .weight = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 2, 0, 0, 2 }) };
+
+    const diag = @import("../diagnostic.zig");
+    diag.current().clear();
+    _ = try a.forward(&fx.bld, X);
+    // Two unnamed layers in one scope both want `weight`: an error, not `weight#1`.
+    try std.testing.expectError(error.InvalidArgument, b.forward(&fx.bld, X));
+    try std.testing.expectEqualStrings("WeightNameTaken", diag.current().code);
+    try std.testing.expect(std.mem.indexOf(u8, diag.current().message(), "\"weight\"") != null);
 }
 
 // ------------------------------------------------------------ attention -----
@@ -810,42 +863,44 @@ test "api.nn: KVCache + Attention decode two steps against real history" {
     // cache_write_index and cache_visible_end; without one they stay zero and
     // nothing in the cache is ever visible.
     const Tokens = try fx.bld.name(try fx.bld.input(.i32, &[_]usize{ 1, 1 }), "tokens");
-    const emb = try nn.Embedding.bind(&fx.bld, .{
+    const emb: nn.Embedding = .{
         .weight = try fx.ctx.fromF32(&[_]usize{ 4, 1 }, &[_]f32{ 1.0, 2.0, 3.0, 4.0 }),
-    }, .{ .name = "embed" });
+        .name = "embed",
+    };
     const X = try emb.forward(&fx.bld, Tokens); // [1, 1, 1]
 
     const Positions = try fx.bld.name(try fx.bld.input(.i32, &[_]usize{ 1, 1 }), "positions");
     const WriteIdx = try fx.bld.name(try fx.bld.input(.i32, &[_]usize{1}), "cache_write_index");
     const VisibleEnd = try fx.bld.name(try fx.bld.input(.i32, &[_]usize{1}), "cache_visible_end");
 
-    var k_cache = try nn.KVCache.bind(&fx.bld, 1, 1, 1, .{
+    var k_cache = try nn.KVCache.init(&fx.bld, 1, 1, 1, .{
         .name = "k_cache",
         .dtype = .f32,
         .capacity = capacity,
     });
-    var v_cache = try nn.KVCache.bind(&fx.bld, 1, 1, 1, .{
+    var v_cache = try nn.KVCache.init(&fx.bld, 1, 1, 1, .{
         .name = "v_cache",
         .dtype = .f32,
         .capacity = capacity,
     });
 
     const eye = try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &[_]f32{1.0}); // [1,1] identity
-    const attn = try nn.Attention.bind(&fx.bld, .{
+    // One identity tensor, so all four projections read one weight.
+    const attn: nn.Attention = .{
         .q_proj = .{ .weight = eye },
         .k_proj = .{ .weight = eye },
         .v_proj = .{ .weight = eye },
         .o_proj = .{ .weight = eye },
-    }, .{
         .heads = 1,
         .kv_heads = 1,
         .head_dim = 1,
         .scale = 1.0,
-    }, .{ .name = "attn" });
+        .name = "attn",
+    };
 
     const proj = try attn.project(&fx.bld, X);
     // RoPE on a 1-wide head is a no-op numerically, but it exercises the plumbing.
-    const rope = nn.RoPE.init(.{ .base_frequency = 10000.0 });
+    const rope: nn.RoPE = .{ .base_frequency = 10000.0 };
     const q = try rope.forward(&fx.bld, proj.q, Positions);
 
     // This layer owns its cache, so `project` produced K/V for it to append.
@@ -867,13 +922,14 @@ test "api.nn: KVCache + Attention decode two steps against real history" {
         },
     });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     // Token t embeds to t+1, so tokens 1/2/3 feed values 2/3/4.
     const step = struct {
-        fn run(m: *api.Model, c: *api.Context, token: i32) !f32 {
+        fn run(m: *api.Session, c: *api.Context, token: i32) !f32 {
             const tok = try c.from(&[_]usize{ 1, 1 }, &[_]i32{token});
-            try m.bindInput("tokens", tok);
-            try m.run();
+            try m.run(&.{.{ .name = "tokens", .value = .{ .tensor = tok } }});
             var out: [1]f32 = undefined;
             try (try m.outputTensor("y")).read(&out);
             return out[0];
@@ -881,11 +937,11 @@ test "api.nn: KVCache + Attention decode two steps against real history" {
     };
 
     // Step 1: only position 0 is visible, so the average is x0 itself.
-    const y0 = try step.run(&model, &fx.ctx, 1);
+    const y0 = try step.run(&session, &fx.ctx, 1);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), y0, 1e-5);
 
     // Step 2: q=3 attends over k=[2,3], v=[2,3] with logits [q*2, q*3] = [6, 9].
-    const y1 = try step.run(&model, &fx.ctx, 2);
+    const y1 = try step.run(&session, &fx.ctx, 2);
     // Softmax over [6, 9] weighting values [2, 3]. That step 2 sees k/v from step 1
     // at all is the proof the cache carried across runs.
     const w0: f32 = @exp(@as(f32, 6.0) - 9.0);
@@ -893,7 +949,7 @@ test "api.nn: KVCache + Attention decode two steps against real history" {
     try std.testing.expectApproxEqAbs(expected, y1, 1e-4);
 
     // A third step must keep accumulating rather than overwrite slot 0.
-    const y2 = try step.run(&model, &fx.ctx, 3);
+    const y2 = try step.run(&session, &fx.ctx, 3);
     const e0: f32 = @exp(@as(f32, 4.0) * 2.0 - 16.0);
     const e1: f32 = @exp(@as(f32, 4.0) * 3.0 - 16.0);
     const want2: f32 = (e0 * 2.0 + e1 * 3.0 + 1.0 * 4.0) / (e0 + e1 + 1.0);
@@ -910,20 +966,26 @@ test "api.nn: a reader layer attends over a cache another layer wrote" {
 
     const eye = try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &[_]f32{1.0});
 
-    const writer = try nn.Attention.bind(&fx.bld, .{
+    const writer: nn.Attention = .{
         .q_proj = .{ .weight = eye },
         .k_proj = .{ .weight = eye },
         .v_proj = .{ .weight = eye },
         .o_proj = .{ .weight = eye },
-    }, .{ .heads = 1, .kv_heads = 1, .head_dim = 1, .scale = 1.0 }, .{ .name = "w" });
-
-    const reader = try nn.Attention.bind(&fx.bld, .{
+        .heads = 1,
+        .kv_heads = 1,
+        .head_dim = 1,
+        .scale = 1.0,
+        .name = "w",
+    };
+    const reader: nn.Attention = .{
         .q_proj = .{ .weight = eye },
         .o_proj = .{ .weight = eye },
-    }, .{ .heads = 1, .kv_heads = 1, .head_dim = 1, .scale = 1.0 }, .{ .name = "r" });
-
-    try std.testing.expect(writer.k_proj != null);
-    try std.testing.expect(reader.k_proj == null);
+        .heads = 1,
+        .kv_heads = 1,
+        .head_dim = 1,
+        .scale = 1.0,
+        .name = "r",
+    };
 
     const X = try fx.bld.input(.f32, &[_]usize{ 1, 1, 1 });
 
@@ -936,8 +998,8 @@ test "api.nn: a reader layer attends over a cache another layer wrote" {
 
     // Both attend over the *writer's* cache — `attend` takes the caches as
     // arguments, which is why sharing needed no new plumbing.
-    var k_cache = try nn.KVCache.bind(&fx.bld, 1, 1, 1, .{ .dtype = .f32, .capacity = 4 });
-    var v_cache = try nn.KVCache.bind(&fx.bld, 1, 1, 1, .{ .dtype = .f32, .capacity = 4 });
+    var k_cache = try nn.KVCache.init(&fx.bld, 1, 1, 1, .{ .dtype = .f32, .capacity = 4 });
+    var v_cache = try nn.KVCache.init(&fx.bld, 1, 1, 1, .{ .dtype = .f32, .capacity = 4 });
     const idx = try fx.bld.input(.i32, &[_]usize{1});
     const k_now = try k_cache.append(&fx.bld, wp.k.?, idx);
     const v_now = try v_cache.append(&fx.bld, wp.v.?, idx);
@@ -956,11 +1018,16 @@ test "api.nn: Attention rejects K without V" {
     const eye = try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &[_]f32{1.0});
     // A layer that projects K but not V cannot fill a cache; catching it here beats
     // a confusing shape failure later.
-    try std.testing.expectError(error.InvalidArgument, nn.Attention.bind(&fx.bld, .{
+    const attn: nn.Attention = .{
         .q_proj = .{ .weight = eye },
         .k_proj = .{ .weight = eye },
         .o_proj = .{ .weight = eye },
-    }, .{ .heads = 1, .kv_heads = 1, .head_dim = 1, .scale = 1.0 }, .{}));
+        .heads = 1,
+        .kv_heads = 1,
+        .head_dim = 1,
+        .scale = 1.0,
+    };
+    try std.testing.expectError(error.InvalidArgument, attn.project(&fx.bld, try fx.bld.input(.f32, &[_]usize{ 1, 1, 1 })));
 }
 
 test "api.nn: Attention rejects head counts that are not a GQA multiple" {
@@ -970,17 +1037,17 @@ test "api.nn: Attention rejects head counts that are not a GQA multiple" {
 
     const eye = try fx.ctx.fromF32(&[_]usize{ 1, 1 }, &[_]f32{1.0});
     // 3 query heads cannot be split across 2 KV heads.
-    try std.testing.expectError(error.InvalidArgument, nn.Attention.bind(&fx.bld, .{
+    const attn: nn.Attention = .{
         .q_proj = .{ .weight = eye },
         .k_proj = .{ .weight = eye },
         .v_proj = .{ .weight = eye },
         .o_proj = .{ .weight = eye },
-    }, .{
         .heads = 3,
         .kv_heads = 2,
         .head_dim = 1,
         .scale = 1.0,
-    }, .{}));
+    };
+    try std.testing.expectError(error.InvalidArgument, attn.project(&fx.bld, try fx.bld.input(.f32, &[_]usize{ 1, 1, 1 })));
 }
 
 test "api.nn: KVCache append casts to the cache dtype" {
@@ -988,7 +1055,7 @@ test "api.nn: KVCache append casts to the cache dtype" {
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
 
-    var cache = try nn.KVCache.bind(&fx.bld, 1, 1, 4, .{ .dtype = .f16, .capacity = 8 });
+    var cache = try nn.KVCache.init(&fx.bld, 1, 1, 4, .{ .dtype = .f16, .capacity = 8 });
 
     // `append` takes what `project` returns — `[batch, seq, kv_heads, head_dim]` —
     // and owns both halves of the difference from the store: it moves heads next to
@@ -1000,73 +1067,26 @@ test "api.nn: KVCache append casts to the cache dtype" {
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 8, 1, 4 }, fx.bld.knownShape(appended).?);
 
     // Cache layout passed in by mistake: `kv_heads` is not where it should be.
-    var swapped = try nn.KVCache.bind(&fx.bld, 1, 1, 4, .{ .dtype = .f16, .capacity = 8 });
+    var swapped = try nn.KVCache.init(&fx.bld, 1, 1, 4, .{ .dtype = .f16, .capacity = 8 });
     const wrong = try fx.bld.input(.f32, &[_]usize{ 1, 4, 1, 1 });
     try std.testing.expectError(error.ShapeMismatch, swapped.append(&fx.bld, wrong, idx));
 
     // Multi-head GQA uses the same projection-native layout.
-    var multi = try nn.KVCache.bind(&fx.bld, 1, 2, 4, .{ .dtype = .f16, .capacity = 8 });
+    var multi = try nn.KVCache.init(&fx.bld, 1, 2, 4, .{ .dtype = .f16, .capacity = 8 });
     const kv2 = try fx.bld.input(.f32, &[_]usize{ 1, 3, 2, 4 });
     const appended2 = try multi.append(&fx.bld, kv2, idx);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 1, 8, 2, 4 }, fx.bld.knownShape(appended2).?);
 
     // A capacity of zero has no valid interpretation.
-    try std.testing.expectError(error.InvalidArgument, nn.KVCache.bind(&fx.bld, 1, 1, 1, .{ .capacity = 0 }));
+    try std.testing.expectError(error.InvalidArgument, nn.KVCache.init(&fx.bld, 1, 1, 1, .{ .capacity = 0 }));
 }
 
-// ------------------------------------------------- params / round-trip ------
+// ------------------------------------------------------------ round-trip ---
 
-test "api.nn: forEachParam walks a module tree and reports its debug names" {
-    const allocator = std.testing.allocator;
-    const fx = try Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    const eye = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1, 0, 0, 1 });
-    const bias = try fx.ctx.fromF32(&[_]usize{2}, &[_]f32{ 0.0, 0.0 });
-
-    const Block = struct {
-        attn: nn.Linear,
-        norm: nn.RMSNorm,
-        ffn: nn.GatedMLP,
-
-        pub fn forward(self: @This(), bld: *api.Builder, x: TensorRef) api.Builder.Error!TensorRef {
-            return self.ffn.forward(bld, try self.norm.forward(bld, try self.attn.forward(bld, x)));
-        }
-    };
-
-    const block: Block = .{
-        .attn = try nn.Linear.bind(&fx.bld, .{ .weight = eye, .bias = bias }, .{ .name = "attn" }),
-        .norm = try nn.RMSNorm.bind(&fx.bld, .{ .weight = bias }, .{ .name = "norm" }),
-        .ffn = try nn.GatedMLP.bind(&fx.bld, .{
-            .gate_proj = .{ .weight = eye },
-            .up_proj = .{ .weight = eye },
-            .down_proj = .{ .weight = eye },
-        }, .{ .name = "ffn" }),
-    };
-
-    var names: [16][]const u8 = undefined;
-    const n = try nn.collectParamNames(Block, &block, &fx.bld, &names);
-
-    // Real weights only. The norm's zero beta is a Builder-synthesized constant,
-    // not model state, so it is not reported — and being shared, it would otherwise
-    // show up once per layer pointing at it.
-    const want = [_][]const u8{
-        "attn/weight",
-        "attn/bias",
-        "norm/weight",
-        "ffn/gate_proj/weight",
-        "ffn/up_proj/weight",
-        "ffn/down_proj/weight",
-    };
-    try std.testing.expectEqual(want.len, n);
-    for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, names[i]);
-}
-
-test "api.nn: export then load rebuilds the same model from its parameter names" {
-    // The whole naming story end to end: layers write hierarchical names, the
-    // package keeps them, and a `Package` source reads them back by the same path —
-    // so a model can be rebuilt in a fresh context without a lookup table, and with
-    // the very same `bind` calls.
+test "api.nn: export then load rebuilds the same model from its weight names" {
+    // Layers write their paths, the package keeps them, and a rebuilt model reads
+    // each weight back by the same path: the same layer literals, given loaded
+    // tensors instead of authored ones.
     const allocator = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -1076,37 +1096,36 @@ test "api.nn: export then load rebuilds the same model from its parameter names"
 
     const x_vals = [_]f32{ 0.5, -1.5, 2.0, 0.25 };
 
-    // --- author + export ---
     var want: [4]f32 = undefined;
     {
         const fx = try Fixture.init(allocator);
         defer fx.deinit(allocator);
 
-        const w1 = try fx.ctx.fromF32(&[_]usize{ 4, 4 }, &[_]f32{
-            1.0, 0.5,  -1.0, 0.25,
-            0.0, 2.0,  0.5,  -1.0,
-            0.5, -0.5, 1.0,  0.0,
-            2.0, 1.0,  0.0,  0.5,
-        });
-        const b1 = try fx.ctx.fromF32(&[_]usize{4}, &[_]f32{ 0.1, -0.2, 0.3, 0.0 });
-        const g = try fx.ctx.fromF32(&[_]usize{4}, &[_]f32{ 1.5, 1.0, 0.5, 2.0 });
+        const fc: nn.Linear = .{
+            .weight = try fx.ctx.fromF32(&[_]usize{ 4, 4 }, &[_]f32{
+                1.0, 0.5,  -1.0, 0.25,
+                0.0, 2.0,  0.5,  -1.0,
+                0.5, -0.5, 1.0,  0.0,
+                2.0, 1.0,  0.0,  0.5,
+            }),
+            .bias = try fx.ctx.fromF32(&[_]usize{4}, &[_]f32{ 0.1, -0.2, 0.3, 0.0 }),
+            .name = "fc",
+        };
+        const norm: nn.RMSNorm = .{ .weight = try fx.ctx.fromF32(&[_]usize{4}, &[_]f32{ 1.5, 1.0, 0.5, 2.0 }), .name = "norm" };
 
         const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 4 }), "x");
-        const fc = try nn.Linear.bind(&fx.bld, .{ .weight = w1, .bias = b1 }, .{ .name = "fc" });
-        const norm = try nn.RMSNorm.bind(&fx.bld, .{ .weight = g }, .{ .name = "norm" });
         const Y = try fx.bld.name(try norm.forward(&fx.bld, try fc.forward(&fx.bld, X)), "y");
-
         try fx.ctx.exportModel(file, &fx.bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
 
-        // Reference output from the authored graph.
         var model = try fx.ctx.compile(&fx.bld, &[_]TensorRef{Y}, .{});
         defer model.deinit();
-        try model.bindInput("x", try fx.ctx.fromF32(&[_]usize{ 1, 4 }, &x_vals));
-        try model.run();
-        try (try model.outputTensor("y")).read(&want);
+        var session = try model.createSession();
+        defer session.deinit();
+        const given = try fx.ctx.fromF32(&[_]usize{ 1, 4 }, &x_vals);
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = given } }});
+        try (try session.outputTensor("y")).read(&want);
     }
 
-    // --- load the weights back and rebuild the same architecture ---
     {
         const fx = try Fixture.init(allocator);
         defer fx.deinit(allocator);
@@ -1114,168 +1133,30 @@ test "api.nn: export then load rebuilds the same model from its parameter names"
         var weights = try fx.ctx.loadWeights(file, .{});
         defer weights.deinit();
 
-        const pkg = nn.Package.init(&weights);
+        const fc: nn.Linear = .{
+            .weight = try weights.initializerTensorByDebugName("fc/weight"),
+            .bias = try weights.initializerTensorByDebugName("fc/bias"),
+            .name = "fc",
+        };
+        const norm: nn.RMSNorm = .{ .weight = try weights.initializerTensorByDebugName("norm/weight"), .name = "norm" };
 
         const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 4 }), "x");
-        // Identical calls to the authoring pass; only the source differs.
-        const fc = try nn.Linear.bind(&fx.bld, pkg.at("fc"), .{});
-        const norm = try nn.RMSNorm.bind(&fx.bld, pkg.at("norm"), .{});
         const Y = try fx.bld.name(try norm.forward(&fx.bld, try fc.forward(&fx.bld, X)), "y");
-
-        // Nothing in the package is unaccounted for by the rebuilt architecture.
-        try pkg.expectAllLoaded(&fx.bld);
 
         var model = try fx.ctx.compile(&fx.bld, &[_]TensorRef{Y}, .{});
         defer model.deinit();
-        try model.bindInput("x", try fx.ctx.fromF32(&[_]usize{ 1, 4 }, &x_vals));
-        try model.run();
+        var session = try model.createSession();
+        defer session.deinit();
+        const given = try fx.ctx.fromF32(&[_]usize{ 1, 4 }, &x_vals);
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = given } }});
 
         var got: [4]f32 = undefined;
-        try (try model.outputTensor("y")).read(&got);
+        try (try session.outputTensor("y")).read(&got);
         for (want, 0..) |w, i| try std.testing.expectApproxEqAbs(w, got[i], 1e-6);
     }
 }
 
-test "api.nn: a Package reports weights no layer claimed" {
-    // The failure this exists to catch: a renamed or forgotten layer leaves package
-    // weights unread, and the model still builds and runs — quietly wrong.
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "nn_unclaimed.aion", .{ .read = true, .truncate = true });
-    defer file.close(std.testing.io);
-
-    {
-        const fx = try Fixture.init(allocator);
-        defer fx.deinit(allocator);
-
-        const w = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1, 0, 0, 1 });
-        const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 2 }), "x");
-        const a = try nn.Linear.bind(&fx.bld, .{ .weight = w }, .{ .name = "fc1" });
-        const b = try nn.Linear.bind(&fx.bld, .{ .weight = w }, .{ .name = "fc2" });
-        const Y = try b.forward(&fx.bld, try a.forward(&fx.bld, X));
-        try fx.ctx.exportModel(file, &fx.bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
-    }
-
-    const fx = try Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    var weights = try fx.ctx.loadWeights(file, .{});
-    defer weights.deinit();
-
-    const pkg = nn.Package.init(&weights);
-
-    // Rebuild only the first layer, as if the second were renamed.
-    _ = try nn.Linear.bind(&fx.bld, pkg.at("fc1"), .{});
-    try std.testing.expectEqualStrings("fc2/weight", pkg.firstUnaccounted(&fx.bld).?);
-    try std.testing.expectError(error.InvalidArgument, pkg.expectAllLoaded(&fx.bld));
-
-    // Claiming it clears the report.
-    _ = try nn.Linear.bind(&fx.bld, pkg.at("fc2"), .{});
-    try std.testing.expect(pkg.firstUnaccounted(&fx.bld) == null);
-    try pkg.expectAllLoaded(&fx.bld);
-}
-
-test "api.nn: a missing required parameter fails loudly" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "nn_missing.aion", .{ .read = true, .truncate = true });
-    defer file.close(std.testing.io);
-
-    {
-        const fx = try Fixture.init(allocator);
-        defer fx.deinit(allocator);
-        const w = try fx.ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 1, 0, 0, 1 });
-        const X = try fx.bld.name(try fx.bld.input(.f32, &[_]usize{ 1, 2 }), "x");
-        const a = try nn.Linear.bind(&fx.bld, .{ .weight = w }, .{ .name = "fc1" });
-        const Y = try a.forward(&fx.bld, X);
-        try fx.ctx.exportModel(file, &fx.bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
-    }
-
-    const fx = try Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    var weights = try fx.ctx.loadWeights(file, .{});
-    defer weights.deinit();
-
-    const pkg = nn.Package.init(&weights);
-
-    // A required weight under the wrong name is an error, not a silent zero.
-    try std.testing.expectError(error.InvalidArgument, nn.Linear.bind(&fx.bld, pkg.at("typo"), .{}));
-}
-
-// -------------------------------------------------------- initializers ------
-
-test "api.nn: causal and chunked masks have the documented shape" {
-    const allocator = std.testing.allocator;
-    const fx = try Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    const seq: usize = 4;
-
-    {
-        const m = try nn.causalMask(&fx.ctx, allocator, seq);
-        var vals: [seq * seq]f32 = undefined;
-        try m.read(&vals);
-        for (0..seq) |i| for (0..seq) |j| {
-            const v = vals[i * seq + j];
-            if (j <= i) {
-                try std.testing.expectEqual(@as(f32, 0.0), v);
-            } else {
-                try std.testing.expect(v < -1e8);
-            }
-        };
-    }
-
-    {
-        // left=0, right=1 -> chunks of 2, each frame sees its whole chunk only.
-        const m = try nn.chunkedLimitedMask(&fx.ctx, allocator, seq, 0, 1);
-        var vals: [seq * seq]f32 = undefined;
-        try m.read(&vals);
-        for (0..seq) |i| for (0..seq) |j| {
-            const chunk_start: usize = (i / 2) * 2;
-            const allowed: bool = (j >= chunk_start and j < chunk_start + 2);
-            const v = vals[i * seq + j];
-            if (allowed) {
-                try std.testing.expectEqual(@as(f32, 0.0), v);
-            } else {
-                try std.testing.expect(v < -1e8);
-            }
-        };
-    }
-}
-
-test "api.nn: sinusoidal relative-position table is centered and normalized" {
-    const allocator = std.testing.allocator;
-    const fx = try Fixture.init(allocator);
-    defer fx.deinit(allocator);
-
-    const length: usize = 3;
-    const d_model: usize = 4;
-    const t = try nn.sinusoidalRelPos(&fx.ctx, allocator, length, d_model);
-
-    const rows: usize = 2 * length - 1;
-    try std.testing.expectEqualSlices(usize, &[_]usize{ rows, d_model }, t.getShape());
-
-    var vals: [(2 * length - 1) * d_model]f32 = undefined;
-    try t.read(&vals);
-
-    // The middle row is relative offset 0: sin(0)=0, cos(0)=1.
-    const mid: usize = length - 1;
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), vals[mid * d_model + 0], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), vals[mid * d_model + 1], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), vals[mid * d_model + 2], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), vals[mid * d_model + 3], 1e-6);
-
-    // Row 0 is the most positive offset, the last row its negation (sin is odd).
-    try std.testing.expectApproxEqAbs(vals[0], -vals[(rows - 1) * d_model], 1e-6);
-
-    // An odd feature width has no sin/cos pairing.
-    try std.testing.expectError(error.InvalidArgument, nn.sinusoidalRelPos(&fx.ctx, allocator, 2, 3));
-}
+// --------------------------------------------------------------- pooling ----
 
 test "api.nn: MaxPool2D includes the partial final window in ceil mode" {
     const allocator = std.testing.allocator;
@@ -1283,7 +1164,7 @@ test "api.nn: MaxPool2D includes the partial final window in ceil mode" {
     defer fx.deinit(allocator);
     const values = [_]f32{ -1, -2, -3, -4, -5, -6, -7, -8, -9 };
     const x = try fx.bld.param(try fx.ctx.fromF32(&.{ 1, 3, 3, 1 }, &values));
-    const pool = nn.MaxPool2D{ .opts = .{ .kernel_h = 2, .kernel_w = 2, .stride_h = 2, .stride_w = 2, .ceil_mode = true } };
+    const pool: nn.MaxPool2D = .{ .kernel_h = 2, .kernel_w = 2, .ceil_mode = true };
     const y = try pool.forward(&fx.bld, x);
     var got: [4]f32 = undefined;
     try runOnce(fx, y, &got);
@@ -1296,7 +1177,7 @@ test "api.nn: pooling format roundtrip and strict u16 node headers" {
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
     const x = try fx.bld.name(try fx.bld.input(.f32, &.{ 1, 5, 7, 2 }), "x");
-    const pool = nn.MaxPool2D{ .opts = .{ .kernel_h = 2, .kernel_w = 3, .stride_h = 2, .stride_w = 2, .dilation_h = 2, .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .ceil_mode = true } };
+    const pool: nn.MaxPool2D = .{ .kernel_h = 2, .kernel_w = 3, .stride_h = 2, .stride_w = 2, .dilation_h = 2, .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .ceil_mode = true };
     const y = try pool.forward(&fx.bld, x);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1307,7 +1188,18 @@ test "api.nn: pooling format roundtrip and strict u16 node headers" {
     defer allocator.free(bytes);
     var parsed = try package.parse(allocator, bytes);
     defer parsed.deinit();
-    try std.testing.expectEqualDeep(pool.opts, parsed.nodes[0].op.MaxPool2D);
+    try std.testing.expectEqualDeep(@import("../graph/window.zig").Pool2D{
+        .kernel_h = 2,
+        .kernel_w = 3,
+        .stride_h = 2,
+        .stride_w = 2,
+        .dilation_h = 2,
+        .pad_top = 1,
+        .pad_bottom = 1,
+        .pad_left = 1,
+        .pad_right = 1,
+        .ceil_mode = true,
+    }, parsed.nodes[0].op.MaxPool2D);
     try std.testing.expectEqual(@as(u32, 16), std.mem.readInt(u32, bytes[4..8], .little));
     for ([_]u32{ 15, 17 }) |version| {
         std.mem.writeInt(u32, bytes[4..8], version, .little);

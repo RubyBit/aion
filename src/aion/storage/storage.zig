@@ -11,7 +11,7 @@ const small_vec = @import("../small_vec.zig");
 const dm = @import("../runtime/device_memory.zig");
 
 const SmallVec = small_vec.SmallVec;
-const INLINE_RANK: usize = 8;
+pub const INLINE_RANK: usize = 8;
 
 pub const DType = types.DType;
 
@@ -90,6 +90,11 @@ pub const SharedBytes = struct {
 
     pub fn retain(self: *SharedBytes) void {
         _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    /// Whether the caller's reference is the only one: nothing else can see a write.
+    pub fn soleHolder(self: *const SharedBytes) bool {
+        return self.refs.load(.acquire) == 1;
     }
 
     pub fn release(self: *SharedBytes) void {
@@ -292,6 +297,19 @@ pub const Tensor = struct {
         shared.retain();
     }
 
+    /// Make `bytes` of `shared` this tensor's bytes, in place of whatever it held:
+    /// geometry unchanged, zero copy. Same contract as `initShared`.
+    pub fn viewShared(self: *Self, bytes: []const u8, shared: *SharedBytes) StorageError!void {
+        if (self.backing_owner != null) return StorageError.InvalidArgument;
+        if (bytes.len != try self.byteLen() or !std.mem.isAligned(@intFromPtr(bytes.ptr), sharedAlignment(self.dtype))) return StorageError.InvalidArgument;
+        shared.retain();
+        self.releaseData();
+        self.data = @constCast(bytes);
+        self.owns_data = false;
+        self.shared = shared;
+        self.backing_bytes = bytes.len;
+    }
+
     /// The owned host allocation, at the alignment it was allocated with.
     fn ownedBytes(self: *const Self) []align(64) u8 {
         std.debug.assert(self.owns_data);
@@ -460,7 +478,7 @@ pub const Tensor = struct {
 
     /// The host bytes, as `data` names them: the whole packed layout.
     fn hostBytes(self: *const Self, need: usize) StorageError![]u8 {
-        if (self.onDevice()) return StorageError.InvalidArgument; // host bytes freed; migrate with .to(.cpu) first
+        if (self.onDevice()) return StorageError.InvalidArgument; // bytes live on the device; read them back first
         if (self.data.len < need) return StorageError.InvalidArgument;
         return self.data[0..need];
     }

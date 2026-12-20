@@ -102,12 +102,12 @@ pub fn nowNs() u64 {
 pub fn timeBackend(be: Backend, prog: *const aion.program.Program, store: aion.tensor_store.TensorStore, iters: usize) !u64 {
     // One persistent session across warmup + timed loop, so GPU residency stays
     // warm (weights upload once) instead of rebuilding per call.
-    var session = try be.createSession(store);
+    var session = try be.createSession();
     defer session.deinit();
-    try session.execute(prog); // warmup (uploads weights / builds residency)
+    try session.execute(prog, store); // warmup (uploads weights / builds residency)
     const start = nowNs();
     var i: usize = 0;
-    while (i < iters) : (i += 1) try session.execute(prog);
+    while (i < iters) : (i += 1) try session.execute(prog, store);
     return nowNs() - start;
 }
 

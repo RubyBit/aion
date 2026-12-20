@@ -144,7 +144,7 @@ pub fn collect(
     errdefer allocator.free(input_values);
     const output_values = try valueIds(allocator, outs);
     errdefer allocator.free(output_values);
-    const debug_names = try collect_mod.collectDebugNames(allocator, builder);
+    const debug_names = try collect_mod.collectDebugNames(allocator, builder, outputs);
     errdefer collect_mod.freeDebugNames(allocator, debug_names);
     const nodes = try collect_mod.collectNodes(allocator, graph);
     errdefer collect_mod.freeNodes(allocator, nodes);

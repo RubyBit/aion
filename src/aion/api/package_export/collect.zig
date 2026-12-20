@@ -41,12 +41,26 @@ pub fn collectOutputs(allocator: std.mem.Allocator, outputs: []const types_mod.N
     return out.toOwnedSlice(allocator);
 }
 
-pub fn collectDebugNames(allocator: std.mem.Allocator, builder: *const types_mod.Builder) ![]package_file.DebugName {
+/// Every named value's name, in value order. An output's value is named after the
+/// output (the last, if it is several), so a package reads the same whether its
+/// outputs were named on the builder (the C API) or only when exported.
+pub fn collectDebugNames(
+    allocator: std.mem.Allocator,
+    builder: *const types_mod.Builder,
+    outputs: []const types_mod.NamedTensorRef,
+) ![]package_file.DebugName {
     var out: std.ArrayList(package_file.DebugName) = .empty;
-    errdefer out.deinit(allocator);
+    errdefer {
+        for (out.items) |entry| allocator.free(entry.name);
+        out.deinit(allocator);
+    }
     for (builder.graph.values.items, 0..) |value, idx| {
-        if (value.name) |name| {
-            try out.append(allocator, .{ .value = @intCast(idx), .name = try allocator.dupe(u8, name) });
+        var name: ?[]const u8 = value.name;
+        for (outputs) |o| {
+            if (o.tensor.value == idx) name = o.name;
+        }
+        if (name) |n| {
+            try out.append(allocator, .{ .value = @intCast(idx), .name = try allocator.dupe(u8, n) });
         }
     }
     return out.toOwnedSlice(allocator);

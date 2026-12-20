@@ -33,33 +33,44 @@ A `.aion` file carries graph, weights and metadata, so this is the whole setup:
 import aion, numpy as np
 
 model = aion.load_model("model.aion")              # device="gpu" to run on GPU
-out = model.run_numpy({"x": np.zeros((1, 4), "f4")})["y"]
+session = model.session()
+out = session.run({"x": np.zeros((1, 4), "f4")})["y"]
 ```
 
-In hot loops, bind tensors once (`model.bind_input(name, t)` + `model.run()`)
-instead of creating temporaries per step. KV caches and streaming state are
-managed by the runtime from the model's input roles — you don't thread them
-through Python (`load_model(..., cache_capacity=, growable=)` tunes it).
+A `Model` holds the weights and compiled programs; a `Session` is one sequence
+run against it, with its own KV caches / streaming state and position. Open a
+session per concurrent request: they share the model's weights, so a second one
+costs its state, not another copy of the model.
+
+`session.run({name: array})` reads NumPy arrays (or any `__dlpack__` exporter)
+in place when they already are what the input stores, so a hot loop can rewrite
+one array and pass it each step. KV caches and streaming state are carried by
+the session from the model's input roles — you don't thread them through
+Python (`load_model(..., cache_capacity=, growable=)` tunes it).
+`session.set_state(name, value)` sets where a state starts (a stream's first
+carry, a cache restored); `session.reset_state()` starts a new sequence.
 
 ## Build a model
 
-Two handles, and they don't mix. `aion.Tensor` is **data**: what you write inputs
-into, read outputs from, and hand a layer as a weight. `aion.TensorRef` is a
-**value in a graph**: what ops and `aion.nn` layers take and return.
+A graph is built from `aion.TensorRef`s: values that ops and `aion.nn` layers
+take and return. Data stays your own arrays: weights go in through
+`b.param(array, "name")` or a layer (`nn.Linear(w)`), read where they live
+rather than copied, and a run's outputs come back as NumPy (or `aion.Tensor`,
+which exports `__dlpack__`).
 
 ```python
 import aion, numpy as np
 from aion import nn
 
 ctx = aion.Context()
-w = aion.tensor(np.random.randn(3, 4).astype("f4"))   # data, [out, in]
+w = np.random.randn(3, 4).astype("f4")                 # [out, in]
 
 with aion.Builder(ctx) as b:
     x = b.input((1, 4)).rename("x")                   # TensorRef
     y = nn.Linear(w)(x).relu().rename("y")
     model = b.compile([y])
 
-out = model.run_numpy({"x": np.ones((1, 4), "f4")})["y"]
+out = model.session().run({"x": np.ones((1, 4), "f4")})["y"]
 ```
 
 For a reusable module, `aion.compile(MyModule(), aion.spec((None, 4)))` traces
@@ -75,12 +86,11 @@ cone while you keep building.
 
 ```python
 ctx = aion.Context.gpu()                                  # first discrete adapter
-model = aion.LoadedModel.load(ctx, "model.aion", device="gpu")
+model = aion.Model.load(ctx, "model.aion", device="gpu")
 ```
 
-Keep feeding CPU input tensors: the model migrates them on `run()` and flushes
-outputs back for reading. A standalone `tensor.to("gpu")` is a *move* — the host
-copy is freed, so `to("cpu")` before reading it. `device="gpu:1"` (or
+Inputs and outputs are host memory: the model uploads its inputs for each run
+and outputs are read back when you fetch them. `device="gpu:1"` (or
 `adapter_index=`) picks a physical adapter, `power="low"`/`"high"` picks
 integrated/discrete, and `Context(gpus=[...])` registers several.
 
@@ -116,5 +126,9 @@ Build knobs: `AION_PY_OPTIMIZE` (default `ReleaseFast`), `AION_PY_CPU`
 `pyproject.toml`). Building from source needs Zig on `PATH` plus a C toolchain.
 
 Notes: prefer `with` for deterministic cleanup (`Context.close()` closes live
-tensors/models first); `AION_DEFAULT_THREAD_COUNT` sets the default context's
+tensors/models/sessions first); `AION_DEFAULT_THREAD_COUNT` sets the default context's
 thread count, and `aion.reset_default_context()` re-reads it.
+Sessions of one model may run on different threads at once (calls release the
+GIL); a session itself is one thread's at a time. `Context(thread_count, lanes=N)`
+splits the CPU threads so N runs execute side by side, for serving several
+requests; the default, one lane, gives each run every thread.

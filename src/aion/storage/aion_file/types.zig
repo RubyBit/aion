@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const graph_mod = @import("../../graph/graph.zig");
+const diagnostic = @import("../../diagnostic.zig");
 const backend_types = @import("../../backend/types.zig");
 
 pub const DType = backend_types.DType;
@@ -448,15 +449,26 @@ fn validateIoAliases(pkg: *const Package) PackageError!void {
         const input_value = pkg.values[input_value_idx];
         const output_value = pkg.values[output_value_idx];
 
-        // `io_aliases` are a performance hint (copy output back into an input slot).
-        // They must always be compatible (same dtype + rank).
-        if (input_value.dtype != output_value.dtype) return PackageError.InvalidFormat;
-        if (input_value.rank != output_value.rank) return PackageError.InvalidFormat;
+        // A state output is written back into its input, so the two must agree.
+        const in_name = pkg.inputs[input_idx].name;
+        const out_name = pkg.outputs[output_idx].name;
+        if (input_value.dtype != output_value.dtype or input_value.rank != output_value.rank) {
+            return refuse("StateMismatch", "state output \"{s}\" is {s} of rank {d}, but its input \"{s}\" is {s} of rank {d}", .{
+                out_name, @tagName(output_value.dtype), output_value.rank, in_name, @tagName(input_value.dtype), input_value.rank,
+            });
+        }
 
-        if (used_inputs[input_idx] or used_outputs[output_idx]) return PackageError.InvalidFormat;
+        if (used_inputs[input_idx]) return refuse("StateRepeated", "input \"{s}\" takes two state outputs", .{in_name});
+        if (used_outputs[output_idx]) return refuse("StateRepeated", "output \"{s}\" is written back into two inputs", .{out_name});
         used_inputs[input_idx] = true;
         used_outputs[output_idx] = true;
     }
+}
+
+/// Refuse a package that breaks a rule its author can break, saying which.
+fn refuse(code: []const u8, comptime fmt: []const u8, args: anytype) PackageError {
+    diagnostic.current().recordPackage(code, fmt, args);
+    return PackageError.InvalidFormat;
 }
 
 fn validateInputRoles(pkg: *const Package) PackageError!void {
@@ -476,30 +488,38 @@ fn validateInputRoles(pkg: *const Package) PackageError!void {
     for (pkg.input_roles) |role| {
         const input_idx: usize = role.input;
         if (input_idx >= pkg.inputs.len) return PackageError.InvalidFormat;
-        if (role_seen[input_idx]) return PackageError.InvalidFormat;
-        role_seen[input_idx] = true;
         if ((role.flags & ~InputRoleFlags.all) != 0) return PackageError.InvalidFormat;
 
         const value_idx: usize = pkg.inputs[input_idx].value;
         if (value_idx >= pkg.values.len) return PackageError.InvalidFormat;
         const value = pkg.values[value_idx];
+        const name = pkg.inputs[input_idx].name;
+        const kind = @tagName(role.kind);
+        if (role_seen[input_idx]) return refuse("RoleRepeated", "input \"{s}\" has two roles", .{name});
+        role_seen[input_idx] = true;
 
         switch (role.kind) {
             .sequence_cache, .state => {
-                if (!aliased[input_idx]) return PackageError.InvalidFormat;
+                if (!aliased[input_idx]) {
+                    return refuse("RoleNeedsState", "input \"{s}\" has the role {s}, which needs a state output written back into it", .{ name, kind });
+                }
                 if (role.kind == .sequence_cache) {
-                    if (role.axis == input_role_no_axis or role.axis >= value.rank) return PackageError.InvalidFormat;
+                    if (role.axis == input_role_no_axis or role.axis >= value.rank) {
+                        return refuse("RoleAxis", "input \"{s}\" has the role {s} along axis {d}, but has rank {d}", .{ name, kind, role.axis, value.rank });
+                    }
                     if (role.capacity_symbol != invalid_index) {
                         if (role.capacity_symbol >= pkg.dim_symbols.len) return PackageError.InvalidFormat;
-                        if (value.shape_terms[role.axis] != .expr) return PackageError.InvalidFormat;
+                        if (value.shape_terms[role.axis] != .expr) {
+                            return refuse("CacheCapacityFixed", "input \"{s}\" sizes its cache by a dim symbol, but axis {d} is not dynamic", .{ name, role.axis });
+                        }
                     }
                     if (role.retained_history_tokens != 0 and role.capacity_symbol == invalid_index) {
-                        return PackageError.InvalidFormat;
+                        return refuse("CacheRetainedFixed", "input \"{s}\" keeps only recent history, which needs a capacity dim symbol", .{name});
                     }
                     if (role.retained_history_tokens != 0 and
                         (role.flags & InputRoleFlags.allow_growable) != 0)
                     {
-                        return PackageError.InvalidFormat;
+                        return refuse("CacheRetainedGrowable", "input \"{s}\" keeps only recent history, so it cannot also grow", .{name});
                     }
                 }
             },
@@ -511,14 +531,19 @@ fn validateInputRoles(pkg: *const Package) PackageError!void {
                     .tokens => 3,
                     else => unreachable,
                 };
-                if (singleton_seen[slot]) return PackageError.InvalidFormat;
+                if (singleton_seen[slot]) return refuse("RoleRepeated", "two inputs have the role {s}; \"{s}\" is the second", .{ kind, name });
                 singleton_seen[slot] = true;
-                if (value.dtype != .i32) return PackageError.InvalidFormat;
-                if (role.kind == .positions or role.kind == .tokens) {
-                    if (role.axis == input_role_no_axis or role.axis >= value.rank) return PackageError.InvalidFormat;
+                if (value.dtype != .i32) {
+                    return refuse("RoleDType", "input \"{s}\" has the role {s}, which takes i32, not {s}", .{ name, kind, @tagName(value.dtype) });
                 }
-                if (role.capacity_symbol != invalid_index) return PackageError.InvalidFormat;
-                if (role.retained_history_tokens != 0) return PackageError.InvalidFormat;
+                if (role.kind == .positions or role.kind == .tokens) {
+                    if (role.axis == input_role_no_axis or role.axis >= value.rank) {
+                        return refuse("RoleAxis", "input \"{s}\" has the role {s} along axis {d}, but has rank {d}", .{ name, kind, role.axis, value.rank });
+                    }
+                }
+                if (role.capacity_symbol != invalid_index or role.retained_history_tokens != 0) {
+                    return refuse("RoleCacheSetting", "input \"{s}\" has the role {s}, which takes no cache capacity or history", .{ name, kind });
+                }
             },
         }
     }

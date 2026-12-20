@@ -8,6 +8,7 @@ const types = @import("../backend/types.zig");
 const api_tensor = @import("tensor.zig");
 const api_context = @import("context.zig");
 const WeightSource = api_context.WeightSource;
+const diagnostic = @import("../diagnostic.zig");
 
 pub const Context = api_context.Context;
 pub const ValueId = graph_mod.ValueId;
@@ -57,9 +58,6 @@ pub const Builder = struct {
     scope_counters: std.ArrayList(usize) = .empty,
     // Op counter used while no scope is open.
     root_counter: usize = 0,
-    // `beginAutoScope` disambiguation counts, keyed by "<parent path>\x00<base>"
-    // so sibling `Linear`s number independently under each parent.
-    auto_scope_counts: std.StringHashMapUnmanaged(usize) = .{},
 
     // Symbolic (variable) input dimensions declared via `symbolicDim`.
     dim_symbols: std.ArrayList(DimSymbol) = .empty,
@@ -68,6 +66,12 @@ pub const Builder = struct {
     // model weight from a constant the Builder had to invent, structurally rather
     // than by inspecting names.
     params: std.AutoHashMapUnmanaged(ValueId, ParamKind) = .{},
+    // Every tensor bound as a weight, and what it was bound as: one tensor is one
+    // weight whatever names it is bound under. Tensor ids are never reused, so a key
+    // stays this weight's after its tensor is gone.
+    weights: std.AutoHashMapUnmanaged(WeightKey, ValueId) = .{},
+    // Every weight's name: one name is one weight.
+    weight_names: std.StringHashMapUnmanaged(void) = .{},
 
     // Weights the builder quantizes itself (see `ParamOptions.quantize`), keyed by
     // the input they occupy: pending until an op reading them fixes their axis.
@@ -136,6 +140,17 @@ pub const Builder = struct {
         };
     };
 
+    /// A weight's identity: the tensor it is read from, and what it is stored as.
+    const WeightKey = struct {
+        store: usize,
+        id: usize,
+        stored: types.DType,
+
+        fn of(t: api_tensor.Tensor, stored: types.DType) WeightKey {
+            return .{ .store = @intFromPtr(t.store), .id = t.id, .stored = stored };
+        }
+    };
+
     /// Hands a view back to whoever owns its memory.
     pub const Release = struct {
         ctx: *anyopaque,
@@ -172,7 +187,6 @@ pub const Builder = struct {
             .scope_path = .empty,
             .scope_counters = .empty,
             .root_counter = 0,
-            .auto_scope_counts = .{},
             .dim_symbols = .empty,
             .symbol_names = .empty,
         };
@@ -189,13 +203,14 @@ pub const Builder = struct {
             .pending => |pending| pending.done(),
             .bound => {},
         };
+        self.weights.deinit(self.allocator);
+        self.weight_names.deinit(self.allocator);
         self.quantized.deinit(self.allocator);
         self.quantized_transposes.deinit(self.allocator);
         self.params.deinit(self.allocator);
         self.zero_vecs.deinit(self.allocator);
         self.one_vecs.deinit(self.allocator);
         self.scalars.deinit(self.allocator);
-        self.auto_scope_counts.deinit(self.allocator);
         self.scope_path.deinit(self.allocator);
         self.scope_counters.deinit(self.allocator);
         self.dim_symbols.deinit(self.allocator);
@@ -344,25 +359,6 @@ pub const Builder = struct {
         return self.pushScope(name_copy);
     }
 
-    /// Open a scope named `{base_name}#{n}`, where `n` counts prior sibling
-    /// scopes with the same base under the *same parent* — so two `Linear`s in
-    /// one block are `Linear#0`/`Linear#1`, and a `Linear` in the next block
-    /// restarts at `Linear#0`.
-    pub fn beginAutoScope(self: *Self, base_name: []const u8) Error!Scope {
-        const parent: []const u8 = self.scope_path.items;
-
-        // Key on parent path + base so counters are per-parent. NUL separates the
-        // two halves so ("a", "b/c") and ("a/b", "c") cannot collide.
-        const key = std.fmt.allocPrint(self.graph.arenaAlloc(), "{s}\x00{s}", .{ parent, base_name }) catch return Error.OutOfMemory;
-        const gop = try self.auto_scope_counts.getOrPut(self.allocator, key);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        const idx: usize = gop.value_ptr.*;
-        gop.value_ptr.* = idx + 1;
-
-        const unique_name = std.fmt.allocPrint(self.graph.arenaAlloc(), "{s}#{d}", .{ base_name, idx }) catch return Error.OutOfMemory;
-        return self.pushScope(unique_name);
-    }
-
     /// Append `segment` (already arena-owned) to the scope path and start a fresh
     /// op counter for it.
     fn pushScope(self: *Self, segment: []const u8) Error!Scope {
@@ -486,7 +482,9 @@ pub const Builder = struct {
     /// construction order changes. Prefer `paramNamed` for anything you intend to
     /// look up or swap later.
     pub fn param(self: *Self, t: api_tensor.Tensor) Error!TensorRef {
-        return self.paramInner(t, null, .user);
+        const key = WeightKey.of(t, t.dtype);
+        if (self.weights.get(key)) |v| return .{ .value = v };
+        return self.paramInner(t, key, null, .user);
     }
 
     /// Bind an owned tensor as a parameter under a *semantic* name, scoped by the
@@ -494,15 +492,33 @@ pub const Builder = struct {
     /// `Block#0`/`attn#0` becomes `Block#0/attn#0/weight`.
     ///
     /// These names persist into the package as `debug_names`, which is the key the
-    /// weight-swap API (`LoadedModel.overwriteInitializerByDebugName`) looks up —
+    /// weight-swap API (`Model.overwriteInitializerByDebugName`) looks up —
     /// so a stable, hierarchical name is what makes swapping usable.
+    ///
+    /// Binding a tensor bound before, under any name, gives the weight it was bound
+    /// as; a layer that runs twice reads one weight. A name another weight already
+    /// has is an error.
     pub fn paramNamed(self: *Self, t: api_tensor.Tensor, param_name: []const u8, opts: ParamOptions) Error!TensorRef {
         if (param_name.len == 0) return Error.InvalidArgument;
-        const dtype = opts.quantize orelse return self.paramInner(t, param_name, .user);
+        const key = WeightKey.of(t, opts.quantize orelse t.dtype);
+        if (self.weights.get(key)) |v| return .{ .value = v };
+        const dtype = opts.quantize orelse return self.paramInner(t, key, param_name, .user);
         if (t.dtype != .f32 or !dtype.info().is_quantized) return Error.InvalidArgument;
 
+        try self.claimName(param_name);
         t.store.holdTensor(t.id);
-        return self.pendingParam(dtype, t.shape, param_name, .{ .source = .{ .tensor = t } });
+        return self.pendingParam(dtype, t.shape, key, param_name, .{ .source = .{ .tensor = t } });
+    }
+
+    /// Refuse a weight name (scoped as `paramNamed` scopes it) another weight has.
+    fn claimName(self: *const Self, param_name: ?[]const u8) Error!void {
+        const n = param_name orelse return;
+        const scope: []const u8 = self.scope_path.items;
+        var buf: [512]u8 = undefined;
+        const full = if (scope.len == 0) n else std.fmt.bufPrint(&buf, "{s}/{s}", .{ scope, n }) catch return;
+        if (!self.weight_names.contains(full)) return;
+        diagnostic.current().recordRule("param", "WeightNameTaken", "two different weights are named \"{s}\"; name one of their layers", .{full});
+        return Error.InvalidArgument;
     }
 
     /// Bind a quantized weight read from a host view: its values stay where they are
@@ -510,15 +526,23 @@ pub const Builder = struct {
     /// converted to f32) a chunk at a time, so no whole f32 copy of it ever exists.
     /// The view -- its data, shape and strides -- must stay valid until then, or
     /// until the builder is gone; `release`, when given, is called at that point.
-    pub fn paramView(self: *Self, dtype: types.DType, view: api_tensor.HostView, param_name: []const u8, release: ?Release) Error!TensorRef {
-        if (param_name.len == 0 or !dtype.info().is_quantized or !view.elem.convertsTo(.f32)) return Error.InvalidArgument;
-        return self.pendingParam(dtype, view.shape, param_name, .{ .source = .{ .view = view }, .release = release });
+    /// A null `param_name` names it by position, as `param` does.
+    ///
+    /// Memory has no identity the builder can trust (an address is reused once it is
+    /// freed), so a view is always a new weight: binding one twice is the caller's to
+    /// avoid, as the Python and Rust bindings do by their objects' identity.
+    pub fn paramView(self: *Self, dtype: types.DType, view: api_tensor.HostView, param_name: ?[]const u8, release: ?Release) Error!TensorRef {
+        if (param_name) |n| if (n.len == 0) return Error.InvalidArgument;
+        if (!dtype.info().is_quantized or !view.elem.convertsTo(.f32)) return Error.InvalidArgument;
+        try self.claimName(param_name);
+        return self.pendingParam(dtype, view.shape, null, param_name, .{ .source = .{ .view = view }, .release = release });
     }
 
-    fn pendingParam(self: *Self, dtype: types.DType, shape: []const usize, param_name: []const u8, pending: QuantizedParam.Pending) Error!TensorRef {
+    fn pendingParam(self: *Self, dtype: types.DType, shape: []const usize, key: ?WeightKey, param_name: ?[]const u8, pending: QuantizedParam.Pending) Error!TensorRef {
         const v: ValueId = try self.graph.addInput(dtype, shape);
         self.params.put(self.allocator, v, .user) catch return Error.OutOfMemory;
         try self.nameParam(v, param_name);
+        try self.noteWeight(v, key);
         // Last: once stored, the builder owns `pending.release` and calls it at the
         // latest when it goes, so a failure after this would release it twice (the
         // caller keeps ownership of what a failed call did not take).
@@ -526,13 +550,21 @@ pub const Builder = struct {
         return .{ .value = v };
     }
 
-    fn paramInner(self: *Self, t: api_tensor.Tensor, param_name: ?[]const u8, kind: ParamKind) Error!TensorRef {
+    fn paramInner(self: *Self, t: api_tensor.Tensor, key: ?WeightKey, param_name: ?[]const u8, kind: ParamKind) Error!TensorRef {
+        try self.claimName(param_name);
         const v: ValueId = try self.graph.addInput(t.dtype, t.shape);
         try self.graph.bindExternalParam(v, @intCast(t.id));
         t.store.holdTensor(t.id);
         self.params.put(self.allocator, v, kind) catch return Error.OutOfMemory;
         try self.nameParam(v, param_name);
+        try self.noteWeight(v, key);
         return .{ .value = v };
+    }
+
+    fn noteWeight(self: *Self, v: ValueId, key: ?WeightKey) Error!void {
+        if (key) |k| self.weights.put(self.allocator, k, v) catch return Error.OutOfMemory;
+        const n = self.graph.values.items[@intCast(v)].name orelse return;
+        self.weight_names.put(self.allocator, n, {}) catch return Error.OutOfMemory;
     }
 
     /// Bind the weights no op pinned an axis for, along the matmul-B one.
@@ -582,7 +614,7 @@ pub const Builder = struct {
             error.OutOfMemory => Error.OutOfMemory,
             else => Error.InvalidArgument,
         };
-        // Its creation hold is the builder's on the parameter; the source is done with.
+        // Its creation hold is the builder's on the parameter; the source is read.
         try self.graph.bindExternalParam(v, @intCast(t.id));
         pending.done();
         q.state = .{ .bound = axis };
@@ -706,7 +738,7 @@ pub const Builder = struct {
     fn bindConstant(self: *Self, t: api_tensor.Tensor, comptime name_fmt: []const u8, key: anytype) Error!TensorRef {
         const arena = self.graph.arenaAlloc();
         const const_name = std.fmt.allocPrint(arena, name_fmt, .{key}) catch return Error.OutOfMemory;
-        const ref: TensorRef = try self.paramInner(t, null, .synthesized);
+        const ref: TensorRef = try self.paramInner(t, null, null, .synthesized);
         t.release(); // the builder made it, so its hold as the parameter is the only one
         return self.name(ref, const_name);
     }
@@ -716,7 +748,7 @@ pub const Builder = struct {
         return .{ .value = v };
     }
 
-    /// `out = alpha * (a @ b) + beta * out`, batched over all leading dims.
+    /// `alpha * (a @ b)`, batched over all leading dims.
     ///
     /// `b` broadcasts into `a`'s batch dims, including by having fewer of them: a
     /// plain `[in, out]` weight multiplies a `[batch, seq, in]` activation directly.
@@ -726,8 +758,10 @@ pub const Builder = struct {
     ///
     /// `a` may not be the shorter operand: its batch dims are the output's, so a
     /// rank-2 activation against a `[1, in, out]` weight is left-padded instead.
-    pub fn matmul(self: *Self, a: TensorRef, b: TensorRef, alpha: f32, beta: f32) Error!TensorRef {
-        const out: ValueId = try self.graph.addMatMul((try self.padAToB(a, b)).value, b.value, alpha, beta);
+    pub fn matmul(self: *Self, a: TensorRef, b: TensorRef, alpha: f32) Error!TensorRef {
+        // The node keeps a `beta` (the package format has the field), always 0: a
+        // graph value has no earlier contents to accumulate into.
+        const out: ValueId = try self.graph.addMatMul((try self.padAToB(a, b)).value, b.value, alpha, 0.0);
         try self.autoNameIfUnnamed(out, "matmul");
         return .{ .value = out };
     }

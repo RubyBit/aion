@@ -92,8 +92,11 @@ pub fn of(mgr: *StorageManager) tensor_store.TensorStore {
         }
 
         fn mapSequenceStep(ctx: *anyopaque, id: tensor_store.TensorId, logical_t: usize, physical_capacity_tokens: usize) tensor_store.StoreError!usize {
-            const sm: *StorageManager = @ptrCast(@alignCast(ctx));
+            const view: *StorageManager = @ptrCast(@alignCast(ctx));
             const tid: TensorId = @intCast(id);
+            // A cache's policy and growth belong to the store holding it, which for
+            // a layered view is usually a lower layer (a session's state).
+            const sm = view.ownerOf(tid) orelse return tensor_store.StoreError.InvalidArgument;
 
             // Default identity mapping without policy support.
             if (sm.cache == null) {
@@ -126,7 +129,7 @@ pub fn of(mgr: *StorageManager) tensor_store.TensorStore {
                     // Update cache policy internal state bookkeeping.
                     if (sm.cache) |*cache| {
                         const latest_cap: usize = (sm.getConst(tid) catch return tensor_store.StoreError.InvalidArgument).shape[1];
-                        _ = cache.mapLogicalTime(tid, logical_t, latest_cap) catch |e| {
+                        _ = cache.mapLogicalTime(sm.localIndex(tid), logical_t, latest_cap) catch |e| {
                             return switch (e) {
                                 error.OutOfMemoryRam => tensor_store.StoreError.OutOfMemory,
                                 else => tensor_store.StoreError.InvalidArgument,
@@ -142,7 +145,7 @@ pub fn of(mgr: *StorageManager) tensor_store.TensorStore {
                         var cap: usize = physical_capacity_tokens;
                         if (@as(usize, t_const.rank) > 1) cap = t_const.shape[1];
                         if (cap == 0) return tensor_store.StoreError.InvalidArgument;
-                        return cache.mapLogicalTime(tid, logical_t, cap) catch |e| {
+                        return cache.mapLogicalTime(sm.localIndex(tid), logical_t, cap) catch |e| {
                             return switch (e) {
                                 error.OutOfMemoryRam => tensor_store.StoreError.OutOfMemory,
                                 else => tensor_store.StoreError.InvalidArgument,

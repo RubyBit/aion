@@ -140,8 +140,8 @@ def main():
         with aion.Builder(ctx=ctx) as b:
             mel = b.input([1, args.frames, 128], dtype=aion.float32).rename("mel")
             enc = conv.build_encoder(loader, b, args.frames, feat=mel)
-            with b.compile({"encoder_out": enc}) as m:
-                got = m.run_numpy({"mel": mel_np[None]})["encoder_out"][0]
+            with b.compile({"encoder_out": enc}) as m, m.session() as s:
+                got = s.run({"mel": mel_np[None]})["encoder_out"][0]
 
     print("ref", ref.shape, "got", got.shape)
     diff = np.abs(ref - got)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import itertools
 import math
 import numbers
 from collections.abc import Generator, Iterable, Sequence
@@ -49,6 +50,17 @@ _USED = b"used_dltensor_versioned"
 _DESTRUCTOR = int(ffi.cast("uintptr_t", ffi.addressof(lib, "aionpy_dlpack_capsule_destructor")))
 
 _READ_ONLY = 1  # DLPACK_FLAG_BITMASK_READ_ONLY
+
+# The views handed to the core with a deleter of ours (`HostView.transfer`), by key:
+# each stays here, keeping its memory alive, until the core lets it go.
+_OWNED: dict[int, object] = {}
+_owned_keys = itertools.count(1)
+
+
+@ffi.def_extern()
+def aionpy_release_owner(key: int) -> None:
+    _OWNED.pop(int(key), None)
+
 _DEVICE_NAMES = {2: "CUDA", 4: "OpenCL", 7: "Vulkan", 8: "Metal", 10: "ROCm", 15: "WebGPU"}
 
 Kind = Literal["float", "int"]
@@ -142,28 +154,27 @@ class HostView:
         dl.strides = strides
         return HostView(dl, (self, dims, strides), read_only=self.read_only or broadcast)
 
-    @property
-    def needs_keepalive(self) -> bool:
-        """After `transfer`, whether the caller must keep this view alive: true for
-        one of our own buffers, whose wrapper has no deleter to tell it the core is
-        done."""
-        return self._managed is None
-
     @contextlib.contextmanager
     def transfer(self) -> Generator[Any, None, None]:
         """Hand the core ownership: yields a `DLManagedTensorVersioned*` for one C
         call that takes it on success. A producer's own managed tensor goes as it
         is and is marked consumed when the block exits normally, so its capsule no
-        longer frees it; if the call raises, the capsule keeps it. One of our own
-        buffers goes as a wrapper with no deleter, alive as long as this view."""
+        longer frees it; if the call raises, the capsule keeps it. Anything else
+        (one of our own buffers, a reshaped view) goes with a deleter of ours that
+        keeps this view alive until the core calls it."""
         if self._managed is None:
-            wrapper = ffi.new("DLManagedTensorVersioned*")
-            wrapper.version.major = 1
-            wrapper.version.minor = 3
-            wrapper.deleter = ffi.NULL
-            wrapper.dl_tensor = self.ptr[0]
-            self._owner = (self._owner, wrapper)
-            yield wrapper
+            key = next(_owned_keys)
+            managed = lib.aionpy_owned_managed(self.ptr, key)
+            if managed == ffi.NULL:
+                raise MemoryError("could not hand host memory to the core")
+            _OWNED[key] = self
+            try:
+                yield managed
+            except BaseException:
+                # The call failed, so the core did not take it.
+                _OWNED.pop(key, None)
+                lib.aionpy_owned_discard(managed)
+                raise
             return
         yield self._managed
         if _capsule_set_name(self._capsule, _USED) != 0:

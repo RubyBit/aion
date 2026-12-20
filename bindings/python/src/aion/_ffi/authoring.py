@@ -14,7 +14,6 @@ from .handles import (
     BuilderHandle,
     ContextHandle,
     ModelHandle,
-    TensorHandle,
 )
 from .dlpack import HostView
 from .status import raise_for_status
@@ -26,7 +25,6 @@ RegionId = NewType("RegionId", int)
 @dataclass(frozen=True)
 class MatmulAttrs:
     alpha: float = 1.0
-    beta: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -214,7 +212,7 @@ def _view_dims(dims: ViewDims):
 def create_builder(ctx: ContextHandle) -> BuilderHandle:
     out = ffi.new("AionBuilder**")
     status = lib.aion_builder_create(ctx.raw, out)
-    raise_for_status(status, ctx, what="aion_builder_create")
+    raise_for_status(status)
     return BuilderHandle(out[0])
 
 
@@ -223,29 +221,29 @@ def destroy_builder(builder: BuilderHandle) -> None:
 
 
 def builder_value_shape(
-    ctx: ContextHandle, builder: BuilderHandle, value: ValueId
+    builder: BuilderHandle, value: ValueId
 ) -> tuple[int, ...]:
     out_rank = ffi.new("size_t*")
     status = lib.aion_builder_value_rank(builder.raw, int(value), out_rank)
-    raise_for_status(status, ctx, what="aion_builder_value_rank")
+    raise_for_status(status)
     rank = int(out_rank[0])
     dims = ffi.NULL if rank == 0 else ffi.new("size_t[]", rank)
     status = lib.aion_builder_value_shape(builder.raw, int(value), dims, rank)
-    raise_for_status(status, ctx, what="aion_builder_value_shape")
+    raise_for_status(status)
     return tuple(int(dims[i]) for i in range(rank))
 
 
 def builder_value_dtype(
-    ctx: ContextHandle, builder: BuilderHandle, value: ValueId
+    builder: BuilderHandle, value: ValueId
 ) -> AionDType:
     out = ffi.new("AionDType*")
     status = lib.aion_builder_value_dtype(builder.raw, int(value), out)
-    raise_for_status(status, ctx, what="aion_builder_value_dtype")
+    raise_for_status(status)
     return AionDType(int(out[0]))
 
 
 def builder_value_dim_symbol(
-    ctx: ContextHandle, builder: BuilderHandle, value: ValueId, axis: int
+    builder: BuilderHandle, value: ValueId, axis: int
 ) -> str | None:
     """The dim symbol on `axis`, or None when that axis has a fixed size."""
     out_len = ffi.new("size_t*")
@@ -253,7 +251,7 @@ def builder_value_dim_symbol(
     status = lib.aion_builder_value_dim_symbol(
         builder.raw, int(value), int(axis), buf, 128, out_len
     )
-    raise_for_status(status, ctx, what="aion_builder_value_dim_symbol")
+    raise_for_status(status)
     if int(out_len[0]) == 0:
         return None
     if int(out_len[0]) >= 128:
@@ -261,22 +259,21 @@ def builder_value_dim_symbol(
         status = lib.aion_builder_value_dim_symbol(
             builder.raw, int(value), int(axis), buf, int(out_len[0]) + 1, out_len
         )
-        raise_for_status(status, ctx, what="aion_builder_value_dim_symbol")
+        raise_for_status(status)
     return ffi.string(buf).decode("utf-8")
 
 
 def builder_symbol_size(
-    ctx: ContextHandle, builder: BuilderHandle, name: str
+    builder: BuilderHandle, name: str
 ) -> int:
     """The authoring placeholder size a dim symbol was declared with."""
     out = ffi.new("size_t*")
     status = lib.aion_builder_symbol_size(builder.raw, name.encode("utf-8"), out)
-    raise_for_status(status, ctx, what="aion_builder_symbol_size")
+    raise_for_status(status)
     return int(out[0])
 
 
 def builder_input(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     dtype: AionDType,
     shape: Sequence[int],
@@ -287,12 +284,11 @@ def builder_input(
     status = lib.aion_builder_input(
         builder.raw, int(dtype), len(dims), c_shape, out
     )
-    raise_for_status(status, ctx, what="aion_builder_input")
+    raise_for_status(status)
     return ValueId(int(out[0]))
 
 
 def builder_add_dim_symbol(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     value: ValueId,
     axis: int,
@@ -301,58 +297,34 @@ def builder_add_dim_symbol(
     status = lib.aion_builder_add_dim_symbol(
         builder.raw, int(value), int(axis), _string(name)
     )
-    raise_for_status(status, ctx, what="aion_builder_add_dim_symbol")
-
-
-def builder_param(
-    ctx: ContextHandle,
-    builder: BuilderHandle,
-    tensor: TensorHandle,
-) -> ValueId:
-    out = ffi.new("AionValueId*")
-    status = lib.aion_builder_param(builder.raw, tensor.raw, out)
-    raise_for_status(status, ctx, what="aion_builder_param")
-    return ValueId(int(out[0]))
+    raise_for_status(status)
 
 
 def builder_name(
-    ctx: ContextHandle, builder: BuilderHandle, value: ValueId, name: str
+    builder: BuilderHandle, value: ValueId, name: str
 ) -> None:
     status = lib.aion_builder_name(builder.raw, int(value), _string(name))
-    raise_for_status(status, ctx, what="aion_builder_name")
+    raise_for_status(status)
 
 
-def builder_param_named(
-    ctx: ContextHandle,
+def builder_param(
     builder: BuilderHandle,
-    name: str,
+    view: HostView,
     *,
-    tensor: TensorHandle | None = None,
-    view: HostView | None = None,
-    quantize_to: int = 0,
+    dtype: AionDType | None = None,
+    name: str | None = None,
 ) -> ValueId:
-    """Bind `tensor`, or host memory `view`, whose ownership the core takes on
-    success (it releases it once read: at once unquantized, else when an op fixes
-    the axis; see `HostView.transfer` for what the caller still keeps alive)."""
-    opts = ffi.new("AionParamOptions*")
-    opts.quantize_to = int(quantize_to)
+    """Bind host memory `view` as a weight of `dtype` (None: the view's own) under
+    `name` (None: a positional one). The core owns the view on success: it borrows
+    it, converts it at once, or reads it when an op fixes a quantized weight's axis
+    (see `HostView.transfer` for what the caller still keeps alive)."""
+    c_dtype = ffi.NULL if dtype is None else ffi.new("AionDType*", int(dtype))
+    c_name = ffi.NULL if name is None else _string(name)
     out = ffi.new("AionValueId*")
-    weight = ffi.new("AionWeight*")
-
-    def bind() -> None:
-        status = lib.aion_builder_param_named(builder.raw, weight, _string(name), opts, out)
-        raise_for_status(status, ctx, what="aion_builder_param_named")
-
-    if view is None:
-        if tensor is not None:
-            weight.tensor = tensor.raw
-        bind()
-    else:
-        with view.transfer() as managed:
-            weight.view = managed
-            bind()
+    with view.transfer() as managed:
+        status = lib.aion_builder_param(builder.raw, managed, c_dtype, c_name, out)
+        raise_for_status(status)
     return ValueId(int(out[0]))
-
 
 def _read_str(fn: Callable[..., int], *args: Any) -> str:
     """Two-pass buf/cap/out_len read, the ABI's convention for returned strings."""
@@ -370,54 +342,35 @@ def _read_str(fn: Callable[..., int], *args: Any) -> str:
     return ffi.string(buf, int(out_len[0])).decode("utf-8")
 
 
-def builder_begin_scope(ctx: ContextHandle, builder: BuilderHandle, name: str) -> int:
+def builder_begin_scope(builder: BuilderHandle, name: str) -> int:
     out = ffi.new("size_t*")
     status = lib.aion_builder_begin_scope(builder.raw, _string(name), out)
-    raise_for_status(status, ctx, what="aion_builder_begin_scope")
+    raise_for_status(status)
     return int(out[0])
 
 
-def builder_begin_auto_scope(
-    ctx: ContextHandle, builder: BuilderHandle, base: str
-) -> tuple[int, str]:
-    """Returns `(depth, resolved segment)` — the segment is `{base}#{n}`."""
-    out_depth = ffi.new("size_t*")
-    out_len = ffi.new("size_t*")
-    status = lib.aion_builder_begin_auto_scope(
-        builder.raw, _string(base), out_depth, ffi.NULL, 0, out_len
-    )
-    raise_for_status(status, ctx, what="aion_builder_begin_auto_scope")
-    # The scope is already open; read its name back from the builder's path.
-    size = int(out_len[0])
-    depth = int(out_depth[0])
-    if size == 0:
-        return depth, base
-    path = builder_scope_path(builder)
-    return depth, path.rsplit("/", 1)[-1] if path else base
-
-
-def builder_end_scope(ctx: ContextHandle, builder: BuilderHandle, depth: int) -> None:
+def builder_end_scope(builder: BuilderHandle, depth: int) -> None:
     status = lib.aion_builder_end_scope(builder.raw, int(depth))
-    raise_for_status(status, ctx, what="aion_builder_end_scope")
+    raise_for_status(status)
 
 
 def builder_scope_path(builder: BuilderHandle) -> str:
     return _read_str(lib.aion_builder_scope_path, builder.raw)
 
 
-def builder_constant(ctx: ContextHandle, builder: BuilderHandle, value: float) -> ValueId:
+def builder_constant(builder: BuilderHandle, value: float) -> ValueId:
     out = ffi.new("AionValueId*")
     status = lib.aion_builder_constant(builder.raw, float(value), out)
-    raise_for_status(status, ctx, what="aion_builder_constant")
+    raise_for_status(status)
     return ValueId(int(out[0]))
 
 
 def builder_filled_vec(
-    ctx: ContextHandle, builder: BuilderHandle, dim: int, fill: float
+    builder: BuilderHandle, dim: int, fill: float
 ) -> ValueId:
     out = ffi.new("AionValueId*")
     status = lib.aion_builder_filled_vec(builder.raw, int(dim), float(fill), out)
-    raise_for_status(status, ctx, what="aion_builder_filled_vec")
+    raise_for_status(status)
     return ValueId(int(out[0]))
 
 
@@ -442,7 +395,6 @@ def builder_has_param_named(builder: BuilderHandle, name: str) -> bool:
 
 
 def emit_op(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     op: AionOp,
     inputs: Sequence[ValueId],
@@ -457,7 +409,6 @@ def emit_op(
 
     if isinstance(attrs, MatmulAttrs):
         spec.attr.matmul.alpha = float(attrs.alpha)
-        spec.attr.matmul.beta = float(attrs.beta)
     elif isinstance(attrs, ElemwiseAttrs):
         spec.attr.elemwise.op = int(attrs.op)
     elif isinstance(attrs, UnaryAttrs):
@@ -561,12 +512,11 @@ def emit_op(
 
     out = ffi.new("AionValueId*")
     status = lib.aion_builder_op(builder.raw, spec, out)
-    raise_for_status(status, ctx, what="aion_builder_op")
+    raise_for_status(status)
     return ValueId(int(out[0]))
 
 
 def builder_add_output_alias(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     input_value: ValueId,
     output_value: ValueId,
@@ -574,11 +524,10 @@ def builder_add_output_alias(
     status = lib.aion_builder_add_output_alias(
         builder.raw, int(input_value), int(output_value)
     )
-    raise_for_status(status, ctx, what="aion_builder_add_output_alias")
+    raise_for_status(status)
 
 
 def builder_add_input_role(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     value: ValueId,
     kind: int,
@@ -601,26 +550,25 @@ def builder_add_input_role(
         1 if growable else 0,
         int(retained_history_tokens),
     )
-    raise_for_status(status, ctx, what="aion_builder_add_input_role")
+    raise_for_status(status)
 
 
-def builder_begin_region(ctx: ContextHandle, builder: BuilderHandle) -> None:
+def builder_begin_region(builder: BuilderHandle) -> None:
     status = lib.aion_builder_begin_region(builder.raw)
-    raise_for_status(status, ctx, what="aion_builder_begin_region")
+    raise_for_status(status)
 
 
 def builder_end_region(
-    ctx: ContextHandle, builder: BuilderHandle, outputs: Sequence[ValueId]
+    builder: BuilderHandle, outputs: Sequence[ValueId]
 ) -> RegionId:
     ids = ffi.new("AionValueId[]", [int(value) for value in outputs])
     out = ffi.new("AionRegionId*")
     status = lib.aion_builder_end_region(builder.raw, ids, len(outputs), out)
-    raise_for_status(status, ctx, what="aion_builder_end_region")
+    raise_for_status(status)
     return RegionId(int(out[0]))
 
 
 def builder_if(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     cond: ValueId,
     then_region: RegionId,
@@ -634,12 +582,11 @@ def builder_if(
         int(else_region),
         out,
     )
-    raise_for_status(status, ctx, what="aion_builder_if")
+    raise_for_status(status)
     return ValueId(int(out[0]))
 
 
 def builder_topk(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     x: ValueId,
     k: int,
@@ -657,12 +604,11 @@ def builder_topk(
         values,
         indices,
     )
-    raise_for_status(status, ctx, what="aion_builder_topk")
+    raise_for_status(status)
     return ValueId(int(values[0])), ValueId(int(indices[0]))
 
 
 def builder_loop(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     carried: Sequence[ValueId],
     body_region: RegionId,
@@ -684,53 +630,52 @@ def builder_loop(
         1 if check_before else 0,
         outs,
     )
-    raise_for_status(status, ctx, what="aion_builder_loop")
+    raise_for_status(status)
     return [ValueId(int(outs[i])) for i in range(len(carried))]
 
 
 def builder_mark_output(
-    ctx: ContextHandle, builder: BuilderHandle, value: ValueId, name: str
+    builder: BuilderHandle, value: ValueId, name: str
 ) -> None:
     status = lib.aion_builder_mark_output(
         builder.raw, int(value), _string(name)
     )
-    raise_for_status(status, ctx, what="aion_builder_mark_output")
+    raise_for_status(status)
 
 
-def builder_clear_outputs(ctx: ContextHandle, builder: BuilderHandle) -> None:
+def builder_clear_outputs(builder: BuilderHandle) -> None:
     """Forget every output marked so far (see `aion_builder_clear_outputs`)."""
     status = lib.aion_builder_clear_outputs(builder.raw)
-    raise_for_status(status, ctx, what="aion_builder_clear_outputs")
+    raise_for_status(status)
 
 
 def builder_add_metadata(
-    ctx: ContextHandle, builder: BuilderHandle, key: str, value: str
+    builder: BuilderHandle, key: str, value: str
 ) -> None:
     status = lib.aion_builder_add_metadata(
         builder.raw, _string(key), _string(value)
     )
-    raise_for_status(status, ctx, what="aion_builder_add_metadata")
+    raise_for_status(status)
 
 
 def compile_builder(
-    ctx: ContextHandle,
     builder: BuilderHandle,
     device_kind: int,
     device_index: int,
 ) -> ModelHandle:
-    out = ffi.new("AionLoadedModel**")
+    out = ffi.new("AionModel**")
     status = lib.aion_builder_compile(
         builder.raw, int(device_kind), int(device_index), out
     )
-    raise_for_status(status, ctx, what="aion_builder_compile")
+    raise_for_status(status)
     return ModelHandle(out[0])
 
 
 def export_builder(
-    ctx: ContextHandle, builder: BuilderHandle, path: str
+    builder: BuilderHandle, path: str
 ) -> None:
     status = lib.aion_builder_export_path(builder.raw, _string(path))
-    raise_for_status(status, ctx, what="aion_builder_export_path")
+    raise_for_status(status)
 
 
 __all__ = [

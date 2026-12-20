@@ -32,11 +32,16 @@ def test_gpu_context_without_runtime_package_says_what_to_install(monkeypatch):
     assert info.value.status == aion.AionStatus.AION_UNSUPPORTED
 
 
-def test_context_close_auto_closes_live_children():
+def test_context_close_auto_closes_live_children(tiny_model):
     ctx = aion.Context(thread_count=1)
-    _t = aion.Tensor.empty(ctx, (2, 2), dtype=aion.float32)
-    # Should not raise even though child tensor is still live.
+    m = aion.Model.load(ctx, str(tiny_model.path))
+    s = m.session()
+    s.run({"x": tiny_model.x}, outputs=())
+    t = s.output_tensor("y")
+    b = aion.Builder(ctx)
+    # Should not raise even though its children are still live.
     ctx.close()
+    assert all(child._closed for child in (t, s, m, b))
 
 
 def test_children_closed_after_their_context_leave_it_alone(tiny_model, monkeypatch):
@@ -45,19 +50,18 @@ def test_children_closed_after_their_context_leave_it_alone(tiny_model, monkeypa
     # freed everything a child points at, so a child closed after it must not call
     # into the library at all.
     ctx = aion.Context(thread_count=1)
-    m = aion.LoadedModel.load(ctx, str(tiny_model.path))
-    x = aion.Tensor(tiny_model.x, ctx=ctx)
-    m.bind_input("x", x)
-    m.run()
+    m = aion.Model.load(ctx, str(tiny_model.path))
+    s = m.session()
+    s.run({"x": tiny_model.x}, outputs=())
+    y = s.output_tensor("y")
     b = aion.Builder(ctx)
     ctx._children.clear()
     ctx.close()
 
     calls = []
     for module, name in (("tensor", "destroy_tensor"), ("model", "destroy_model"), ("builder", "destroy_builder")):
-        # By module path: `aion.tensor` is also the name of a function.
         monkeypatch.setattr(importlib.import_module(f"aion.{module}"), name, lambda handle, name=name: calls.append(name))
-    for child in (x, m, b):
+    for child in (y, m, b):
         child.close()
         child.__del__()
     assert calls == []
@@ -67,9 +71,9 @@ def test_load_model_uses_default_context_when_thread_count_omitted(tiny_model_pa
     aion.reset_default_context()
     try:
         with aion.load_model(str(tiny_model_path)) as m:
-            with aion.Tensor([0.0]) as x:
+            with aion.Builder() as b:
                 # Both should use the shared default context.
-                assert m.context is x._ctx_owner
+                assert m.context is b.context
     finally:
         aion.reset_default_context()
 
@@ -78,9 +82,8 @@ def test_default_context_thread_count_from_env(monkeypatch):
     aion.reset_default_context()
     monkeypatch.setenv("AION_DEFAULT_THREAD_COUNT", "1")
     try:
-        with aion.Tensor([1.0, 2.0, 3.0]) as t:
-            assert t.shape == (3,)
-            assert t.tolist() == pytest.approx([1.0, 2.0, 3.0])
+        with aion.Builder() as b:
+            assert b.context is aion.get_default_context()
     finally:
         aion.reset_default_context()
 
@@ -89,5 +92,5 @@ def test_default_context_invalid_thread_env_raises(monkeypatch):
     aion.reset_default_context()
     monkeypatch.setenv("AION_DEFAULT_THREAD_COUNT", "nope")
     with pytest.raises(ValueError, match=r"must be an integer"):
-        _t = aion.Tensor([1.0])
+        aion.Builder()
     aion.reset_default_context()

@@ -15,6 +15,7 @@ const wgpu = @import("wgpu.zig");
 const c = wgpu.c;
 const fns = wgpu.fns; // runtime wgpu dispatch table (functions)
 const ThreadPool = @import("../../runtime/thread_pool.zig").ThreadPool;
+const stable_list = @import("../../runtime/stable_list.zig");
 
 /// D2H readbacks smaller than this stay single-threaded. The pool's wake+join
 /// dispatch costs ~100-200us, which exceeds the memcpy savings until the copy is
@@ -76,8 +77,13 @@ const MemoryModel = dm.MemoryModel;
 pub const WgpuDeviceMemory = struct {
     allocator: std.mem.Allocator,
     gpu: *wgpu.Gpu,
-    // handle = index + 1; 0 is "none". Tombstoned (null) on free.
-    buffers: std.ArrayList(?c.WGPUBuffer) = .empty,
+    // handle = index + 1; 0 is "none". Tombstoned (null) on free. Running programs
+    // resolve handles on several threads while `alloc` appends, so the table
+    // never moves an entry (see `runtime/stable_list.zig`).
+    buffers: stable_list.StableList(?c.WGPUBuffer) = .empty,
+    // Serializes what concurrent runs share here: appending to `buffers`, the
+    // staging buffer, and the upload byte count.
+    mutex: std.Io.Mutex = .init,
     // Reusable D2H staging buffer (MapRead|CopyDst). Grown on demand and kept
     // alive across readbacks, so the hot path never re-allocates mappable memory.
     // Grows monotonically; never shrinks.
@@ -115,8 +121,8 @@ pub const WgpuDeviceMemory = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        for (self.buffers.items) |maybe| {
-            if (maybe) |buf| fns.wgpuBufferRelease(buf);
+        for (0..self.buffers.count()) |i| {
+            if (self.buffers.get(i)) |buf| fns.wgpuBufferRelease(buf);
         }
         if (self.staging) |s| fns.wgpuBufferRelease(s);
         self.buffers.deinit(self.allocator);
@@ -147,8 +153,8 @@ pub const WgpuDeviceMemory = struct {
     fn bufFor(self: *Self, handle: DeviceHandle) ?c.WGPUBuffer {
         if (handle == 0) return null;
         const slot: usize = @intCast(handle - 1);
-        if (slot >= self.buffers.items.len) return null;
-        return self.buffers.items[slot];
+        if (slot >= self.buffers.count()) return null;
+        return self.buffers.get(slot);
     }
 
     /// Resolve an opaque `DeviceHandle` (from a `device_store.Chunk`) to its concrete
@@ -168,21 +174,23 @@ pub const WgpuDeviceMemory = struct {
         // Resident buffers are uploaded to, copied from, and bound as storage.
         const usage = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopySrc | c.WGPUBufferUsage_CopyDst;
         const buf = wgpu.createBuffer(self.gpu.device, @intCast(alignUp(bytes)), usage) catch return DeviceError.OutOfDeviceMemory;
-        self.buffers.append(self.allocator, buf) catch {
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+        const index = self.buffers.append(self.allocator, buf) catch {
             fns.wgpuBufferRelease(buf);
             return DeviceError.OutOfDeviceMemory;
         };
-        return @intCast(self.buffers.items.len); // index+1
+        return @intCast(index + 1);
     }
 
     fn free(ctx: *anyopaque, handle: DeviceHandle) void {
         const self: *Self = @ptrCast(@alignCast(ctx));
         if (handle == 0) return;
         const slot: usize = @intCast(handle - 1);
-        if (slot >= self.buffers.items.len) return;
-        if (self.buffers.items[slot]) |buf| {
+        if (slot >= self.buffers.count()) return;
+        if (self.buffers.get(slot)) |buf| {
             fns.wgpuBufferRelease(buf);
-            self.buffers.items[slot] = null;
+            self.buffers.ptr(slot).* = null;
         }
     }
 
@@ -216,6 +224,8 @@ pub const WgpuDeviceMemory = struct {
     /// (writeBuffer data was already ordered before any later submit), so this is
     /// safe even mid-frame.
     fn noteStaged(self: *Self, bytes: usize) void {
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
         self.h2d_since_flush += bytes;
         if (self.h2d_since_flush >= H2D_FLUSH_BYTES) {
             fns.wgpuQueueSubmit(self.gpu.queue, 0, null);
@@ -243,6 +253,9 @@ pub const WgpuDeviceMemory = struct {
         };
         const self: *Self = @ptrCast(@alignCast(ctx));
         for (regions) |r| if (r.src_offset % COPY_ALIGN != 0) return DeviceError.InvalidArgument;
+        // The staging buffer is shared; one readback batch uses it at a time.
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         var cur: PieceCursor = .{};
         while (true) {

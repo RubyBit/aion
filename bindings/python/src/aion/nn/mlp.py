@@ -6,9 +6,9 @@ from typing import Optional
 
 from ..dtype import float32
 from ..types import DTypeLike
-from ..builder import TensorRef, WeightData
+from ..builder import TensorRef
 from .layers import Linear
-from .module import Module, builder_of
+from .module import Module, WeightArg, builder_of, shape_of
 
 
 class FeedForward(Module):
@@ -16,13 +16,13 @@ class FeedForward(Module):
 
     def __init__(
         self,
-        w1: WeightData,
-        w2: WeightData,
+        w1: WeightArg,
+        w2: WeightArg,
         *,
         act: str = "silu",
         name: Optional[str] = None,
-        bias1: Optional[WeightData] = None,
-        bias2: Optional[WeightData] = None,
+        bias1: Optional[WeightArg] = None,
+        bias2: Optional[WeightArg] = None,
         dtype: DTypeLike = float32,
     ) -> None:
         self._layer_name = name
@@ -37,21 +37,18 @@ class FeedForward(Module):
 
 
 class GatedMLP(Module):
-    """`down(gate(act, gate_proj(x), up(x)))` — SwiGLU (`silu`) / GeGLU (`gelu`).
+    """`down_proj(act(gate_proj(x)) * up_proj(x))` — SwiGLU (`silu`) / GeGLU (`gelu`).
 
     `gate` and `up` are two separate projections, the way every checkpoint ships
-    them.
-
-    The gate is one `gate` op whatever the activation, so the graph records the
-    gated unit the author meant instead of a unary and a multiply for a compiler
-    pass to recognise.
+    them; the compiler fuses the activation and multiply where a fused kernel
+    applies.
     """
 
     def __init__(
         self,
-        gate: WeightData,
-        up: WeightData,
-        down: WeightData,
+        gate: WeightArg,
+        up: WeightArg,
+        down: WeightArg,
         *,
         act: str = "silu",
         name: Optional[str] = None,
@@ -84,8 +81,8 @@ class GLU(Module):
 
     def __init__(
         self,
-        weight: WeightData,
-        bias: Optional[WeightData] = None,
+        weight: WeightArg,
+        bias: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
         dtype: DTypeLike = float32,
@@ -106,11 +103,9 @@ class GLU(Module):
             return b.mul(b.unary("sigmoid", g), a)
 
 
-def _out_features(data: WeightData) -> int:
+def _out_features(data: WeightArg) -> int:
     """A `Linear` weight's output width: the rows of its `[out, in]`."""
-    from .._ffi.dlpack import data_shape
-
-    shape = data_shape(data)
+    shape = shape_of(data)
     if len(shape) != 2:
         raise ValueError(f"a Linear weight is [out, in], got shape {tuple(shape)}")
     return int(shape[0])

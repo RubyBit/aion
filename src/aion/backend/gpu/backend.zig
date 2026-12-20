@@ -104,30 +104,17 @@ pub const GpuBackend = struct {
     submit_chunk: usize = 32,
 
     /// MatMulNT executor (q8_0/f32 weights): GEMV for M==1; for M>1 the rows-B
-    /// GEMM (f32), or dequant-to-scratch + the f32 GEMM (q8_0). Owns the pooled
-    /// scratch buffer.
+    /// GEMM (f32), or dequant-to-scratch + the f32 GEMM (q8_0). Its scratch is the
+    /// running program's (see `GpuRun`).
     nt: matmul_nt.MatmulNt = .{},
-
-    /// Shared scratch for multi-stage kernels (two-stage reduce/argmax,
-    /// split-K cached attention partials). See `context.ScratchPool`.
-    scratch: context.ScratchPool = .{},
 
     /// Pool for parallelizing the D2H readback host memcpy (the mapped-staging ->
     /// host-tensor copy is ~half the readback cost on large outputs). Owned here;
     /// `devmem.pool` points at it. Null when only one hardware thread is available.
     pool: ?thread_pool_mod.ThreadPool = null,
 
-    /// Reused per-dispatch uniform buffers (see `frame.UniformPool`) — cuts the
-    /// ~700 create/release driver calls a decode step would otherwise pay.
-    uniform_pool: frame_mod.UniformPool,
-
-    /// Reused per-dispatch bind groups + uniforms (see `frame.BindGroupCache`) —
-    /// the decode program is identical each step, so bind groups are built once
-    /// and replayed, removing the dominant CPU record cost. Supersedes the pool.
-    bind_cache: frame_mod.BindGroupCache,
-
     /// Internal counter used only to apply the profiler's skip/count window.
-    profile_invocations: u64 = 0,
+    profile_invocations: std.atomic.Value(u64) = .init(0),
     profile_config: profile_mod.Config,
 
     const Self = @This();
@@ -144,8 +131,6 @@ pub const GpuBackend = struct {
             .pipes = pipelines_mod.Pipelines.init(allocator, gpu),
             .matmul = matmul_exec.Matmul.init(allocator),
             .tune = autotune.Tuner.init(allocator),
-            .uniform_pool = .{ .gpu = gpu, .allocator = allocator },
-            .bind_cache = .{ .gpu = gpu, .allocator = allocator },
             .profile_config = profile_mod.Config.fromEnv(),
         };
         const hw = std.Thread.getCpuCount() catch 1;
@@ -161,12 +146,8 @@ pub const GpuBackend = struct {
     pub fn deinit(self: *Self) void {
         self.matmul.deinit();
         self.tune.deinit();
-        self.nt.deinit();
-        self.scratch.deinit();
         self.pipes.deinit();
         self.devmem.deinit();
-        self.uniform_pool.deinit();
-        self.bind_cache.deinit();
         if (self.pool) |*p| p.deinit();
         self.* = undefined;
     }
@@ -182,43 +163,76 @@ pub const GpuBackend = struct {
         _ = fns.wgpuDevicePoll(self.gpu.device, 1, null);
     }
 
-    /// Build a session over an already-placed store. GPU operation code receives
-    /// only opaque device buffers; host values are reachable solely through
-    /// explicit transfer/control paths.
-    pub fn createSession(self: *Self, store: TensorStore) tensor_store_mod.StoreError!Session {
+    /// Build a session; each `execute` names an already-placed store. GPU operation
+    /// code receives only opaque device buffers; host values are reachable solely
+    /// through explicit transfer/control paths.
+    pub fn createSession(self: *Self) tensor_store_mod.StoreError!Session {
         // Wire the D2H memcpy pool now that `self` is at its final address (the
         // backend is passed by pointer through the vtable). Idempotent.
         self.devmem.pool = if (self.pool) |*p| p else null;
         const s = self.allocator.create(GpuSession) catch return error.OutOfMemory;
-        s.* = .{
-            .gb = self,
-            .host = store,
-        };
+        s.* = .{ .gb = self, .own = .init(self) };
         return .{ .ctx = @ptrCast(s), .vtable = &GpuSession.session_vtable };
     }
 
-    fn createSessionImpl(ctx: *anyopaque, store: TensorStore) tensor_store_mod.StoreError!Session {
+    fn createSessionImpl(ctx: *anyopaque) tensor_store_mod.StoreError!Session {
         const self: *Self = @ptrCast(@alignCast(ctx));
-        return self.createSession(store);
+        return self.createSession();
     }
 
-    /// A GPU execution session bound to one placed tensor store.
-    pub const GpuSession = struct {
+    /// One plan instance's execution state (see `backend.Run`): what recording one
+    /// program into one frame's buffers keeps between runs. Its uniforms and bind
+    /// groups are built for that frame's buffers once and replayed; its scratch
+    /// grows to the program's widest need. Nothing here is shared, so runs on
+    /// different `GpuRun`s record at the same time; the queue orders their work.
+    pub const GpuRun = struct {
         gb: *Self,
-        host: TensorStore,
+        /// The store the current `execute` runs against.
+        host: TensorStore = undefined,
+        /// Reused per-dispatch uniform buffers (see `frame.UniformPool`): cuts the
+        /// ~700 create/release driver calls a decode step would otherwise pay.
+        uniform_pool: frame_mod.UniformPool,
+        /// Reused per-dispatch bind groups + uniforms (see `frame.BindGroupCache`):
+        /// the decode program is identical each step, so bind groups are built
+        /// once and replayed, removing the dominant CPU record cost.
+        bind_cache: frame_mod.BindGroupCache,
+        scratch: context.ScratchPool = .{},
+        dq_scratch: context.ScratchPool = .{},
+        nt_scratch: context.ScratchPool = .{},
 
-        fn execute(ctx: *anyopaque, prog: *const ExecutableProgram) ExecuteProgramError!void {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+        fn init(gb: *Self) GpuRun {
+            return .{
+                .gb = gb,
+                .uniform_pool = .{ .gpu = gb.gpu, .allocator = gb.allocator },
+                .bind_cache = .{ .gpu = gb.gpu, .allocator = gb.allocator },
+            };
+        }
+
+        fn deinitState(self: *GpuRun) void {
+            self.uniform_pool.deinit();
+            self.bind_cache.deinit();
+            self.scratch.deinit();
+            self.dq_scratch.deinit();
+            self.nt_scratch.deinit();
+        }
+
+        fn run(self: *GpuRun) backend_mod.Run {
+            return .{ .ctx = @ptrCast(self), .vtable = &run_vtable };
+        }
+
+        fn execute(ctx: *anyopaque, prog: *const ExecutableProgram, store: TensorStore) ExecuteProgramError!void {
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
+            s.host = store;
             return s.gb.runProgram(s, prog);
         }
 
         fn deviceMeta(ctx: *anyopaque, id: TensorId) tensor_store_mod.StoreError!TensorMeta {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
             return s.host.meta(id);
         }
 
         fn deviceAcquire(ctx: *anyopaque, id: TensorId, chunk: usize) tensor_store_mod.StoreError!device_store_mod.Chunk {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
             const ref = (try s.host.deviceChunk(id, chunk)) orelse return error.InvalidArgument;
             return .{ .handle = ref.handle, .offset = 0, .len = ref.len, .rows = ref.rows };
         }
@@ -226,28 +240,31 @@ pub const GpuBackend = struct {
         fn deviceRelease(_: *anyopaque, _: usize) void {}
 
         fn sequenceCachePolicyInfo(ctx: *anyopaque, id: TensorId) tensor_store_mod.SequenceCachePolicyInfo {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
             return s.host.sequenceCachePolicyInfo(id);
         }
 
         fn mapSequenceStep(ctx: *anyopaque, id: TensorId, logical: usize, capacity: usize) tensor_store_mod.StoreError!usize {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
             return s.host.mapSequenceStep(id, logical, capacity);
         }
 
-        fn deviceStore(s: *GpuSession) device_store_mod.DeviceStore {
+        fn deviceStore(s: *GpuRun) device_store_mod.DeviceStore {
             return .{ .ctx = @ptrCast(s), .vtable = &device_vtable };
         }
 
-        fn deinitSession(ctx: *anyopaque) void {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
-            s.gb.allocator.destroy(s);
+        /// Wait for submitted work, then drop the bind groups: they hold the
+        /// frame's buffers, which are about to be freed.
+        fn retireResources(ctx: *anyopaque) void {
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
+            _ = fns.wgpuDevicePoll(s.gb.gpu.device, 1, null);
+            s.bind_cache.clear();
         }
 
-        fn retireResources(ctx: *anyopaque) void {
-            const s: *GpuSession = @ptrCast(@alignCast(ctx));
-            _ = fns.wgpuDevicePoll(s.gb.gpu.device, 1, null);
-            s.gb.bind_cache.clear();
+        fn destroy(ctx: *anyopaque) void {
+            const s: *GpuRun = @ptrCast(@alignCast(ctx));
+            s.deinitState();
+            s.gb.allocator.destroy(s);
         }
 
         const device_vtable = device_store_mod.DeviceStore.VTable{
@@ -260,9 +277,42 @@ pub const GpuBackend = struct {
             .mapSequenceStep = mapSequenceStep,
         };
 
-        const session_vtable = Session.VTable{
+        const run_vtable = backend_mod.Run.VTable{
             .execute = execute,
             .retireResources = retireResources,
+            .deinit = destroy,
+        };
+    };
+
+    /// A model's GPU state. Everything a run keeps is in its `GpuRun`; the session
+    /// holds one for callers that execute through it directly.
+    pub const GpuSession = struct {
+        gb: *Self,
+        own: GpuRun,
+
+        fn createRun(ctx: *anyopaque) tensor_store_mod.StoreError!backend_mod.Run {
+            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            const r = s.gb.allocator.create(GpuRun) catch return error.OutOfMemory;
+            r.* = .init(s.gb);
+            return r.run();
+        }
+
+        /// The session's own run. Its `deinit` is the session's to call, through
+        /// `deinitSession`.
+        fn ownRun(ctx: *anyopaque) backend_mod.Run {
+            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            return s.own.run();
+        }
+
+        fn deinitSession(ctx: *anyopaque) void {
+            const s: *GpuSession = @ptrCast(@alignCast(ctx));
+            s.own.deinitState();
+            s.gb.allocator.destroy(s);
+        }
+
+        const session_vtable = Session.VTable{
+            .createRun = createRun,
+            .ownRun = ownRun,
             .deinit = deinitSession,
         };
     };
@@ -548,7 +598,7 @@ pub const GpuBackend = struct {
         }
     };
 
-    fn runProgram(self: *Self, session: *GpuSession, prog: *const ExecutableProgram) ExecuteProgramError!void {
+    fn runProgram(self: *Self, session: *GpuRun, prog: *const ExecutableProgram) ExecuteProgramError!void {
         // A program carries the placement it was compiled for, and its host reads
         // were made explicit against that placement. Executing one compiled for
         // somewhere else would silently reintroduce undeclared host reads, so
@@ -559,8 +609,7 @@ pub const GpuBackend = struct {
             return error.Unsupported;
         }
 
-        const invocation = self.profile_invocations;
-        self.profile_invocations +|= 1;
+        const invocation = self.profile_invocations.fetchAdd(1, .monotonic);
         const profile_config = self.profile_config;
         const generic_profile = profile_config.captures(invocation);
         var profile_session: ?profile_mod.Session = if (generic_profile) profile_mod.Session.init(self.allocator, profile_config, "WebGPU program") else null;
@@ -594,7 +643,9 @@ pub const GpuBackend = struct {
                 .allocator = self.allocator,
                 .store = session.deviceStore(),
                 .control = .{ .host = session.host },
-                .scratch = &self.scratch,
+                .scratch = &session.scratch,
+                .dq_scratch = &session.dq_scratch,
+                .nt_scratch = &session.nt_scratch,
                 .tune = &self.tune,
             },
             .prog = prog,
@@ -605,13 +656,13 @@ pub const GpuBackend = struct {
         runner.cpu_track = cpu_track;
         if (timestamp_profiler) |*p| runner.frame.timestamps = p;
 
-        // Reuse pooled per-dispatch uniforms + cached bind groups this run. Safe:
-        // the prior run ended with a readback poll, so its GPU work (and all its
-        // uniform/bind-group reads) are complete before we replay them.
-        self.uniform_pool.reset();
-        self.bind_cache.reset();
-        runner.frame.uniform_pool = &self.uniform_pool;
-        runner.frame.bind_cache = &self.bind_cache;
+        // Reuse this run's pooled per-dispatch uniforms and cached bind groups.
+        // Its previous program's work was submitted before this one's uniform
+        // writes, and the queue runs it first, so rewriting them is safe.
+        session.uniform_pool.reset();
+        session.bind_cache.reset();
+        runner.frame.uniform_pool = &session.uniform_pool;
+        runner.frame.bind_cache = &session.bind_cache;
 
         const t_start: u64 = if (generic_profile) profile_mod.nowNs() else 0;
 

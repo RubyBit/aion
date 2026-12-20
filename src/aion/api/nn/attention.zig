@@ -3,83 +3,49 @@ const std = @import("std");
 
 const types = @import("../../backend/types.zig");
 const package_export = @import("../package_export.zig");
-const layer_mod = @import("layer.zig");
-const state_mod = @import("state.zig");
-const linear_mod = @import("linear.zig");
+const layer = @import("layer.zig");
+const linear = @import("linear.zig");
 
-pub const Builder = layer_mod.Builder;
-pub const TensorRef = layer_mod.TensorRef;
-pub const Tensor = layer_mod.Tensor;
-pub const LayerName = layer_mod.LayerName;
-pub const Params = state_mod.Params;
-pub const BindError = state_mod.BindError;
-pub const Linear = linear_mod.Linear;
+const Builder = layer.Builder;
+const TensorRef = layer.TensorRef;
+const Tensor = layer.Tensor;
+const Dim = layer.Dim;
+const DType = layer.DType;
+const Error = layer.Error;
+const Linear = linear.Linear;
+
 pub const OutputAlias = package_export.OutputAlias;
 pub const InputRoleDecl = package_export.InputRoleDecl;
 
-/// Rotary position embedding over `x: [batch, seq, heads, head_dim]`, driven by an
-/// i32 `positions: [batch, seq]`.
-///
-/// Stateless — the rotation is derived from `positions`, not from a parameter — so
-/// it exists to name the hyperparameters rather than to hold weights.
+/// Rotary position embedding over `x: [batch, seq, heads, head_dim]`, driven by i32
+/// `positions: [batch, seq]`. It holds no weights, so it adds no scope.
 pub const RoPE = struct {
-    opts: Options = .{},
+    /// Rotation base (`theta`).
+    base_frequency: f32 = 10000.0,
+    /// Linear position scaling for context extension (1.0 = none).
+    scale_factor: f32 = 1.0,
+    /// Fraction of each head's pairs to rotate (1.0 = all of them).
+    rope_proportion: f32 = 1.0,
 
-    const Self = @This();
-
-    pub const Options = struct {
-        /// Rotation base (`theta`). 10000 is the usual default; long-context models
-        /// raise it, and Gemma uses different bases for local vs global layers.
-        base_frequency: f32 = 10000.0,
-        /// Linear position scaling for context extension (1.0 = none).
-        scale_factor: f32 = 1.0,
-        /// Fraction of each head's pairs to rotate (1.0 = all of them).
-        rope_proportion: f32 = 1.0,
-    };
-
-    pub fn init(opts: Options) Self {
-        return .{ .opts = opts };
-    }
-
-    pub fn bind(bld: *Builder, opts: Options) Builder.Error!Self {
-        _ = bld;
-        return .{ .opts = opts };
-    }
-
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef, positions: TensorRef) Builder.Error!TensorRef {
-        return bld.rope1d(x, positions, self.opts.base_frequency, self.opts.scale_factor, self.opts.rope_proportion);
+    pub fn forward(self: RoPE, bld: *Builder, x: TensorRef, positions: TensorRef) Error!TensorRef {
+        return bld.rope1d(x, positions, self.base_frequency, self.scale_factor, self.rope_proportion);
     }
 };
 
-/// Independent 1-D RoPE per spatial axis, over consecutive head-dim slices.
-///
-/// A 2-D image patch rotates its first half by the patch's x position and its
-/// second half by its y. `head_dim` splits evenly across `positions`, and each
-/// slice is one ordinary `rope1d` — the axes never mix.
+/// Independent 1-D RoPE per spatial axis, over consecutive head-dim slices: a 2-D
+/// patch rotates its first half by its x position and its second half by its y.
 pub const AxialRoPE = struct {
-    opts: Options = .{},
+    base_frequency: f32 = 10000.0,
 
-    const Self = @This();
-
-    pub const Options = struct {
-        base_frequency: f32 = 10000.0,
-    };
-
-    pub fn init(opts: Options) Self {
-        return .{ .opts = opts };
-    }
-
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef, positions: []const TensorRef) Builder.Error!TensorRef {
-        if (positions.len == 0 or positions.len > 4) return Builder.Error.InvalidArgument;
-        const shape = bld.knownShape(x) orelse return Builder.Error.InvalidArgument;
-        const head_dim: usize = shape[shape.len - 1];
-        if (head_dim % positions.len != 0) return Builder.Error.InvalidArgument;
-        const width: usize = head_dim / positions.len;
-
+    pub fn forward(self: AxialRoPE, bld: *Builder, x: TensorRef, positions: []const TensorRef) Error!TensorRef {
+        if (positions.len == 0 or positions.len > 4) return Error.InvalidArgument;
+        const shape = try layer.shapeOf(bld, x);
+        const head_dim = shape[shape.len - 1];
+        if (head_dim % positions.len != 0) return Error.InvalidArgument;
+        const width = head_dim / positions.len;
         var parts: [4]TensorRef = undefined;
         for (positions, 0..) |pos, i| {
-            const part = try bld.sliceLastDim(x, i * width, width);
-            parts[i] = try bld.rope1d(part, pos, self.opts.base_frequency, 1.0, 1.0);
+            parts[i] = try bld.rope1d(try layer.sliceLast(bld, x, i * width, width), pos, self.base_frequency, 1.0, 1.0);
         }
         return bld.concat(parts[0..positions.len], -1);
     }
@@ -125,9 +91,8 @@ pub const KVCache = struct {
         retained_history_tokens: u32 = 0,
     };
 
-    /// Declare the cache input. `shape` is `[batch, capacity, kv_heads, head_dim]`;
-    /// the capacity entry is replaced by `opts.capacity`/`opts.capacity_symbol`.
-    pub fn bind(
+    /// Declare the cache input, `[batch, capacity, kv_heads, head_dim]`.
+    pub fn init(
         bld: *Builder,
         batch: usize,
         kv_heads: usize,
@@ -213,329 +178,167 @@ pub const KVCache = struct {
     }
 };
 
-/// Grouped-query attention — over a KV cache (decode) or a plain sequence
-/// (prefill, encoders); `attend` takes the cache indices or omits them.
+/// Grouped-query attention, over a KV cache (decode) or a plain sequence (prefill,
+/// encoders). Q, K and V are separate projections, the way checkpoints ship them;
+/// `kv_heads < heads` is grouped-query attention, `heads % kv_heads == 0`.
 ///
-/// Holds the four projections and the attention hyperparameters. Q, K and V are
-/// separate, the way checkpoints ship them.
-///
-/// Grouped-query attention falls out of `kv_heads < heads`; the op requires
-/// `heads % kv_heads == 0`.
+/// `k_proj` and `v_proj` go together: without them the layer writes no cache and
+/// attends over one another layer wrote (Gemma 4 shares one across a run of layers),
+/// and `project` gives no K or V.
 pub const Attention = struct {
     q_proj: Linear,
-    /// Null when this layer reads a cache another layer writes (see `Weights`).
-    k_proj: ?Linear,
-    v_proj: ?Linear,
+    k_proj: ?Linear = null,
+    v_proj: ?Linear = null,
     o_proj: Linear,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    /// Logit scale: `1 / sqrt(head_dim)` for textbook attention.
+    scale: f32,
+    window: Builder.AttentionWindow = .causal,
+    /// `cap * tanh(logits / cap)` on the attention logits (0 = off).
+    attn_logits_soft_cap: f32 = 0.0,
+    name: ?[]const u8 = null,
 
-    cfg: Config,
-    id: LayerName = .{},
-
-    const Self = @This();
-
-    /// `k_proj`/`v_proj` are optional, all-or-nothing: omitting them means this
-    /// layer does not write a cache, it only reads one another layer produced.
-    ///
-    /// That is a real architecture, not a packing choice — Gemma 4 shares one KV
-    /// cache across a run of layers, where only the first projects K/V and the rest
-    /// attend over it. `attend` already takes the caches as arguments, so the shared
-    /// case needs nothing else.
-    pub const Weights = struct {
-        q_proj: Linear.Weights,
-        k_proj: ?Linear.Weights = null,
-        v_proj: ?Linear.Weights = null,
-        o_proj: Linear.Weights,
-    };
-
-    pub const Config = struct {
-        heads: usize,
-        kv_heads: usize,
-        head_dim: usize,
-        /// Logit scale. Pass `1 / sqrt(head_dim)` for textbook attention; some
-        /// models fold the scale into a Q-norm instead and pass 1.0.
-        scale: f32,
-        window: Builder.AttentionWindow = .causal,
-        /// `cap * tanh(logits / cap)` on the attention logits (0 = disabled).
-        attn_logits_soft_cap: f32 = 0.0,
-    };
-
-    pub const Options = struct {
-        name: ?[]const u8 = null,
-    };
-
-    pub fn bind(bld: *Builder, params: anytype, cfg: Config, opts: Options) BindError!Self {
-        try validate(cfg);
-
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        // K and V go together: a layer with one but not the other cannot fill a
-        // cache, and would fail later with a confusing shape error instead.
-        const has_k: bool = try p.hasNested(bld, Weights, .k_proj, Linear.Weights, .weight);
-        const has_v: bool = try p.hasNested(bld, Weights, .v_proj, Linear.Weights, .weight);
-        if (has_k != has_v) return error.InvalidArgument;
-
-        return .{
-            .q_proj = try Linear.bind(bld, p.child(Weights, .q_proj), .{}),
-            .k_proj = if (has_k) try Linear.bind(bld, p.child(Weights, .k_proj), .{}) else null,
-            .v_proj = if (has_v) try Linear.bind(bld, p.child(Weights, .v_proj), .{}) else null,
-            .o_proj = try Linear.bind(bld, p.child(Weights, .o_proj), .{}),
-            .cfg = cfg,
-            .id = id,
-        };
-    }
-
-    fn validate(cfg: Config) BindError!void {
-        if (cfg.heads == 0 or cfg.kv_heads == 0 or cfg.head_dim == 0) return Builder.Error.InvalidArgument;
-        if (cfg.heads % cfg.kv_heads != 0) return Builder.Error.InvalidArgument;
-        if (!std.math.isFinite(cfg.scale)) return Builder.Error.InvalidArgument;
-    }
-
-    /// Q/K/V for this step, all reshaped to `[batch, seq, heads, head_dim]` (K/V
-    /// with `kv_heads`).
-    ///
-    /// One layout for all three, shared by projection, norms, RoPE, cache append,
-    /// and attention.
-    ///
-    /// `k`/`v` are null on a layer that only reads a shared cache — there is
-    /// nothing to append, and `attend` is handed the owning layer's cache instead.
+    /// Q, K and V in attention layout, `[batch, seq, heads, head_dim]` (K and V with
+    /// `kv_heads`): the layout norms, RoPE, the cache and attention all read.
     pub const Projected = struct {
         q: TensorRef,
         k: ?TensorRef,
         v: ?TensorRef,
     };
 
-    /// Run the projections and reshape into attention layout, without touching the
-    /// cache. Split out so a caller can insert Q/K norms or RoPE — which every
-    /// modern transformer does — between projection and attention.
-    pub fn project(self: Self, bld: *Builder, x: TensorRef) Builder.Error!Projected {
-        const q_flat: TensorRef = try self.q_proj.forward(bld, x);
+    fn check(self: Attention) Error!void {
+        if (self.heads == 0 or self.kv_heads == 0 or self.head_dim == 0) return Error.InvalidArgument;
+        if (self.heads % self.kv_heads != 0) return Error.InvalidArgument;
+        if ((self.k_proj == null) != (self.v_proj == null)) return Error.InvalidArgument;
+        if (!std.math.isFinite(self.scale)) return Error.InvalidArgument;
+    }
 
-        const rank: usize = (bld.knownShape(q_flat) orelse return Builder.Error.InvalidArgument).len;
-        if (rank < 2) return Builder.Error.InvalidArgument;
-        // Batch and sequence are carried over as they are, so an axis the caller
-        // declared free stays free through the reshape. Reading them off the value
-        // rather than taking them as configuration is the whole point: the layer
-        // never has to be told which of its axes vary.
-        const batch: Builder.Dim = try bld.dimAt(q_flat, 0);
-        const seq: Builder.Dim = if (rank >= 3) try bld.dimAt(q_flat, 1) else .{ .size = 1 };
+    /// Project and split into heads, without touching a cache: Q/K norms and RoPE
+    /// go between this and `attend`.
+    pub fn project(self: Attention, bld: *Builder, x: TensorRef) Error!Projected {
+        try self.check();
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const q = try layer.at(self.q_proj, "q_proj").forward(bld, x);
+        const k = if (self.k_proj) |p| try layer.at(p, "k_proj").forward(bld, x) else null;
+        const v = if (self.v_proj) |p| try layer.at(p, "v_proj").forward(bld, x) else null;
 
-        const heads: Builder.Dim = .{ .size = self.cfg.heads };
-        const kv_heads: Builder.Dim = .{ .size = self.cfg.kv_heads };
-        const head_dim: Builder.Dim = .{ .size = self.cfg.head_dim };
-
-        const kv_dims = [_]Builder.Dim{ batch, seq, kv_heads, head_dim };
-
+        // Batch and sequence carry over as authored, so a free axis stays free.
+        const dims = try layer.Dims.of(bld, q);
+        if (dims.len < 2) return Error.InvalidArgument;
+        const batch = dims.buf[0];
+        const seq: Dim = if (dims.len >= 3) dims.buf[1] else .{ .size = 1 };
+        const kv_shape = [_]Dim{ batch, seq, .{ .size = self.kv_heads }, .{ .size = self.head_dim } };
         return .{
-            .q = try bld.reshapeDims(q_flat, &[_]Builder.Dim{ batch, seq, heads, head_dim }),
-            .k = if (self.k_proj) |k_lin| try bld.reshapeDims(try k_lin.forward(bld, x), &kv_dims) else null,
-            .v = if (self.v_proj) |v_lin| try bld.reshapeDims(try v_lin.forward(bld, x), &kv_dims) else null,
+            .q = try layer.reshape(bld, q, &.{ batch, seq, .{ .size = self.heads }, .{ .size = self.head_dim } }),
+            .k = if (k) |t| try layer.reshape(bld, t, &kv_shape) else null,
+            .v = if (v) |t| try layer.reshape(bld, t, &kv_shape) else null,
         };
     }
 
-    /// Attend `q` against k/v, then apply the output projection.
-    ///
-    /// `q` is `[batch, seq, heads, head_dim]`; `k`/`v` are `[batch, t, kv_heads,
-    /// head_dim]` — the refs `KVCache.append` returns, or this layer's own
-    /// whole-sequence K/V when there is no cache.
-    ///
-    /// The controls are independent. `query_positions` defaults to each query's
-    /// row index and `kv_lengths` defaults to `t`. Causal attention with unequal
-    /// query/key lengths therefore requires explicit query positions.
+    /// Attend `q` over `k` and `v` (`[batch, t, kv_heads, head_dim]`), then project
+    /// out. `query_positions` defaults to each query's row and `kv_lengths` to `t`,
+    /// so causal attention with unequal query and key lengths needs the positions.
     pub fn attend(
-        self: Self,
+        self: Attention,
         bld: *Builder,
         q: TensorRef,
         k: TensorRef,
         v: TensorRef,
         query_positions: ?TensorRef,
         kv_lengths: ?TensorRef,
-    ) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-
-        const attn: TensorRef = try bld.attention(
-            q,
-            k,
-            v,
-            query_positions,
-            kv_lengths,
-            self.cfg.scale,
-            self.cfg.window,
-            self.cfg.attn_logits_soft_cap,
-        );
-
-        const dims: []const usize = bld.knownShape(attn) orelse return Builder.Error.InvalidArgument;
-        if (dims.len != 4) return Builder.Error.InvalidArgument;
-        // Heads are merged back into one feature axis; batch and sequence carry over.
-        const flat: TensorRef = try bld.reshapeDims(attn, &[_]Builder.Dim{
-            try bld.dimAt(attn, 0),
-            try bld.dimAt(attn, 1),
-            .{ .size = dims[2] * dims[3] },
-        });
-        return self.o_proj.forward(bld, flat);
+    ) Error!TensorRef {
+        try self.check();
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const out = try bld.attention(q, k, v, query_positions, kv_lengths, self.scale, self.window, self.attn_logits_soft_cap);
+        // Heads merge back into one feature axis; batch and time carry over.
+        const dims = try layer.Dims.of(bld, out);
+        const shape = try layer.shapeOf(bld, out);
+        if (dims.len != 4) return Error.InvalidArgument;
+        const flat = try layer.reshape(bld, out, &.{ dims.buf[0], dims.buf[1], .{ .size = shape[2] * shape[3] } });
+        return layer.at(self.o_proj, "o_proj").forward(bld, flat);
     }
 };
 
-/// Relative-position multi-head self-attention (Transformer-XL / Conformer style).
+/// Relative-position multi-head self-attention (Transformer-XL, Conformer).
 ///
-/// Inputs are head-second `[batch, heads, time, head_dim]`. `pos_emb` is the
-/// already-projected `[heads, 2*T-1, head_dim]` table (see `initializers.relPosTable`),
-/// and `pos_bias_u`/`pos_bias_v` are the two `[heads, head_dim]` learned biases.
+/// `pos_emb` is the projected `[heads, P, head_dim]` table and `pos_bias_u`,
+/// `pos_bias_v` the `[heads, head_dim]` learned biases; `heads` and `head_dim` are
+/// read off `pos_emb`, so nothing can disagree with it. A `mask`, for what a window
+/// cannot say (streaming padding), is a graph value, so it is passed per call: a
+/// layer holds weights and settings only.
 pub const RelPosSelfAttention = struct {
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
     o_proj: Linear,
-
-    pos_emb: TensorRef,
-    pos_bias_u: TensorRef,
-    pos_bias_v: TensorRef,
-    mask: ?TensorRef,
-
-    heads: usize,
-    head_dim: usize,
+    pos_emb: Tensor,
+    pos_bias_u: Tensor,
+    pos_bias_v: Tensor,
+    /// Logit scale, usually `1 / sqrt(head_dim)`.
     scale: f32,
     window: Builder.AttentionWindow = .full,
-    relative_zero_index: usize,
-    attn_logits_soft_cap: f32 = 0,
-    id: LayerName = .{},
+    /// Null is the middle row, for a symmetric table.
+    relative_zero_index: ?usize = null,
+    attn_logits_soft_cap: f32 = 0.0,
+    name: ?[]const u8 = null,
 
-    const Self = @This();
-
-    /// A tree mixing sub-layers and plain parameters: the four projections are
-    /// `Linear`s, the position table and biases are tensors of this layer's own.
-    pub const Weights = struct {
-        linear_q: Linear.Weights,
-        linear_k: Linear.Weights,
-        linear_v: Linear.Weights,
-        linear_out: Linear.Weights,
-        pos_emb: Tensor,
-        pos_bias_u: Tensor,
-        pos_bias_v: Tensor,
-        /// An additive mask is a parameter like any other, so it simply may or may
-        /// not be in the source.
-        mask: ?Tensor = null,
-    };
-
-    /// No `heads`: it is `pos_emb`'s dim 0, like `head_dim` is its dim 2.
-    pub const Config = struct {
-        /// Logit scale, usually `1 / sqrt(head_dim)`.
-        scale: f32,
-        window: Builder.AttentionWindow = .full,
-        /// Null selects the middle row, suitable for symmetric full tables.
-        relative_zero_index: ?usize = null,
-        attn_logits_soft_cap: f32 = 0,
-    };
-
-    pub const Options = struct {
-        name: ?[]const u8 = null,
-    };
-
-    pub fn bind(bld: *Builder, params: anytype, cfg: Config, opts: Options) BindError!Self {
-        if (!std.math.isFinite(cfg.scale) or !std.math.isFinite(cfg.attn_logits_soft_cap) or cfg.attn_logits_soft_cap < 0) return error.InvalidArgument;
-
-        var src = state_mod.binding(Weights, params);
-        const p: Params = src.params();
-
-        const id, const scope = try LayerName.open(Self, bld, p.name orelse opts.name);
-        defer bld.endScope(scope);
-
-        const pos_emb = try p.get(bld, Weights, .pos_emb);
-        const pos_bias_u = try p.get(bld, Weights, .pos_bias_u);
-        const pos_bias_v = try p.get(bld, Weights, .pos_bias_v);
-
-        // `heads` and `head_dim` come off `pos_emb` ([heads, P, head_dim]); the biases
-        // must agree with it. Nothing declares the head count separately, so nothing
-        // can disagree with the weights.
-        const pe = bld.knownShape(pos_emb) orelse return error.InvalidArgument;
-        if (pe.len != 3 or pe[0] == 0 or pe[2] == 0) return error.InvalidArgument;
-        for ([_]TensorRef{ pos_bias_u, pos_bias_v }) |bias| {
-            const bs = bld.knownShape(bias) orelse return error.InvalidArgument;
-            if (bs.len != 2 or bs[0] != pe[0] or bs[1] != pe[2]) return error.InvalidArgument;
-        }
-
-        return .{
-            .q_proj = try Linear.bind(bld, p.child(Weights, .linear_q), .{}),
-            .k_proj = try Linear.bind(bld, p.child(Weights, .linear_k), .{}),
-            .v_proj = try Linear.bind(bld, p.child(Weights, .linear_v), .{}),
-            .o_proj = try Linear.bind(bld, p.child(Weights, .linear_out), .{}),
-            .pos_emb = pos_emb,
-            .pos_bias_u = pos_bias_u,
-            .pos_bias_v = pos_bias_v,
-            .mask = try p.getOpt(bld, Weights, .mask),
-            .heads = pe[0],
-            .head_dim = pe[2],
-            .scale = cfg.scale,
-            .window = cfg.window,
-            .relative_zero_index = cfg.relative_zero_index orelse (pe[1] / 2),
-            .attn_logits_soft_cap = cfg.attn_logits_soft_cap,
-            .id = id,
-        };
-    }
-
-    /// Q/K/V for this step, each `[batch, time, heads, head_dim]`.
     pub const Projected = struct { q: TensorRef, k: TensorRef, v: TensorRef };
 
-    /// Run the three projections and split them into heads, without attending.
-    ///
-    /// Split out for the same reason `Attention.project` is: a streaming
-    /// encoder prepends cached K/V from earlier chunks between projection and
-    /// attention, so the two cannot be one step.
-    pub fn project(self: Self, bld: *Builder, x: TensorRef) Builder.Error!Projected {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
+    fn heads(self: RelPosSelfAttention) Error![2]usize {
+        const pe = self.pos_emb.shape;
+        if (pe.len != 3 or pe[0] == 0 or pe[2] == 0) return Error.InvalidArgument;
+        return .{ pe[0], pe[2] };
+    }
 
-        const dims: []const usize = bld.knownShape(x) orelse return Builder.Error.InvalidArgument;
-        if (dims.len != 3) return Builder.Error.InvalidArgument;
-
-        // Batch and time carry whatever freedom `x` has; see `Attention.project`.
-        const head_shape = [_]Builder.Dim{
-            try bld.dimAt(x, 0),
-            try bld.dimAt(x, 1),
-            .{ .size = self.heads },
-            .{ .size = self.head_dim },
-        };
+    /// Q, K and V split into heads, `[batch, time, heads, head_dim]` each; a streaming
+    /// encoder puts cached K and V in front between this and `attend`.
+    pub fn project(self: RelPosSelfAttention, bld: *Builder, x: TensorRef) Error!Projected {
+        const h, const d = try self.heads();
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const xd = try layer.Dims.of(bld, x);
+        if (xd.len < 2) return Error.InvalidArgument;
+        const head_shape = [_]Dim{ xd.buf[0], xd.buf[1], .{ .size = h }, .{ .size = d } };
         return .{
-            .q = try bld.reshapeDims(try self.q_proj.forward(bld, x), &head_shape),
-            .k = try bld.reshapeDims(try self.k_proj.forward(bld, x), &head_shape),
-            .v = try bld.reshapeDims(try self.v_proj.forward(bld, x), &head_shape),
+            .q = try layer.reshape(bld, try layer.at(self.q_proj, "q_proj").forward(bld, x), &head_shape),
+            .k = try layer.reshape(bld, try layer.at(self.k_proj, "k_proj").forward(bld, x), &head_shape),
+            .v = try layer.reshape(bld, try layer.at(self.v_proj, "v_proj").forward(bld, x), &head_shape),
         };
     }
 
-    /// Attend `q` against `k`/`v`, then apply the output projection. `k`/`v` may be
-    /// longer than `q` along time — that is what attending over cached history is.
-    pub fn attend(self: Self, bld: *Builder, q: TensorRef, k: TensorRef, v: TensorRef) Builder.Error!TensorRef {
-        const scope = try self.id.enter(bld);
-        defer bld.endScope(scope);
-
-        const attn: TensorRef = try bld.relPosMHA(
+    /// Attend and project out. `k` and `v` may be longer than `q` along time: that
+    /// is attending over cached history.
+    pub fn attend(self: RelPosSelfAttention, bld: *Builder, q: TensorRef, k: TensorRef, v: TensorRef, mask: ?TensorRef) Error!TensorRef {
+        const h, const d = try self.heads();
+        if (!std.math.isFinite(self.scale) or !std.math.isFinite(self.attn_logits_soft_cap)) return Error.InvalidArgument;
+        const scope = try layer.enter(bld, self.name);
+        defer layer.leave(bld, scope);
+        const out = try bld.relPosMHA(
             q,
             k,
             v,
-            self.pos_emb,
-            self.pos_bias_u,
-            self.pos_bias_v,
-            self.mask,
+            try layer.weight(bld, self.pos_emb, "pos_emb", null),
+            try layer.weight(bld, self.pos_bias_u, "pos_bias_u", null),
+            try layer.weight(bld, self.pos_bias_v, "pos_bias_v", null),
+            mask,
             self.scale,
             self.window,
-            self.relative_zero_index,
+            self.relative_zero_index orelse (self.pos_emb.shape[1] / 2),
             self.attn_logits_soft_cap,
         );
-        const flat: TensorRef = try bld.reshapeDims(attn, &[_]Builder.Dim{
-            try bld.dimAt(attn, 0),
-            try bld.dimAt(attn, 1),
-            .{ .size = self.heads * self.head_dim },
-        });
-        return self.o_proj.forward(bld, flat);
+        const od = try layer.Dims.of(bld, out);
+        if (od.len < 2) return Error.InvalidArgument;
+        const flat = try layer.reshape(bld, out, &.{ od.buf[0], od.buf[1], .{ .size = h * d } });
+        return layer.at(self.o_proj, "o_proj").forward(bld, flat);
     }
 
-    /// `x` is `[batch, time, model_dim]`; returns the same shape.
-    pub fn forward(self: Self, bld: *Builder, x: TensorRef) Builder.Error!TensorRef {
+    /// `x` is `[batch, time, heads * head_dim]`; so is the result.
+    pub fn forward(self: RelPosSelfAttention, bld: *Builder, x: TensorRef, mask: ?TensorRef) Error!TensorRef {
         const p = try self.project(bld, x);
-        return self.attend(bld, p.q, p.k, p.v);
+        return self.attend(bld, p.q, p.k, p.v, mask);
     }
 };

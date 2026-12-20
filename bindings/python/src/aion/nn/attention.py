@@ -7,10 +7,10 @@ from typing import Optional
 
 from ..dtype import float16, float32
 from ..types import AttentionWindow, DTypeLike
-from ..builder import Builder, TensorRef, WeightData
+from ..builder import Builder, TensorRef
 from ..enums import AionInputRoleKind
 from .layers import Linear, _shape_of
-from .module import Module, Parameter, builder_of
+from .module import Module, WeightArg, as_parameter, builder_of
 
 
 class RoPE(Module):
@@ -172,11 +172,11 @@ class Attention(Module):
 
     def __init__(
         self,
-        q_proj: WeightData,
-        o_proj: WeightData,
+        q_proj: WeightArg,
+        o_proj: WeightArg,
         *,
-        k_proj: Optional[WeightData] = None,
-        v_proj: Optional[WeightData] = None,
+        k_proj: Optional[WeightArg] = None,
+        v_proj: Optional[WeightArg] = None,
         heads: int,
         kv_heads: int,
         head_dim: int,
@@ -283,22 +283,22 @@ class RelPosSelfAttention(Module):
     the host — and `pos_bias_u`/`pos_bias_v` are the two `[heads, head_dim]` learned
     biases. `head_dim` comes off `pos_emb`, so it cannot disagree with it.
 
-    `mask` is a value rather than a weight: it is geometry, identical for every layer,
-    so the caller binds it once and hands the same one to all of them.
+    A `mask`, for what a window cannot say (streaming padding), is a graph value,
+    so it is given per call (`attend`, `forward`), not held: a layer holds weights
+    and settings only, and so works in any builder.
     """
 
     def __init__(
         self,
-        q: WeightData,
-        k: WeightData,
-        v: WeightData,
-        o: WeightData,
-        pos_emb: WeightData,
-        pos_bias_u: WeightData,
-        pos_bias_v: WeightData,
+        q: WeightArg,
+        k: WeightArg,
+        v: WeightArg,
+        o: WeightArg,
+        pos_emb: WeightArg,
+        pos_bias_u: WeightArg,
+        pos_bias_v: WeightArg,
         *,
         scale: float,
-        mask: Optional[TensorRef] = None,
         window: AttentionWindow = AttentionWindow.FULL,
         relative_zero_index: Optional[int] = None,
         attn_logits_soft_cap: float = 0.0,
@@ -316,7 +316,6 @@ class RelPosSelfAttention(Module):
         self.heads = int(pe[0])
         self.head_dim = int(pe[2])
         self.scale = float(scale)
-        self.mask = mask
         self.window = window
         self.relative_zero_index = int(pe[1] // 2 if relative_zero_index is None else relative_zero_index)
         self.attn_logits_soft_cap = float(attn_logits_soft_cap)
@@ -325,9 +324,9 @@ class RelPosSelfAttention(Module):
         self.k_proj = Linear(k, dtype=dtype)
         self.v_proj = Linear(v, dtype=dtype)
         self.o_proj = Linear(o, dtype=dtype)
-        self.pos_emb = Parameter(pos_emb, dtype=float32)
-        self.pos_bias_u = Parameter(pos_bias_u, dtype=float32)
-        self.pos_bias_v = Parameter(pos_bias_v, dtype=float32)
+        self.pos_emb = as_parameter(pos_emb, dtype=float32)
+        self.pos_bias_u = as_parameter(pos_bias_u, dtype=float32)
+        self.pos_bias_v = as_parameter(pos_bias_v, dtype=float32)
 
     def project(self, x: TensorRef) -> tuple[TensorRef, TensorRef, TensorRef]:
         """Q/K/V split into heads, `[batch, time, heads, head_dim]` each.
@@ -346,7 +345,9 @@ class RelPosSelfAttention(Module):
                 b.reshape(self.v_proj(x), head_shape),
             )
 
-    def attend(self, q: TensorRef, k: TensorRef, v: TensorRef) -> TensorRef:
+    def attend(
+        self, q: TensorRef, k: TensorRef, v: TensorRef, mask: Optional[TensorRef] = None
+    ) -> TensorRef:
         """Attend and project out. `k`/`v` may be longer than `q` along time — that
         is what attending over cached history is."""
         b = builder_of(q)
@@ -356,7 +357,7 @@ class RelPosSelfAttention(Module):
                 self.pos_emb.value(b, "pos_emb"),
                 self.pos_bias_u.value(b, "pos_bias_u"),
                 self.pos_bias_v.value(b, "pos_bias_v"),
-                self.mask,
+                mask,
                 scale=self.scale,
                 window=self.window,
                 relative_zero_index=self.relative_zero_index,
@@ -366,6 +367,6 @@ class RelPosSelfAttention(Module):
                 b.reshape(att, (*att.dims[:2], self.heads * self.head_dim))
             )
 
-    def forward(self, x: TensorRef) -> TensorRef:
+    def forward(self, x: TensorRef, mask: Optional[TensorRef] = None) -> TensorRef:
         """`x` is `[batch, time, heads * head_dim]`; returns the same shape."""
-        return self.attend(*self.project(x))
+        return self.attend(*self.project(x), mask=mask)

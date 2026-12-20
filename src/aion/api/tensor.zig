@@ -57,39 +57,6 @@ pub const Tensor = struct {
         return self.shape;
     }
 
-    /// Migrate this tensor to `sel` (move semantics: the source-device copy is
-    /// freed), in the layout the target device takes. `.gpu = i` requires that
-    /// GPU to be registered on the owning `Context`. Idempotent when already there.
-    /// After the move, host `read`/`write` require migrating back with `.to(.cpu)`.
-    pub fn to(self: *Self, sel: DeviceSelector) StorageError!void {
-        const target: DeviceRef = switch (sel) {
-            .cpu => .{ .kind = .cpu },
-            .gpu => |idx| blk: {
-                if (idx > 255) return StorageError.InvalidArgument;
-                break :blk .{ .kind = .gpu, .index = @intCast(idx) };
-            },
-        };
-
-        const t = try self.store.getConst(self.id);
-        if (t.device.eql(target)) return;
-        const dev = self.store.deviceMemoryFor(target);
-        if (target.kind != .cpu and dev == null) return StorageError.InvalidArgument; // GPU not registered
-
-        try self.store.moveTensor(self.id, target, dev);
-
-        // The metadata slice may have been reallocated by the move; refresh caches.
-        const nt = try self.store.getConst(self.id);
-        self.dtype = nt.dtype;
-        self.shape = nt.shape;
-    }
-
-    /// The device this tensor is currently resident on.
-    ///
-    /// A tensor lives on exactly one device at a time; migrate with `to`.
-    pub fn device(self: Self) StorageError!DeviceRef {
-        return self.store.tensorDevice(self.id);
-    }
-
     pub fn elemCount(self: Self) StorageError!usize {
         var count: usize = 1;
         for (self.shape) |d| {

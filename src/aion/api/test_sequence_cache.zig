@@ -117,6 +117,8 @@ fn runSchedule(
         .growable = spec.growable,
     } });
     defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
 
     var pos: usize = 0;
     for (chunks) |width| {
@@ -133,12 +135,12 @@ fn runSchedule(
                 kv[s * head_dim + d] = sample(pos + s, d, 2);
             }
         }
-        try model.bindInput("tokens", try ctx.from(&.{ 1, width }, tokens));
-        try model.bindInput("q", try ctx.fromF32(&.{ 1, width, 1, head_dim }, q));
-        try model.bindInput("kv", try ctx.fromF32(&.{ 1, width, 1, head_dim }, kv));
-        try model.run();
+        const given_1 = try ctx.from(&.{ 1, width }, tokens);
+        const given_2 = try ctx.fromF32(&.{ 1, width, 1, head_dim }, q);
+        const given_3 = try ctx.fromF32(&.{ 1, width, 1, head_dim }, kv);
+        try session.run(&.{ .{ .name = "tokens", .value = .{ .tensor = given_1 } }, .{ .name = "q", .value = .{ .tensor = given_2 } }, .{ .name = "kv", .value = .{ .tensor = given_3 } } });
 
-        const got = try model.outputTensor("out");
+        const got = try session.outputTensor("out");
         const values = try allocator.alloc(f32, width * head_dim);
         defer allocator.free(values);
         try got.read(values);

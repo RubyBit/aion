@@ -18,8 +18,7 @@ from .context import Context
 from .device import DeviceLike
 from .dtype import float32, normalize_dtype
 from .enums import AionDType
-from .model import LoadedModel
-from .tensor import Tensor
+from .model import Model
 from .types import DTypeLike
 
 @dataclass(frozen=True)
@@ -110,8 +109,8 @@ def compile(
     *specs: InputSpec,
     device: DeviceLike = None,
     ctx: Context | None = None,
-) -> LoadedModel:
-    """Trace `module`'s `forward` once and compile it to a `LoadedModel`.
+) -> Model:
+    """Trace `module`'s `forward` once and compile it to a `Model`.
 
     ``aion.compile(module, spec(...), ...)``. Inputs are built from the specs and
     passed to `forward` as `TensorRef`s, so a module composes the same ops a raw

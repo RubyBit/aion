@@ -95,7 +95,7 @@ def relpos(b: aion.Builder) -> None:
     x = b.input((1, 5, 8)).rename("x")
     mask = b.input((5, 5)).rename("mask")
     layer = nn.RelPosSelfAttention(w(51, 8, 8), w(52, 8, 8), w(53, 8, 8), w(54, 8, 8),
-                                   w(55, 2, 9, 4), w(56, 2, 4), w(57, 2, 4), scale=0.5, name="self_attn")
+                                   w(55, 2, 4, 9), w(56, 2, 4), w(57, 2, 4), scale=0.5, name="self_attn")
     b.mark_output(layer(x, mask=mask), "y")
 
 

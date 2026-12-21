@@ -3,7 +3,7 @@
 
 Each test authors a tiny graph via the C-ABI Builder, compiles it, runs it, and
 checks against a numpy reference. Ops needing large real-model shapes/oracles
-(conv2d, stft/rfft, attention/relpos, sequence_append,
+(conv2d, stft/rfft, sequence_append,
 scatter_row) are covered by the converter parity harnesses in Stage 4.
 """
 from __future__ import annotations
@@ -371,3 +371,55 @@ def test_diagnostic_message_names_the_failing_entry_point(ctx):
     assert message.startswith("builder_op: ")
     # The core labels the call site; the binding must not label it again.
     assert message.count("builder_op") == 1
+
+
+def _attention_reference(q, k, v, rel, zero, bias, scale, cap, window):
+    """Attention's documented score, one (head, query) at a time, in float64."""
+    _, tq, hq, _ = q.shape
+    _, t, hkv, _ = k.shape
+    left, right = window
+    out = np.zeros(q.shape[:3] + (v.shape[3],))
+    for h in range(hq):
+        g = h // (hq // hkv)
+        for i in range(tq):
+            pos = t - tq + i
+            keys = range(max(0, pos - left), min(t, pos + 1 + right))
+            s = []
+            for j in keys:
+                x = float(q[0, i, h] @ k[0, j, g])
+                if rel is not None and 0 <= zero + j - pos < rel.shape[3]:
+                    x += rel[0, h, i, zero + j - pos]
+                x *= scale
+                if cap > 0:
+                    x = cap * np.tanh(x / cap)
+                if bias is not None:
+                    x += bias[0, h % bias.shape[1], i, j]
+                s.append(x)
+            w = np.exp(np.array(s) - max(s))
+            out[0, i, h] = (w / w.sum()) @ v[0, list(keys), g]
+    return out
+
+
+@pytest.mark.parametrize("tq", [6, 2])
+@pytest.mark.parametrize("cap", [0.0, 3.0])
+@pytest.mark.parametrize("left", [2, 99])
+def test_attention_rel_and_bias_match_numpy(ctx, tq, cap, left):
+    """`rel` joins the score inside the scale at `zero + key - query`, a table
+    narrower than the window adds nothing past its edge, the soft cap follows,
+    then `bias`; queries default to the last keys."""
+    rng = np.random.default_rng(tq * 100 + left)
+    t, hq, hkv, d, p_len, zero = 6, 4, 2, 8, 5, 3
+    q = rng.standard_normal((1, tq, hq, d)).astype(np.float32)
+    k = rng.standard_normal((1, t, hkv, d)).astype(np.float32)
+    v = rng.standard_normal((1, t, hkv, d)).astype(np.float32)
+    rel = rng.standard_normal((1, hq, tq, p_len)).astype(np.float32)
+    bias = rng.standard_normal((1, hq, tq, t)).astype(np.float32)
+    window = aion.AttentionWindow.sliding(left)
+    with Builder(ctx) as b:
+        ins = {n: b.input(x.shape).rename(n) for n, x in (("q", q), ("k", k), ("v", v), ("rel", rel), ("bias", bias))}
+        y = b.attention(ins["q"], ins["k"], ins["v"], rel=ins["rel"], rel_zero_index=zero, bias=ins["bias"],
+                        scale=0.4, window=window, attn_logits_soft_cap=cap)
+        m = b.compile({"y": y})
+        got = m.session().run({"q": q, "k": k, "v": v, "rel": rel, "bias": bias})["y"]
+    want = _attention_reference(q, k, v, rel, zero, bias, 0.4, cap, (left, 0))
+    np.testing.assert_allclose(got, want, atol=2e-5)

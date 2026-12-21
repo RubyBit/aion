@@ -188,7 +188,7 @@ class ConformerLayer(nn.Module):
         # folded on the host once per layer rather than emitted as two ops.
         p_len = 2 * t_kv - 1
         pe_proj = ((sinusoidal_pe(t_kv, D_MODEL) @ get(f"{pf}.self_attn.linear_pos.weight").T)
-                   .reshape(p_len, N_HEADS, HEAD_DIM).transpose(1, 0, 2))
+                   .reshape(p_len, N_HEADS, HEAD_DIM).transpose(1, 2, 0))
 
         self.norm_feed_forward1 = ln(loader, f"{pf}.norm_feed_forward1", "norm_feed_forward1")
         self.feed_forward1 = nn.FeedForward(

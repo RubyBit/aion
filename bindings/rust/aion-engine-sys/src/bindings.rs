@@ -818,30 +818,29 @@ impl AionOp {
     pub const AION_OP_LAYERNORM: AionOp = AionOp(4);
     pub const AION_OP_RMSNORM: AionOp = AionOp(5);
     pub const AION_OP_ATTENTION: AionOp = AionOp(6);
-    pub const AION_OP_RELPOS_MHA: AionOp = AionOp(7);
-    pub const AION_OP_CONV1D: AionOp = AionOp(8);
-    pub const AION_OP_CONV2D: AionOp = AionOp(9);
-    pub const AION_OP_COPY: AionOp = AionOp(10);
-    pub const AION_OP_ROPE1D: AionOp = AionOp(11);
-    pub const AION_OP_SEQUENCE_APPEND: AionOp = AionOp(12);
-    pub const AION_OP_REDUCE: AionOp = AionOp(13);
-    pub const AION_OP_CONCAT: AionOp = AionOp(14);
-    pub const AION_OP_RESHAPE: AionOp = AionOp(15);
-    pub const AION_OP_SQUEEZE: AionOp = AionOp(16);
-    pub const AION_OP_UNSQUEEZE: AionOp = AionOp(17);
-    pub const AION_OP_PERMUTE: AionOp = AionOp(18);
-    pub const AION_OP_SLICE: AionOp = AionOp(19);
-    pub const AION_OP_PAD: AionOp = AionOp(20);
-    pub const AION_OP_RFFT: AionOp = AionOp(21);
-    pub const AION_OP_STFT: AionOp = AionOp(22);
-    pub const AION_OP_CAST: AionOp = AionOp(23);
-    pub const AION_OP_ARGMAX: AionOp = AionOp(24);
-    pub const AION_OP_SCATTER_ROW: AionOp = AionOp(25);
-    pub const AION_OP_GATHER: AionOp = AionOp(26);
-    pub const AION_OP_DIM: AionOp = AionOp(27);
-    pub const AION_OP_IOTA: AionOp = AionOp(28);
-    pub const AION_OP_MAXPOOL2D: AionOp = AionOp(29);
-    pub const AION_OP_WHERE: AionOp = AionOp(30);
+    pub const AION_OP_CONV1D: AionOp = AionOp(7);
+    pub const AION_OP_CONV2D: AionOp = AionOp(8);
+    pub const AION_OP_COPY: AionOp = AionOp(9);
+    pub const AION_OP_ROPE1D: AionOp = AionOp(10);
+    pub const AION_OP_SEQUENCE_APPEND: AionOp = AionOp(11);
+    pub const AION_OP_REDUCE: AionOp = AionOp(12);
+    pub const AION_OP_CONCAT: AionOp = AionOp(13);
+    pub const AION_OP_RESHAPE: AionOp = AionOp(14);
+    pub const AION_OP_SQUEEZE: AionOp = AionOp(15);
+    pub const AION_OP_UNSQUEEZE: AionOp = AionOp(16);
+    pub const AION_OP_PERMUTE: AionOp = AionOp(17);
+    pub const AION_OP_SLICE: AionOp = AionOp(18);
+    pub const AION_OP_PAD: AionOp = AionOp(19);
+    pub const AION_OP_RFFT: AionOp = AionOp(20);
+    pub const AION_OP_STFT: AionOp = AionOp(21);
+    pub const AION_OP_CAST: AionOp = AionOp(22);
+    pub const AION_OP_ARGMAX: AionOp = AionOp(23);
+    pub const AION_OP_SCATTER_ROW: AionOp = AionOp(24);
+    pub const AION_OP_GATHER: AionOp = AionOp(25);
+    pub const AION_OP_DIM: AionOp = AionOp(26);
+    pub const AION_OP_IOTA: AionOp = AionOp(27);
+    pub const AION_OP_MAXPOOL2D: AionOp = AionOp(28);
+    pub const AION_OP_WHERE: AionOp = AionOp(29);
 }
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -881,22 +880,21 @@ pub union AionOpAttr {
     pub softmax: AionOpAttr__bindgen_ty_5,
     pub norm: AionOpAttr__bindgen_ty_6,
     pub attention: AionOpAttr__bindgen_ty_7,
-    pub relpos_mha: AionOpAttr__bindgen_ty_8,
-    pub conv1d: AionOpAttr__bindgen_ty_9,
-    pub conv2d: AionOpAttr__bindgen_ty_10,
-    pub rope1d: AionOpAttr__bindgen_ty_11,
-    pub reduce: AionOpAttr__bindgen_ty_12,
-    pub concat: AionOpAttr__bindgen_ty_13,
-    pub reshape: AionOpAttr__bindgen_ty_14,
-    pub squeeze: AionOpAttr__bindgen_ty_15,
-    pub unsqueeze: AionOpAttr__bindgen_ty_16,
-    pub slice: AionOpAttr__bindgen_ty_17,
-    pub stft: AionOpAttr__bindgen_ty_18,
-    pub cast: AionOpAttr__bindgen_ty_19,
-    pub argmax: AionOpAttr__bindgen_ty_20,
-    pub gather: AionOpAttr__bindgen_ty_21,
-    pub permute: AionOpAttr__bindgen_ty_22,
-    pub pad: AionOpAttr__bindgen_ty_23,
+    pub conv1d: AionOpAttr__bindgen_ty_8,
+    pub conv2d: AionOpAttr__bindgen_ty_9,
+    pub rope1d: AionOpAttr__bindgen_ty_10,
+    pub reduce: AionOpAttr__bindgen_ty_11,
+    pub concat: AionOpAttr__bindgen_ty_12,
+    pub reshape: AionOpAttr__bindgen_ty_13,
+    pub squeeze: AionOpAttr__bindgen_ty_14,
+    pub unsqueeze: AionOpAttr__bindgen_ty_15,
+    pub slice: AionOpAttr__bindgen_ty_16,
+    pub stft: AionOpAttr__bindgen_ty_17,
+    pub cast: AionOpAttr__bindgen_ty_18,
+    pub argmax: AionOpAttr__bindgen_ty_19,
+    pub gather: AionOpAttr__bindgen_ty_20,
+    pub permute: AionOpAttr__bindgen_ty_21,
+    pub pad: AionOpAttr__bindgen_ty_22,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1056,15 +1054,18 @@ pub struct AionOpAttr__bindgen_ty_7 {
     pub attn_logits_soft_cap: f32,
     pub has_query_positions: u8,
     pub has_kv_lengths: u8,
+    pub has_rel: u8,
+    pub has_bias: u8,
+    pub rel_zero_index: usize,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of AionOpAttr__bindgen_ty_7",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_7>() - 24usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_7>() - 32usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_7",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_7>() - 4usize];
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_7>() - 8usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_7::scale",
     ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_7, scale) - 0usize];
@@ -1080,39 +1081,19 @@ const _: () = {
     [
         "Offset of field: AionOpAttr__bindgen_ty_7::has_kv_lengths",
     ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_7, has_kv_lengths) - 21usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_7::has_rel",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_7, has_rel) - 22usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_7::has_bias",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_7, has_bias) - 23usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_7::rel_zero_index",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_7, rel_zero_index) - 24usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_8 {
-    pub scale: f32,
-    pub window: AionAttentionWindow,
-    pub relative_zero_index: usize,
-    pub attn_logits_soft_cap: f32,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    [
-        "Size of AionOpAttr__bindgen_ty_8",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_8>() - 32usize];
-    [
-        "Alignment of AionOpAttr__bindgen_ty_8",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_8>() - 8usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_8::scale",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, scale) - 0usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_8::window",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, window) - 4usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_8::relative_zero_index",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, relative_zero_index) - 16usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_8::attn_logits_soft_cap",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, attn_logits_soft_cap) - 24usize];
-};
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_9 {
     pub stride: usize,
     pub dilation: usize,
     pub pad_left: usize,
@@ -1123,33 +1104,33 @@ pub struct AionOpAttr__bindgen_ty_9 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
-        "Size of AionOpAttr__bindgen_ty_9",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_9>() - 48usize];
+        "Size of AionOpAttr__bindgen_ty_8",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_8>() - 48usize];
     [
-        "Alignment of AionOpAttr__bindgen_ty_9",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_9>() - 8usize];
+        "Alignment of AionOpAttr__bindgen_ty_8",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_8>() - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_9::stride",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, stride) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_8::stride",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, stride) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_9::dilation",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, dilation) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_8::dilation",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, dilation) - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_9::pad_left",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_left) - 16usize];
+        "Offset of field: AionOpAttr__bindgen_ty_8::pad_left",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, pad_left) - 16usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_9::pad_right",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_right) - 24usize];
+        "Offset of field: AionOpAttr__bindgen_ty_8::pad_right",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, pad_right) - 24usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_9::groups",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, groups) - 32usize];
+        "Offset of field: AionOpAttr__bindgen_ty_8::groups",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, groups) - 32usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_9::pad_mode",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_mode) - 40usize];
+        "Offset of field: AionOpAttr__bindgen_ty_8::pad_mode",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_8, pad_mode) - 40usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_10 {
+pub struct AionOpAttr__bindgen_ty_9 {
     pub stride_h: usize,
     pub stride_w: usize,
     pub dilation_h: usize,
@@ -1164,48 +1145,73 @@ pub struct AionOpAttr__bindgen_ty_10 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
+        "Size of AionOpAttr__bindgen_ty_9",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_9>() - 80usize];
+    [
+        "Alignment of AionOpAttr__bindgen_ty_9",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_9>() - 8usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::stride_h",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, stride_h) - 0usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::stride_w",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, stride_w) - 8usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::dilation_h",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, dilation_h) - 16usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::dilation_w",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, dilation_w) - 24usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::pad_top",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_top) - 32usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::pad_bottom",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_bottom) - 40usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::pad_left",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_left) - 48usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::pad_right",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_right) - 56usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::groups",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, groups) - 64usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_9::pad_mode",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_9, pad_mode) - 72usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AionOpAttr__bindgen_ty_10 {
+    pub base_frequency: f32,
+    pub scale_factor: f32,
+    pub rope_proportion: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
         "Size of AionOpAttr__bindgen_ty_10",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_10>() - 80usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_10>() - 12usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_10",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_10>() - 8usize];
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_10>() - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_10::stride_h",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, stride_h) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_10::base_frequency",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, base_frequency) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_10::stride_w",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, stride_w) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_10::scale_factor",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, scale_factor) - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_10::dilation_h",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, dilation_h) - 16usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::dilation_w",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, dilation_w) - 24usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::pad_top",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, pad_top) - 32usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::pad_bottom",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, pad_bottom) - 40usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::pad_left",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, pad_left) - 48usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::pad_right",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, pad_right) - 56usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::groups",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, groups) - 64usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_10::pad_mode",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, pad_mode) - 72usize];
+        "Offset of field: AionOpAttr__bindgen_ty_10::rope_proportion",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_10, rope_proportion) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_11 {
-    pub base_frequency: f32,
-    pub scale_factor: f32,
-    pub rope_proportion: f32,
+    pub op: AionReduceOp,
+    pub axis: i32,
+    pub has_axis: u8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1216,60 +1222,35 @@ const _: () = {
         "Alignment of AionOpAttr__bindgen_ty_11",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_11>() - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_11::base_frequency",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_11, base_frequency) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_11::op",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_11, op) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_11::scale_factor",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_11, scale_factor) - 4usize];
+        "Offset of field: AionOpAttr__bindgen_ty_11::axis",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_11, axis) - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_11::rope_proportion",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_11, rope_proportion) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_11::has_axis",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_11, has_axis) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_12 {
-    pub op: AionReduceOp,
     pub axis: i32,
-    pub has_axis: u8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of AionOpAttr__bindgen_ty_12",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_12>() - 12usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_12>() - 4usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_12",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_12>() - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_12::op",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_12, op) - 0usize];
-    [
         "Offset of field: AionOpAttr__bindgen_ty_12::axis",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_12, axis) - 4usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_12::has_axis",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_12, has_axis) - 8usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_12, axis) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_13 {
-    pub axis: i32,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    [
-        "Size of AionOpAttr__bindgen_ty_13",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_13>() - 4usize];
-    [
-        "Alignment of AionOpAttr__bindgen_ty_13",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_13>() - 4usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_13::axis",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_13, axis) - 0usize];
-};
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_14 {
     pub shape: *const usize,
     pub shape_len: usize,
     pub shape_symbols: *const *const ::core::ffi::c_char,
@@ -1277,62 +1258,62 @@ pub struct AionOpAttr__bindgen_ty_14 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
-        "Size of AionOpAttr__bindgen_ty_14",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_14>() - 24usize];
+        "Size of AionOpAttr__bindgen_ty_13",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_13>() - 24usize];
     [
-        "Alignment of AionOpAttr__bindgen_ty_14",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_14>() - 8usize];
+        "Alignment of AionOpAttr__bindgen_ty_13",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_13>() - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_14::shape",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_14, shape) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_13::shape",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_13, shape) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_14::shape_len",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_14, shape_len) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_13::shape_len",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_13, shape_len) - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_14::shape_symbols",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_14, shape_symbols) - 16usize];
+        "Offset of field: AionOpAttr__bindgen_ty_13::shape_symbols",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_13, shape_symbols) - 16usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_15 {
+pub struct AionOpAttr__bindgen_ty_14 {
     pub axis: i32,
     pub has_axis: u8,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
+        "Size of AionOpAttr__bindgen_ty_14",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_14>() - 8usize];
+    [
+        "Alignment of AionOpAttr__bindgen_ty_14",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_14>() - 4usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_14::axis",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_14, axis) - 0usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_14::has_axis",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_14, has_axis) - 4usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AionOpAttr__bindgen_ty_15 {
+    pub axis: i32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
         "Size of AionOpAttr__bindgen_ty_15",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_15>() - 8usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_15>() - 4usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_15",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_15>() - 4usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_15::axis",
     ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_15, axis) - 0usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_15::has_axis",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_15, has_axis) - 4usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_16 {
-    pub axis: i32,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    [
-        "Size of AionOpAttr__bindgen_ty_16",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_16>() - 4usize];
-    [
-        "Alignment of AionOpAttr__bindgen_ty_16",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_16>() - 4usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_16::axis",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, axis) - 0usize];
-};
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_17 {
     pub starts: *const usize,
     pub lens: *const usize,
     pub len: usize,
@@ -1341,27 +1322,27 @@ pub struct AionOpAttr__bindgen_ty_17 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
-        "Size of AionOpAttr__bindgen_ty_17",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_17>() - 32usize];
+        "Size of AionOpAttr__bindgen_ty_16",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_16>() - 32usize];
     [
-        "Alignment of AionOpAttr__bindgen_ty_17",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_17>() - 8usize];
+        "Alignment of AionOpAttr__bindgen_ty_16",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_16>() - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_17::starts",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, starts) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_16::starts",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, starts) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_17::lens",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, lens) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_16::lens",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, lens) - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_17::len",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, len) - 16usize];
+        "Offset of field: AionOpAttr__bindgen_ty_16::len",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, len) - 16usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_17::len_symbols",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, len_symbols) - 24usize];
+        "Offset of field: AionOpAttr__bindgen_ty_16::len_symbols",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, len_symbols) - 24usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_18 {
+pub struct AionOpAttr__bindgen_ty_17 {
     pub n_fft: usize,
     pub hop_length: usize,
     pub center: u8,
@@ -1369,25 +1350,42 @@ pub struct AionOpAttr__bindgen_ty_18 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
+        "Size of AionOpAttr__bindgen_ty_17",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_17>() - 24usize];
+    [
+        "Alignment of AionOpAttr__bindgen_ty_17",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_17>() - 8usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_17::n_fft",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, n_fft) - 0usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_17::hop_length",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, hop_length) - 8usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_17::center",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_17, center) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AionOpAttr__bindgen_ty_18 {
+    pub to_dtype: AionDType,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
         "Size of AionOpAttr__bindgen_ty_18",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_18>() - 24usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_18>() - 4usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_18",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_18>() - 8usize];
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_18>() - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_18::n_fft",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_18, n_fft) - 0usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_18::hop_length",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_18, hop_length) - 8usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_18::center",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_18, center) - 16usize];
+        "Offset of field: AionOpAttr__bindgen_ty_18::to_dtype",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_18, to_dtype) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_19 {
-    pub to_dtype: AionDType,
+    pub axis: i32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1398,31 +1396,35 @@ const _: () = {
         "Alignment of AionOpAttr__bindgen_ty_19",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_19>() - 4usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_19::to_dtype",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_19, to_dtype) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_19::axis",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_19, axis) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_20 {
     pub axis: i32,
+    pub batch_dims: usize,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of AionOpAttr__bindgen_ty_20",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_20>() - 4usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_20>() - 16usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_20",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_20>() - 4usize];
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_20>() - 8usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_20::axis",
     ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_20, axis) - 0usize];
+    [
+        "Offset of field: AionOpAttr__bindgen_ty_20::batch_dims",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_20, batch_dims) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_21 {
-    pub axis: i32,
-    pub batch_dims: usize,
+    pub perm: *const usize,
+    pub len: usize,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1433,36 +1435,15 @@ const _: () = {
         "Alignment of AionOpAttr__bindgen_ty_21",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_21>() - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_21::axis",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_21, axis) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_21::perm",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_21, perm) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_21::batch_dims",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_21, batch_dims) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_21::len",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_21, len) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_22 {
-    pub perm: *const usize,
-    pub len: usize,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    [
-        "Size of AionOpAttr__bindgen_ty_22",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_22>() - 16usize];
-    [
-        "Alignment of AionOpAttr__bindgen_ty_22",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_22>() - 8usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_22::perm",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_22, perm) - 0usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_22::len",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_22, len) - 8usize];
-};
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct AionOpAttr__bindgen_ty_23 {
     pub before: *const usize,
     pub after: *const usize,
     pub len: usize,
@@ -1471,23 +1452,23 @@ pub struct AionOpAttr__bindgen_ty_23 {
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
-        "Size of AionOpAttr__bindgen_ty_23",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_23>() - 32usize];
+        "Size of AionOpAttr__bindgen_ty_22",
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_22>() - 32usize];
     [
-        "Alignment of AionOpAttr__bindgen_ty_23",
-    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_23>() - 8usize];
+        "Alignment of AionOpAttr__bindgen_ty_22",
+    ][::core::mem::align_of::<AionOpAttr__bindgen_ty_22>() - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_23::before",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_23, before) - 0usize];
+        "Offset of field: AionOpAttr__bindgen_ty_22::before",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_22, before) - 0usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_23::after",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_23, after) - 8usize];
+        "Offset of field: AionOpAttr__bindgen_ty_22::after",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_22, after) - 8usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_23::len",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_23, len) - 16usize];
+        "Offset of field: AionOpAttr__bindgen_ty_22::len",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_22, len) - 16usize];
     [
-        "Offset of field: AionOpAttr__bindgen_ty_23::mode",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_23, mode) - 24usize];
+        "Offset of field: AionOpAttr__bindgen_ty_22::mode",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_22, mode) - 24usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1514,9 +1495,6 @@ const _: () = {
     [
         "Offset of field: AionOpAttr::attention",
     ][::core::mem::offset_of!(AionOpAttr, attention) - 0usize];
-    [
-        "Offset of field: AionOpAttr::relpos_mha",
-    ][::core::mem::offset_of!(AionOpAttr, relpos_mha) - 0usize];
     [
         "Offset of field: AionOpAttr::conv1d",
     ][::core::mem::offset_of!(AionOpAttr, conv1d) - 0usize];

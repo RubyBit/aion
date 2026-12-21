@@ -576,15 +576,19 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             const scale = try readIntCursor(bytes, &cursor, f32);
             const window = try readWindow(bytes, &cursor);
             const soft_cap = try readIntCursor(bytes, &cursor, f32);
-            // The file packs the two optional control operands into one byte.
+            // The file packs the optional operands into one byte.
             const controls = try readIntCursor(bytes, &cursor, u8);
-            if ((controls & ~@as(u8, 0x3)) != 0) return PackageError.InvalidFormat;
+            if ((controls & ~@as(u8, 0xf)) != 0) return PackageError.InvalidFormat;
+            const has_rel = (controls & 4) != 0;
             break :blk .{ .Attention = .{
                 .scale = scale,
                 .window = window,
                 .attn_logits_soft_cap = soft_cap,
                 .has_query_positions = (controls & 1) != 0,
                 .has_kv_lengths = (controls & 2) != 0,
+                .has_rel = has_rel,
+                .has_bias = (controls & 8) != 0,
+                .rel_zero_index = if (has_rel) try readSizeCursor(bytes, &cursor) else 0,
             } };
         },
         .Reduce => .{ .Reduce = .{
@@ -597,13 +601,6 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             .n_fft = try readSizeCursor(bytes, &cursor),
             .hop_length = try readSizeCursor(bytes, &cursor),
             .center = (try readIntCursor(bytes, &cursor, u8)) != 0,
-        } },
-        .RelPosMHA => .{ .RelPosMHA = .{
-            .scale = try readIntCursor(bytes, &cursor, f32),
-            .has_mask = (try readIntCursor(bytes, &cursor, u8)) != 0,
-            .window = try readWindow(bytes, &cursor),
-            .relative_zero_index = try readSizeCursor(bytes, &cursor),
-            .attn_logits_soft_cap = try readIntCursor(bytes, &cursor, f32),
         } },
         .ArgMax => .{ .ArgMax = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
         .ScatterRow => .ScatterRow,

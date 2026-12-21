@@ -1322,30 +1322,29 @@ pub const AionOp = enum(c_int) {
     AION_OP_LAYERNORM = 4,
     AION_OP_RMSNORM = 5,
     AION_OP_ATTENTION = 6,
-    AION_OP_RELPOS_MHA = 7,
-    AION_OP_CONV1D = 8,
-    AION_OP_CONV2D = 9,
-    AION_OP_COPY = 10,
-    AION_OP_ROPE1D = 11,
-    AION_OP_SEQUENCE_APPEND = 12,
-    AION_OP_REDUCE = 13,
-    AION_OP_CONCAT = 14,
-    AION_OP_RESHAPE = 15,
-    AION_OP_SQUEEZE = 16,
-    AION_OP_UNSQUEEZE = 17,
-    AION_OP_PERMUTE = 18,
-    AION_OP_SLICE = 19,
-    AION_OP_PAD = 20,
-    AION_OP_RFFT = 21,
-    AION_OP_STFT = 22,
-    AION_OP_CAST = 23,
-    AION_OP_ARGMAX = 24,
-    AION_OP_SCATTER_ROW = 25,
-    AION_OP_GATHER = 26,
-    AION_OP_DIM = 27,
-    AION_OP_IOTA = 28,
-    AION_OP_MAXPOOL2D = 29,
-    AION_OP_WHERE = 30,
+    AION_OP_CONV1D = 7,
+    AION_OP_CONV2D = 8,
+    AION_OP_COPY = 9,
+    AION_OP_ROPE1D = 10,
+    AION_OP_SEQUENCE_APPEND = 11,
+    AION_OP_REDUCE = 12,
+    AION_OP_CONCAT = 13,
+    AION_OP_RESHAPE = 14,
+    AION_OP_SQUEEZE = 15,
+    AION_OP_UNSQUEEZE = 16,
+    AION_OP_PERMUTE = 17,
+    AION_OP_SLICE = 18,
+    AION_OP_PAD = 19,
+    AION_OP_RFFT = 20,
+    AION_OP_STFT = 21,
+    AION_OP_CAST = 22,
+    AION_OP_ARGMAX = 23,
+    AION_OP_SCATTER_ROW = 24,
+    AION_OP_GATHER = 25,
+    AION_OP_DIM = 26,
+    AION_OP_IOTA = 27,
+    AION_OP_MAXPOOL2D = 28,
+    AION_OP_WHERE = 29,
     // Whatever a caller passes, read as an op rather than trusted to be one.
     _,
 };
@@ -1377,8 +1376,10 @@ pub const AionOpAttr = extern union {
         attn_logits_soft_cap: f32,
         has_query_positions: u8,
         has_kv_lengths: u8,
+        has_rel: u8 = 0,
+        has_bias: u8 = 0,
+        rel_zero_index: usize = 0,
     },
-    relpos_mha: extern struct { scale: f32, window: AionAttentionWindow = .{}, relative_zero_index: usize = 0, attn_logits_soft_cap: f32 = 0 },
     conv1d: extern struct {
         stride: usize,
         dilation: usize,
@@ -2123,45 +2124,21 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
         .AION_OP_ATTENTION => blk: {
             try need(n, 3, spec.inputs);
             const a = spec.attr.attention;
-            var control_idx: usize = 3;
-            const query_positions: ?api.TensorRef = if (a.has_query_positions != 0) blk2: {
-                if (control_idx >= n) return api.Builder.Error.InvalidArgument;
-                defer control_idx += 1;
-                break :blk2 in(spec, control_idx);
-            } else null;
-            const kv_lengths: ?api.TensorRef = if (a.has_kv_lengths != 0) blk2: {
-                if (control_idx >= n) return api.Builder.Error.InvalidArgument;
-                defer control_idx += 1;
-                break :blk2 in(spec, control_idx);
-            } else null;
-            if (control_idx != n) return api.Builder.Error.InvalidArgument;
-            break :blk try bld.attention(
-                in(spec, 0),
-                in(spec, 1),
-                in(spec, 2),
-                query_positions,
-                kv_lengths,
-                a.scale,
-                cWindow(a.window),
-                a.attn_logits_soft_cap,
-            );
-        },
-        .AION_OP_RELPOS_MHA => blk: {
-            try need(n, 6, spec.inputs);
-            const mask: ?api.TensorRef = if (n >= 7) in(spec, 6) else null;
-            break :blk try bld.relPosMHA(
-                in(spec, 0),
-                in(spec, 1),
-                in(spec, 2),
-                in(spec, 3),
-                in(spec, 4),
-                in(spec, 5),
-                mask,
-                spec.attr.relpos_mha.scale,
-                cWindow(spec.attr.relpos_mha.window),
-                spec.attr.relpos_mha.relative_zero_index,
-                spec.attr.relpos_mha.attn_logits_soft_cap,
-            );
+            var next: usize = 3;
+            var opt: [4]?api.TensorRef = @splat(null);
+            for ([_]u8{ a.has_query_positions, a.has_kv_lengths, a.has_rel, a.has_bias }, &opt) |flag, *slot| if (flag != 0) {
+                if (next >= n) return api.Builder.Error.InvalidArgument;
+                slot.* = in(spec, next);
+                next += 1;
+            };
+            if (next != n) return api.Builder.Error.InvalidArgument;
+            break :blk try bld.attention(in(spec, 0), in(spec, 1), in(spec, 2), .{
+                .query_positions = opt[0],
+                .kv_lengths = opt[1],
+                .rel = opt[2],
+                .rel_zero_index = a.rel_zero_index,
+                .bias = opt[3],
+            }, a.scale, cWindow(a.window), a.attn_logits_soft_cap);
         },
         .AION_OP_CONV1D => blk: {
             try need(n, 2, spec.inputs);

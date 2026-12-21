@@ -42,7 +42,7 @@
 mod ops;
 mod weight;
 
-pub use ops::{Attention, Conv1d, Conv2d, MaxPool2d, PadMode, RelPosAttention, Rope, Stft, Window};
+pub use ops::{Attention, Conv1d, Conv2d, MaxPool2d, PadMode, Rope, Stft, Window};
 pub use weight::Weight;
 
 use crate::context::{Context, c_path};

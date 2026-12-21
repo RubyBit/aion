@@ -552,9 +552,9 @@ fn RangedOps(comptime lanes: usize) type {
                 while (c + lanes <= c1) : (c += lanes) {
                     const ptr: [*]f32 = base + c;
                     const v_s: VecT = simd.load(VecT, ptr);
-                    simd.store(VecT, ptr, v_cap * fast_math.tanhApproxVecF32(lanes, v_s * v_inv));
+                    simd.store(VecT, ptr, v_cap * fast_math.tanhVecF32(lanes, v_s * v_inv));
                 }
-                while (c < c1) : (c += 1) base[c] = cap * fast_math.tanhApproxF32(base[c] * inv_cap);
+                while (c < c1) : (c += 1) base[c] = cap * fast_math.tanhF32(base[c] * inv_cap);
             }
         }
 
@@ -578,63 +578,5 @@ fn RangedOps(comptime lanes: usize) type {
             }
         }
 
-        pub fn rowMaxF32(scores: []const f32, m_tile: usize, tn: usize, row_max: []f32) void {
-            const VecT = @Vector(lanes, f32);
-
-            var r: usize = 0;
-            while (r < m_tile) : (r += 1) {
-                var mx: f32 = -std.math.inf(f32);
-                var c: usize = 0;
-                if (tn >= lanes) {
-                    var vmx: VecT = @splat(-std.math.inf(f32));
-                    while (c + lanes <= tn) : (c += lanes) {
-                        const v: VecT = simd.load(VecT, scores.ptr + r * tn + c);
-                        vmx = @max(vmx, v);
-                    }
-                    mx = @reduce(.Max, vmx);
-                }
-                while (c < tn) : (c += 1) {
-                    mx = @max(mx, scores[r * tn + c]);
-                }
-                row_max[r] = mx;
-            }
-        }
-
-        pub fn expNormalizeScoresF32(
-            scores: []f32,
-            m_tile: usize,
-            tn: usize,
-            m_new: []const f32,
-            l_state: []f32,
-        ) void {
-            const VecT = @Vector(lanes, f32);
-
-            var r: usize = 0;
-            while (r < m_tile) : (r += 1) {
-                const mn: f32 = m_new[r];
-                var ssum: f32 = 0.0;
-
-                var c: usize = 0;
-                const v_mn: VecT = @splat(mn);
-                var v_ssum: VecT = @splat(0.0);
-                while (c + lanes <= tn) : (c += lanes) {
-                    const ptr: [*]f32 = scores.ptr + r * tn + c;
-                    const v_s: VecT = simd.load(VecT, ptr);
-                    const v_diff: VecT = fast_math.clampVecF32(lanes, v_s - v_mn, -80.0, 0.0);
-                    const v_p: VecT = fast_math.expApproxVecF32(lanes, v_diff);
-                    simd.store(VecT, ptr, v_p);
-                    v_ssum += v_p;
-                }
-                ssum += @reduce(.Add, v_ssum);
-                while (c < tn) : (c += 1) {
-                    const idx: usize = r * tn + c;
-                    const p: f32 = fast_math.expApproxF32(fast_math.clampF32(scores[idx] - mn, -80.0, 0.0));
-                    scores[idx] = p;
-                    ssum += p;
-                }
-
-                l_state[r] += ssum;
-            }
-        }
     };
 }

@@ -13,8 +13,7 @@ const cpu_target = @import("cpu_target.zig");
 /// candidate takes the defaults below; they are fields rather than module constants so a
 /// variant that measures differently (an AVX-512 target with `nr = 32`, say) overrides
 /// just the one it needs. To re-tune, the shapes that matter are
-/// `--suite kernels --op attn_seq / attn_cached / attn_window / relpos_mha /
-/// relpos_chunked` on both backends. The GPU counterparts are deliberately inline in
+/// `--suite kernels --op attn_seq / attn_cached / attn_window` on both backends. The GPU counterparts are deliberately inline in
 /// `backend/gpu/exec/attention.zig`, next to the WGSL literals some of them mirror.
 pub const Tuning = struct {
     // Micro-kernel tiles. Projected into `attn_kernels.Kernel` by `kernelsFor`.
@@ -23,8 +22,7 @@ pub const Tuning = struct {
     mr_acc: usize,
     vec_lanes: usize,
 
-    // Blocking for the attention-family executors (`exec/attention.zig`,
-    // `exec/relpos_mha.zig`).
+    // Blocking for the attention executor (`exec/attention.zig`).
 
     /// Query rows per block in the blocked attention path. Bounds the stack row
     /// descriptors, and with `key_block` sets the score-tile footprint
@@ -41,12 +39,6 @@ pub const Tuning = struct {
     /// idle threads (decode's single query row is the case that needs the split at all).
     /// Below this, per-segment overhead and the log-sum-exp merge dominate.
     min_segment_keys: usize = 256,
-
-    /// Query rows per panel in RelPosMHA. Separate from `row_block` because it also
-    /// bounds the `pos_emb` band a panel spans (`window + relpos_panel - 1` table rows,
-    /// since consecutive rows' bands are offset by one), so raising it costs `pos_emb`
-    /// GEMM width, not just scratch.
-    relpos_panel: usize = 64,
 };
 
 pub const Kernels = struct {
@@ -100,14 +92,6 @@ pub const Kernels = struct {
     // Softmax / score post-processing. Dispatched like everything else so they run at
     // the SAME vector width as the GEMMs above; calling the kernels module directly
     // would bake in the build target's width instead of the selected variant's.
-    row_max_f32: *const fn (scores: []const f32, m_tile: usize, tn: usize, row_max: []f32) void,
-    exp_normalize_scores_f32: *const fn (
-        scores: []f32,
-        m_tile: usize,
-        tn: usize,
-        m_new: []const f32,
-        l_state: []f32,
-    ) void,
 
     /// Ranged variants: a per-row `[lo, hi)` key window instead of an additive mask.
     row_max_range_f32: *const fn (
@@ -154,7 +138,7 @@ pub const Candidate = struct {
 
 fn kernelsFor(comptime t: Tuning) Kernels {
     comptime {
-        if (t.row_block == 0 or t.key_block == 0 or t.min_segment_keys == 0 or t.relpos_panel == 0) {
+        if (t.row_block == 0 or t.key_block == 0 or t.min_segment_keys == 0) {
             @compileError("attention blocking must be non-zero");
         }
         // A key block is walked by the panel kernels in `nr`-wide steps, and the row
@@ -181,8 +165,6 @@ fn kernelsFor(comptime t: Tuning) Kernels {
         .calc_scores_narrow_f32 = K.calcScoresNarrowF32,
         .accumulate_values_f32 = K.accumulateValuesF32,
         .exp_softmax = K.expSoftmax,
-        .row_max_f32 = K.ranged.rowMaxF32,
-        .exp_normalize_scores_f32 = K.ranged.expNormalizeScoresF32,
         .row_max_range_f32 = K.ranged.rowMaxRangeF32,
         .exp_normalize_range_f32 = K.ranged.expNormalizeRangeF32,
         .soft_cap_range_f32 = K.ranged.softCapRangeF32,

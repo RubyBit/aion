@@ -147,6 +147,33 @@ pub inline fn tanhApproxVecF32(comptime lanes: usize, x: @Vector(lanes, f32)) @V
     return clampVecF32(lanes, y, -1.0, 1.0);
 }
 
+/// `tanh` to within a few float ulps, for where an error is amplified: a logit
+/// soft cap scales it by the cap (50 in Gemma's audio tower), where the
+/// `tanhApprox` error of ~1e-4 would move logits by ~5e-3.
+///
+/// `(1 - e) / (1 + e)` with `e = exp(-2|x|)`, sign restored. The exp is
+/// `expApprox`'s range reduction with a degree-6 polynomial (relative error under
+/// 2e-7 on the reduced range). |x| is capped at 9, beyond which tanh rounds to 1.
+pub inline fn tanhVecF32(comptime lanes: usize, x: @Vector(lanes, f32)) @Vector(lanes, f32) {
+    const V = @Vector(lanes, f32);
+    const one: V = @splat(1.0);
+    const a: V = @min(@abs(x), @as(V, @splat(9.0)));
+
+    const y: V = a * @as(V, @splat(-2.0 * 1.4426950408889634));
+    const n: @Vector(lanes, i32) = floorVecI32(lanes, y + @as(V, @splat(0.5)));
+    const t: V = (y - @as(V, @floatFromInt(n))) * @as(V, @splat(0.6931471805599453));
+    var p: V = @splat(1.0 / 720.0);
+    inline for (.{ 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0 }) |c| p = p * t + @as(V, @splat(c));
+    const e: V = exp2iVecF32(lanes, n) * p;
+
+    const mag: V = (one - e) / (one + e);
+    return @select(f32, x < @as(V, @splat(0.0)), -mag, mag);
+}
+
+pub inline fn tanhF32(x: f32) f32 {
+    return tanhVecF32(1, @splat(x))[0];
+}
+
 pub const SinCosF32 = struct {
     sin: f32,
     cos: f32,

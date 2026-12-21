@@ -12,7 +12,8 @@
 //   k/v: [B, T, H_kv, D] bound as array<u32> so f16 caches work WITHOUT the
 //        shader-f16 extension: p.kv_f16 selects unpack2x16float (two elements
 //        per word, D even) vs bitcast<f32>(one element per word).
-//   query_positions: [B, tl] i32, kv_lengths: [B] i32.
+//   query_positions: [B, tl] i32, kv_lengths: [B] i32; rel and bias as `score`
+//   in attention_common.wgsl reads them.
 //
 // Logical->physical time mapping runs in-kernel: identity (none/growable
 // policies — the exec pre-touches growth before recording) or ring modulo.
@@ -56,7 +57,9 @@ enable f16;
 // attention takes any mix of f16/f32 for q/k/v (exec/attention.zig), so this is
 // what lets the GPU accept the same graphs instead of demanding a Cast on q.
 @group(0) @binding(0) var<storage, read>       qh: array<f16>;
-@group(0) @binding(6) var<uniform>             p: Params;
+@group(0) @binding(6) var<storage, read>       rel: array<f32>; // [B, th, tl, rel_p]
+@group(0) @binding(7) var<storage, read>       bias: array<f32>; // [1|B, 1|th, tl, t_cap]
+@group(0) @binding(8) var<uniform>             p: Params;
 
 struct Params {
     tl: u32, // q/out L count
@@ -79,6 +82,12 @@ struct Params {
     has_lengths: u32,
     rl: u32, // rows per block along L
     rh: u32, // heads per block (within one GQA group)
+    has_rel: u32, // 0, or a `rel` table of rel_p offsets is bound
+    has_bias: u32, // 0, or a `bias` is bound
+    rel_p: u32,
+    rel_zero: u32, // the offset `rel` holds key == query at
+    bias_b: u32, // elements between `bias`'s batches, 0 when broadcast
+    bias_h: u32, // and between its heads; its rows are t_cap apart
 };
 
 const WG: u32 = 256u;
@@ -106,13 +115,6 @@ fn expApprox(x_in: vec4<f32>) -> vec4<f32> {
     let tt = (yy - vec4<f32>(nn)) * 0.6931471805599453;
     let e2 = bitcast<vec4<f32>>(vec4<u32>(nn + 127) << vec4(23u));
     return e2 * (1.0 + tt * (1.0 + tt * (0.5 + tt * (0.16666667 + tt * 0.041666668))));
-}
-
-fn tanhApprox(v: vec4<f32>) -> vec4<f32> {
-    // tanh(v) = 2 * sigmoid(2v) - 1, the exponent taken on -|2v| so it cannot overflow.
-    let e = expApprox(-2.0 * abs(v));
-    let y = select(e / (1.0 + e), 1.0 / (1.0 + e), v >= vec4(0.0));
-    return clamp(2.0 * y - 1.0, vec4(-1.0), vec4(1.0));
 }
 
 /// Tree-reduce `p_sh[0..WG]` into `p_sh[0]`, every row at once. Destructive. The
@@ -243,13 +245,19 @@ fn attnCore(b_local: u32, seg_local: u32, blk_l: u32, blk_h: u32, lidx: u32, par
     var hi = vec4(0u);
     var span_lo = 0xffffffffu;
     var span_hi = 0u;
+    // Each row's query, head and position, for `score`.
+    var row_l = vec4(0u);
+    var row_h = vec4(0u);
+    var row_pos = vec4(0u);
     for (var r = 0u; r < rows; r += 1u) {
         let l_local = blk_l + r / p.rh;
         let h_local = blk_h + r % p.rh;
         if (l_local >= p.tl || h_local >= p.th) { continue; }
 
-        var q_pos = l_local;
-        if (p.has_pos != 0u) { q_pos = u32(pos[b_local * p.tl + l_local]); }
+        let q_pos = queryPosition(b_local, l_local);
+        row_l[r] = l_local;
+        row_h[r] = h_local;
+        row_pos[r] = q_pos;
 
         let w = window_keys(p.win_left, p.win_right, p.win_chunk, q_pos, valid_end);
         var lower = w.x;
@@ -308,8 +316,9 @@ fn attnCore(b_local: u32, seg_local: u32, blk_l: u32, blk_h: u32, lidx: u32, par
         let valid = vec4(okk) & (vec4(tj) >= lo) & (vec4(tj) < hi);
         var sv = vec4(FMIN);
         if (okk) {
-            var sc = scoreKey(((b * p.t_cap + t_phys) * p.h_kv + hkv) * p.dk) * p.scale;
-            if (p.soft_cap > 0.0) { sc = p.soft_cap * tanhApprox(sc / p.soft_cap); }
+            let dots = scoreKey(((b * p.t_cap + t_phys) * p.h_kv + hkv) * p.dk);
+            let sc = vec4(score(dots.x, b, row_h.x, row_l.x, row_pos.x, tj), score(dots.y, b, row_h.y, row_l.y, row_pos.y, tj),
+                          score(dots.z, b, row_h.z, row_l.z, row_pos.z, tj), score(dots.w, b, row_h.w, row_l.w, row_pos.w, tj));
             sv = select(vec4(FMIN), sc, valid);
         }
 

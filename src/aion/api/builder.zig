@@ -848,29 +848,30 @@ pub const Builder = struct {
         return .{ .value = out };
     }
 
-    /// Grouped-query attention over time-major k/v `[B, T, H_kv, D]`.
-    /// Optional query positions and K/V lengths are independent.
+    /// Grouped-query attention over time-major k/v `[B, T, H_kv, D]`; see
+    /// `graph.Op.Attention`. The optional inputs are independent.
     pub fn attention(
         self: *Self,
         q: TensorRef,
         k: TensorRef,
         v: TensorRef,
-        query_positions: ?TensorRef,
-        kv_lengths: ?TensorRef,
+        extra: graph_mod.AttentionInputs(TensorRef),
         scale: f32,
         window: AttentionWindow,
         attn_logits_soft_cap: f32,
     ) Error!TensorRef {
-        const out: ValueId = try self.graph.addAttention(
-            q.value,
-            k.value,
-            v.value,
-            if (query_positions) |x| x.value else null,
-            if (kv_lengths) |x| x.value else null,
-            scale,
-            window,
-            attn_logits_soft_cap,
-        );
+        const value = struct {
+            fn of(t: ?TensorRef) ?ValueId {
+                return if (t) |x| x.value else null;
+            }
+        }.of;
+        const out: ValueId = try self.graph.addAttention(q.value, k.value, v.value, .{
+            .query_positions = value(extra.query_positions),
+            .kv_lengths = value(extra.kv_lengths),
+            .rel = value(extra.rel),
+            .rel_zero_index = extra.rel_zero_index,
+            .bias = value(extra.bias),
+        }, scale, window, attn_logits_soft_cap);
         try self.autoNameIfUnnamed(out, "attention");
         return .{ .value = out };
     }
@@ -1331,41 +1332,6 @@ pub const Builder = struct {
     pub fn scatterRow(self: *Self, buf: TensorRef, idx: TensorRef, src: TensorRef) Error!TensorRef {
         const out: ValueId = try self.graph.addScatterRow(buf.value, idx.value, src.value);
         try self.autoNameIfUnnamed(out, "scatter_row");
-        return .{ .value = out };
-    }
-
-    /// Relative-position multi-head self-attention (Transformer-XL / Conformer).
-    /// `mask` is optional and composes with `window` (use it only for what an
-    /// interval cannot express, e.g. streaming padding). The head count comes from
-    /// `q`'s shape — it is never passed separately.
-    pub fn relPosMHA(
-        self: *Self,
-        q: TensorRef,
-        k: TensorRef,
-        v: TensorRef,
-        pos_emb: TensorRef,
-        pos_bias_u: TensorRef,
-        pos_bias_v: TensorRef,
-        mask: ?TensorRef,
-        scale: f32,
-        window: AttentionWindow,
-        relative_zero_index: usize,
-        attn_logits_soft_cap: f32,
-    ) Error!TensorRef {
-        const out: ValueId = try self.graph.addRelPosMHA(
-            q.value,
-            k.value,
-            v.value,
-            pos_emb.value,
-            pos_bias_u.value,
-            pos_bias_v.value,
-            if (mask) |m| m.value else null,
-            scale,
-            window,
-            relative_zero_index,
-            attn_logits_soft_cap,
-        );
-        try self.autoNameIfUnnamed(out, "relpos_mha");
         return .{ .value = out };
     }
 

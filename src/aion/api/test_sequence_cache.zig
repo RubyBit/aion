@@ -65,7 +65,7 @@ fn exportModel(ctx: *api.Context, file: std.Io.File, spec: Spec, window: Attenti
     const NewV = if (spec.direct_kv) Kv else try bld.relu(Kv);
     const KNext = try bld.name(try bld.sequenceAppend(KCache, NewK, WriteIndex), "k_next");
     const VNext = try bld.name(try bld.sequenceAppend(VCache, NewV, WriteIndex), "v_next");
-    const Out = try bld.name(try bld.attention(Q, KNext, VNext, Positions, VisibleEnd, scale, window, 0.0), "out");
+    const Out = try bld.name(try bld.attention(Q, KNext, VNext, .{ .query_positions = Positions, .kv_lengths = VisibleEnd }, scale, window, 0.0), "out");
 
     const history: u32 = spec.history orelse 0;
     try ctx.exportModel(file, &bld, &.{

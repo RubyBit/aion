@@ -101,6 +101,87 @@ fn readI32Rank2(
 }
 
 /// Element offset of row `(idx0, idx1, idx2)` of a rank-4 `[d0, d1, d2, d3]` tensor.
+/// Query row `l`'s absolute position: given, or the row's place among the last
+/// `l_q` of the `t` key slots — the row itself when `l_q == t`.
+fn queryPosition(
+    store: tensor_store.TensorStore,
+    s: executable.StepAttention,
+    positions_meta: ?tensor_store.TensorMeta,
+    b: usize,
+    l: usize,
+    l_q: usize,
+    t: usize,
+    cache: *ConstViewCache,
+) ExecuteProgramError!usize {
+    if (positions_meta) |meta| {
+        const p: i32 = try readI32Rank2(store, s.query_positions.?, meta, b, l, cache);
+        if (p < 0) return BackendError.InvalidArgument;
+        return @intCast(p);
+    }
+    if (t < l_q) return BackendError.InvalidArgument;
+    return t - l_q + l;
+}
+
+/// The optional score terms: `rel` added inside the scale, `bias` after the cap.
+/// See `graph.Op.Attention`.
+const Terms = struct {
+    /// `rel`'s P, or 0 without it.
+    rel_p: usize = 0,
+    rel_zero: usize = 0,
+    /// `bias`'s key axis T, or 0 without it.
+    bias_t: usize = 0,
+    bias_has_b: bool = false,
+    bias_has_h: bool = false,
+    l_q: usize,
+    h_q: usize,
+
+    fn init(store: tensor_store.TensorStore, s: executable.StepAttention, l_q: usize, h_q: usize) ExecuteProgramError!Terms {
+        var t: Terms = .{ .rel_zero = s.rel_zero_index, .l_q = l_q, .h_q = h_q };
+        if (s.rel) |id| {
+            const m = try store.meta(id);
+            if (m.rank != 4 or m.dtype != .f32 or m.shape[1] != h_q or m.shape[2] != l_q) return BackendError.InvalidArgument;
+            if (m.shape[3] == 0 or s.rel_zero_index >= m.shape[3]) return BackendError.InvalidArgument;
+            t.rel_p = m.shape[3];
+        }
+        if (s.bias) |id| {
+            const m = try store.meta(id);
+            if (m.rank != 4 or m.dtype != .f32 or m.shape[2] != l_q) return BackendError.InvalidArgument;
+            t.bias_t = m.shape[3];
+            t.bias_has_b = m.shape[0] != 1;
+            t.bias_has_h = m.shape[1] != 1;
+        }
+        return t;
+    }
+
+    /// `row[j] += rel[b, h, l, rel_zero + key0 + j - pos] * scale` wherever that
+    /// offset lands in [0, P).
+    fn addRel(self: Terms, bytes: []const u8, b: usize, h: usize, l: usize, row: []f32, key0: usize, pos: usize, scale: f32) void {
+        const p: isize = @intCast(self.rel_p);
+        const base: isize = @as(isize, @intCast(self.rel_zero + key0)) - @as(isize, @intCast(pos));
+        const lo: usize = @intCast(@max(0, -base));
+        const hi: usize = @intCast(@max(0, @min(@as(isize, @intCast(row.len)), p - base)));
+        if (hi <= lo) return;
+        const table = simd.bytesAsSliceConstUnaligned(f32, bytes)[((b * self.h_q + h) * self.l_q + l) * self.rel_p ..];
+        const src = table[@intCast(base + @as(isize, @intCast(lo)))..];
+        for (row[lo..hi], src[0 .. hi - lo]) |*r, x| r.* += x * scale;
+    }
+
+    /// The `rel` term of key `key` for a query at `pos`, before the scale.
+    fn relAt(self: Terms, bytes: []const u8, b: usize, h: usize, l: usize, key: usize, pos: usize) f32 {
+        const at: isize = @as(isize, @intCast(self.rel_zero + key)) - @as(isize, @intCast(pos));
+        if (at < 0 or at >= @as(isize, @intCast(self.rel_p))) return 0;
+        return simd.bytesAsSliceConstUnaligned(f32, bytes)[((b * self.h_q + h) * self.l_q + l) * self.rel_p + @as(usize, @intCast(at))];
+    }
+
+    /// `bias[b, h, l, key0 ..]`, broadcast over a size-1 batch or head axis.
+    fn biasRow(self: Terms, bytes: []const u8, b: usize, h: usize, l: usize, key0: usize) []align(1) const f32 {
+        const bb: usize = if (self.bias_has_b) b else 0;
+        const hh: usize = if (self.bias_has_h) h else 0;
+        const heads: usize = if (self.bias_has_h) self.h_q else 1;
+        return simd.bytesAsSliceConstUnaligned(f32, bytes)[((bb * heads + hh) * self.l_q + l) * self.bias_t + key0 ..];
+    }
+};
+
 fn rowOffset4(meta: tensor_store.TensorMeta, idx0: usize, idx1: usize, idx2: usize) usize {
     return ((idx0 * meta.shape[1] + idx1) * meta.shape[2] + idx2) * meta.shape[3];
 }
@@ -412,8 +493,8 @@ inline fn scaleRowF32(row: []align(1) f32, n: usize, scale: f32) void {
 //     head), so the group spans multiple L rows (prefill) AND all query heads of
 //     one GQA group (decode) — the shared K row is loaded once for the whole group;
 //   * walks keys in blocks with the panel pointer hoisted out of the key loop;
-//   * runs each block as GEMM -> online softmax -> GEMM through the same
-//     SIMD-tuned panel kernels RelPosMHA already uses, with a narrow-row variant
+//   * runs each block as GEMM -> online softmax -> GEMM through the SIMD-tuned
+//     panel kernels (`attention_registry`), with a narrow-row variant
 //     for when a group has fewer rows than the microkernel's `mr`;
 //   * skips key blocks entirely outside a block's window range;
 //   * can split ONE group's key range across workers (flash-decoding). That is the
@@ -531,6 +612,8 @@ const Worker = struct {
     v_cache: ConstViewCache = .{},
     pos_cache: ConstViewCache = .{},
     end_cache: ConstViewCache = .{},
+    rel_cache: ConstViewCache = .{},
+    bias_cache: ConstViewCache = .{},
     out_cache: MutViewCache = .{},
 
     fn release(self: *Worker, store: tensor_store.TensorStore) void {
@@ -539,6 +622,8 @@ const Worker = struct {
         releaseConstCache(store, &self.v_cache);
         releaseConstCache(store, &self.pos_cache);
         releaseConstCache(store, &self.end_cache);
+        releaseConstCache(store, &self.rel_cache);
+        releaseConstCache(store, &self.bias_cache);
         releaseMutCache(store, &self.out_cache);
     }
 };
@@ -563,6 +648,7 @@ const BlockedCtx = struct {
     d_v: usize,
     groups_per_kv: usize,
     k_cap: usize,
+    terms: Terms,
 
     row_block: usize, // `kernels.tuning.row_block`: query rows per unit, bounded by MAX_ROWS
     key_block: usize, // `kernels.tuning.key_block`: keys per block
@@ -640,6 +726,7 @@ const BlockedCtx = struct {
 
         var row_l: [MAX_ROWS]usize = undefined;
         var row_h: [MAX_ROWS]usize = undefined;
+        var row_pos: [MAX_ROWS]usize = undefined;
         var row_lower: [MAX_ROWS]usize = undefined;
         var row_upper: [MAX_ROWS]usize = undefined;
         var lo_blk: [MAX_ROWS]u32 = undefined;
@@ -663,11 +750,7 @@ const BlockedCtx = struct {
         var li: usize = 0;
         while (li < u.l_n) : (li += 1) {
             const l: usize = u.l0 + li;
-            const q_pos: usize = if (self.positions_meta) |meta| blk: {
-                const p: i32 = try readI32Rank2(self.store, self.s.query_positions.?, meta, u.b, l, &w.pos_cache);
-                if (p < 0) return BackendError.InvalidArgument;
-                break :blk @intCast(p);
-            } else l;
+            const q_pos: usize = try queryPosition(self.store, self.s, self.positions_meta, u.b, l, self.l_q, self.k_cap, &w.pos_cache);
 
             const win = self.s.window.keys(q_pos, valid_end);
             const lower: usize = win.lo;
@@ -681,6 +764,7 @@ const BlockedCtx = struct {
             while (hi < u.hq_n) : (hi += 1) {
                 row_l[r] = l;
                 row_h[r] = u.hq0 + hi;
+                row_pos[r] = q_pos;
                 row_lower[r] = lower;
                 row_upper[r] = upper;
                 r += 1;
@@ -757,8 +841,25 @@ const BlockedCtx = struct {
                     self.kernels.calc_scores_f32(rows, n, d_k, w.qp, d_k, kp.data, kp.row_stride, w.kt, w.qt, scores, n);
                 }
 
+                if (self.s.rel) |id| {
+                    const bytes = try acquireConstViewCached(self.store, id, &w.rel_cache);
+                    i = 0;
+                    while (i < rows) : (i += 1) {
+                        const lo: usize = lo_blk[i];
+                        self.terms.addRel(bytes, u.b, row_h[i], row_l[i], scores[i * n + lo .. i * n + hi_blk[i]], t + lo, row_pos[i], self.s.scale);
+                    }
+                }
                 if (self.s.attn_logits_soft_cap > 0.0) {
                     self.kernels.soft_cap_range_f32(scores, rows, n, lo_blk[0..rows], hi_blk[0..rows], self.s.attn_logits_soft_cap);
+                }
+                if (self.s.bias) |id| {
+                    const bytes = try acquireConstViewCached(self.store, id, &w.bias_cache);
+                    i = 0;
+                    while (i < rows) : (i += 1) {
+                        const lo: usize = lo_blk[i];
+                        const row = scores[i * n + lo .. i * n + hi_blk[i]];
+                        for (row, self.terms.biasRow(bytes, u.b, row_h[i], row_l[i], t + lo)[0..row.len]) |*x, add| x.* += add;
+                    }
                 }
 
                 @memcpy(m_new[0..rows], m_state[0..rows]);
@@ -906,11 +1007,7 @@ const BlockedCtx = struct {
             var li: usize = 0;
             while (li < u.l_n) : (li += 1) {
                 const l: usize = u.l0 + li;
-                const q_pos: usize = if (self.positions_meta) |meta| blk: {
-                    const p: i32 = try readI32Rank2(self.store, self.s.query_positions.?, meta, u.b, l, &w.pos_cache);
-                    if (p < 0) return BackendError.InvalidArgument;
-                    break :blk @intCast(p);
-                } else l;
+                const q_pos: usize = try queryPosition(self.store, self.s, self.positions_meta, u.b, l, self.l_q, self.k_cap, &w.pos_cache);
                 const win = self.s.window.keys(q_pos, valid_end);
                 const lower: usize = win.lo;
                 const upper: usize = win.hi;
@@ -1010,6 +1107,7 @@ const ExecCtx = struct {
     ring_modulus: usize,
     k_cap: usize,
     v_cap: usize,
+    terms: Terms,
 
     stop: std.atomic.Value(bool) = .init(false),
     err_mutex: std.Io.Mutex = .init,
@@ -1035,8 +1133,20 @@ const ExecCtx = struct {
         defer releaseConstCache(self.store, &pos_cache);
         var end_cache: ConstViewCache = .{};
         defer releaseConstCache(self.store, &end_cache);
+        var rel_cache: ConstViewCache = .{};
+        defer releaseConstCache(self.store, &rel_cache);
+        var bias_cache: ConstViewCache = .{};
+        defer releaseConstCache(self.store, &bias_cache);
         var out_cache: MutViewCache = .{};
         defer releaseMutCache(self.store, &out_cache);
+        const rel_bytes: ?[]const u8 = if (self.s.rel) |id| acquireConstViewCached(self.store, id, &rel_cache) catch |e| {
+            self.fail(e);
+            return;
+        } else null;
+        const bias_bytes: ?[]const u8 = if (self.s.bias) |id| acquireConstViewCached(self.store, id, &bias_cache) catch |e| {
+            self.fail(e);
+            return;
+        } else null;
 
         var work_idx: usize = start;
         while (work_idx < end) : (work_idx += 1) {
@@ -1078,17 +1188,10 @@ const ExecCtx = struct {
                 while (l < l_end) : (l += 1) {
                     // Without explicit positions a query's position is its row.
                     // This is the one per-row store read the sequence path skips.
-                    const q_pos: usize = if (self.positions_meta) |meta| blk: {
-                        const q_pos_i32: i32 = readI32Rank2(self.store, self.s.query_positions.?, meta, b, l, &pos_cache) catch |e| {
-                            self.fail(e);
-                            return;
-                        };
-                        if (q_pos_i32 < 0) {
-                            self.fail(BackendError.InvalidArgument);
-                            return;
-                        }
-                        break :blk @intCast(q_pos_i32);
-                    } else l;
+                    const q_pos: usize = queryPosition(self.store, self.s, self.positions_meta, b, l, self.l_q, self.k_cap, &pos_cache) catch |e| {
+                        self.fail(e);
+                        return;
+                    };
 
                     const win = self.s.window.keys(q_pos, valid_end);
                     const upper: usize = win.hi;
@@ -1175,10 +1278,12 @@ const ExecCtx = struct {
 
                                 const dot: f32 = dotRowsDynamic(self.q_dtype, q_row_f32, q_row_f16, self.k_dtype, k_row_f32, k_row_f16, self.d_k);
                                 var logit: f32 = dot * self.s.scale;
+                                if (rel_bytes) |rb| logit += self.terms.relAt(rb, b, hq, l, logical_t, q_pos) * self.s.scale;
                                 if (self.s.attn_logits_soft_cap > 0.0) {
                                     const cap: f32 = self.s.attn_logits_soft_cap;
-                                    logit = cap * fast_math.tanhApproxF32(logit / cap);
+                                    logit = cap * fast_math.tanhF32(logit / cap);
                                 }
+                                if (bias_bytes) |bb| logit += self.terms.biasRow(bb, b, hq, l, logical_t)[0];
                                 logits_buf[key_i] = logit;
                                 v_idx_buf[key_i] = @intCast(v_t);
                                 m_state = @max(m_state, logit);
@@ -1269,10 +1374,12 @@ const ExecCtx = struct {
 
                                 const dot: f32 = dotRowsDynamic(self.q_dtype, q_row_f32, q_row_f16, self.k_dtype, k_row_f32, k_row_f16, self.d_k);
                                 var logit: f32 = dot * self.s.scale;
+                                if (rel_bytes) |rb| logit += self.terms.relAt(rb, b, hq, l, logical_t, q_pos) * self.s.scale;
                                 if (self.s.attn_logits_soft_cap > 0.0) {
                                     const cap: f32 = self.s.attn_logits_soft_cap;
-                                    logit = cap * fast_math.tanhApproxF32(logit / cap);
+                                    logit = cap * fast_math.tanhF32(logit / cap);
                                 }
+                                if (bias_bytes) |bb| logit += self.terms.biasRow(bb, b, hq, l, logical_t)[0];
 
                                 const m_new: f32 = @max(m_state, logit);
                                 const rescale: f32 = if (m_state == -std.math.inf(f32)) 0.0 else self.kernels.exp_softmax(m_state - m_new);
@@ -1340,6 +1447,7 @@ const Shapes = struct {
     d_v: usize,
     groups_per_kv: usize,
     k_cap: usize,
+    terms: Terms,
 };
 
 /// Returns `false` (having done nothing) when the scratch allocation fails, so the
@@ -1412,6 +1520,7 @@ fn execBlocked(
         .d_v = sh.d_v,
         .groups_per_kv = sh.groups_per_kv,
         .k_cap = sh.k_cap,
+        .terms = sh.terms,
         .row_block = row_block,
         .key_block = key_block,
         .lb = lb,
@@ -1544,10 +1653,18 @@ pub fn execAttention(
     // allocation, which may include headroom for a multi-token append.
     const ring_modulus: usize = if (map_mode == .rolling) k_cap else 0;
     if (map_mode == .rolling and ring_modulus == 0) return BackendError.InvalidArgument;
+    // A bias is per key of `[0, T)`, and a ring holds more logical keys than T.
+    if (map_mode == .rolling and s.bias != null) return BackendError.Unsupported;
 
     // One work unit per output row (batch, query, head).
     const total_work: usize = batch * l_q * h_q;
     if (total_work == 0) return;
+    const terms: Terms = try Terms.init(store, s, l_q, h_q);
+    if (s.rel) |id| if ((try store.meta(id)).shape[0] != batch) return BackendError.InvalidArgument;
+    if (s.bias) |id| {
+        const m = try store.meta(id);
+        if ((m.shape[0] != 1 and m.shape[0] != batch) or (m.shape[1] != 1 and m.shape[1] != h_q) or m.shape[3] != k_cap) return BackendError.InvalidArgument;
+    }
 
     if (blockedEligible(q_dtype, k_dtype, v_dtype, map_mode, d_k, d_v)) {
         // `false` means only that the scratch didn't fit — fall through to the
@@ -1567,6 +1684,7 @@ pub fn execAttention(
             .d_v = d_v,
             .groups_per_kv = groups_per_kv,
             .k_cap = k_cap,
+            .terms = terms,
         })) return;
     }
 
@@ -1593,6 +1711,7 @@ pub fn execAttention(
         .ring_modulus = ring_modulus,
         .k_cap = k_cap,
         .v_cap = v_cap,
+        .terms = terms,
     };
 
     if (pool) |p| {

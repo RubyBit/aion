@@ -307,30 +307,29 @@ typedef enum AionOp {
     AION_OP_LAYERNORM = 4,
     AION_OP_RMSNORM = 5,
     AION_OP_ATTENTION = 6,
-    AION_OP_RELPOS_MHA = 7,
-    AION_OP_CONV1D = 8,
-    AION_OP_CONV2D = 9,
-    AION_OP_COPY = 10,
-    AION_OP_ROPE1D = 11,
-    AION_OP_SEQUENCE_APPEND = 12,
-    AION_OP_REDUCE = 13,
-    AION_OP_CONCAT = 14,
-    AION_OP_RESHAPE = 15,
-    AION_OP_SQUEEZE = 16,
-    AION_OP_UNSQUEEZE = 17,
-    AION_OP_PERMUTE = 18,
-    AION_OP_SLICE = 19,
-    AION_OP_PAD = 20,
-    AION_OP_RFFT = 21,
-    AION_OP_STFT = 22,
-    AION_OP_CAST = 23,
-    AION_OP_ARGMAX = 24,
-    AION_OP_SCATTER_ROW = 25,
-    AION_OP_GATHER = 26,
-    AION_OP_DIM = 27,
-    AION_OP_IOTA = 28,
-    AION_OP_MAXPOOL2D = 29,
-    AION_OP_WHERE = 30,
+    AION_OP_CONV1D = 7,
+    AION_OP_CONV2D = 8,
+    AION_OP_COPY = 9,
+    AION_OP_ROPE1D = 10,
+    AION_OP_SEQUENCE_APPEND = 11,
+    AION_OP_REDUCE = 12,
+    AION_OP_CONCAT = 13,
+    AION_OP_RESHAPE = 14,
+    AION_OP_SQUEEZE = 15,
+    AION_OP_UNSQUEEZE = 16,
+    AION_OP_PERMUTE = 17,
+    AION_OP_SLICE = 18,
+    AION_OP_PAD = 19,
+    AION_OP_RFFT = 20,
+    AION_OP_STFT = 21,
+    AION_OP_CAST = 22,
+    AION_OP_ARGMAX = 23,
+    AION_OP_SCATTER_ROW = 24,
+    AION_OP_GATHER = 25,
+    AION_OP_DIM = 26,
+    AION_OP_IOTA = 27,
+    AION_OP_MAXPOOL2D = 28,
+    AION_OP_WHERE = 29,
 } AionOp;
 
 typedef struct AionAttentionWindow {
@@ -346,14 +345,21 @@ typedef union AionOpAttr {
     struct { AionUnaryOp op; } unary;
     struct { int32_t axis; } softmax;
     struct { float eps; const size_t* normalized_shape; size_t normalized_shape_len; } norm;
+    // Inputs q, k, v, then each optional one whose flag is set, in this order:
+    // query_positions [B, L_q] i32, kv_lengths [B] i32, rel [B, H_q, L_q, P] f32,
+    // bias [1|B, 1|H_q, L_q, T] f32. Without positions query l is at T - L_q + l.
+    // A score is (q.k + rel[.., rel_zero_index + key - query]) * scale, softcapped,
+    // plus bias; a rel offset outside [0, P) adds nothing.
     struct {
         float scale;
         AionAttentionWindow window;
         float attn_logits_soft_cap;
         uint8_t has_query_positions;
         uint8_t has_kv_lengths;
+        uint8_t has_rel;
+        uint8_t has_bias;
+        size_t rel_zero_index;
     } attention;
-    struct { float scale; AionAttentionWindow window; size_t relative_zero_index; float attn_logits_soft_cap; } relpos_mha;
     struct { size_t stride; size_t dilation; size_t pad_left; size_t pad_right; size_t groups; AionPadMode pad_mode; } conv1d;
     struct { size_t stride_h; size_t stride_w; size_t dilation_h; size_t dilation_w; size_t pad_top; size_t pad_bottom; size_t pad_left; size_t pad_right; size_t groups; AionPadMode pad_mode; } conv2d;
     struct { float base_frequency; float scale_factor; float rope_proportion; } rope1d;

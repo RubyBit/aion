@@ -411,7 +411,7 @@ def _audio_position_table(towers: _TowerWeights, layer: int) -> np.ndarray:
     positions = np.arange(12, -1, -1, dtype=np.float32)[:, None]
     base = np.concatenate((np.sin(positions * inv), np.cos(positions * inv)), axis=-1)
     w = towers.get(f"model.audio_tower.layers.{layer}.self_attn.relative_k_proj.weight")
-    return _f32((base @ w.T).reshape(13, 8, 128).transpose(1, 0, 2))
+    return _f32((base @ w.T).reshape(13, 8, 128).transpose(1, 2, 0))
 
 
 def _audio_ffn(b: Builder, towers: _TowerWeights, x: TensorRef, prefix: str) -> TensorRef:
@@ -447,7 +447,6 @@ def _emit_audio_tower(
                   dtype=aion.q8_0, name="audio.input_projection")(x)
     _dbg(b, x, "aud.subsample")
 
-    zero_bias = np.zeros((8, 128), dtype=np.float32)
     for layer in range(12):
         p = f"{ap}.layers.{layer}"
         with b.scope(f"audio.layers.{layer}"):
@@ -460,7 +459,7 @@ def _emit_audio_tower(
                 _linear_weight(towers, f"{p}.self_attn.k_proj") * AUDIO_K_SCALE,
                 _linear_weight(towers, f"{p}.self_attn.v_proj"),
                 _linear_weight(towers, f"{p}.self_attn.post"),
-                _audio_position_table(towers, layer), zero_bias, zero_bias,
+                _audio_position_table(towers, layer),
                 scale=1.0, window=AUDIO_WINDOW,
                 relative_zero_index=12, attn_logits_soft_cap=50.0,
                 dtype=aion.q8_0, name="self_attn",

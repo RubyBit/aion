@@ -158,7 +158,7 @@ fn relpos(ctx: *api.Context, bld: *Builder, a: std.mem.Allocator) !Model {
         .k_proj = .{ .weight = try w(ctx, 52, &.{ 8, 8 }) },
         .v_proj = .{ .weight = try w(ctx, 53, &.{ 8, 8 }) },
         .o_proj = .{ .weight = try w(ctx, 54, &.{ 8, 8 }) },
-        .pos_emb = try w(ctx, 55, &.{ 2, 9, 4 }),
+        .pos_emb = try w(ctx, 55, &.{ 2, 4, 9 }),
         .pos_bias_u = try w(ctx, 56, &.{ 2, 4 }),
         .pos_bias_v = try w(ctx, 57, &.{ 2, 4 }),
         .scale = 0.5,

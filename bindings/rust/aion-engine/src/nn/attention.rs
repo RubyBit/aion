@@ -251,11 +251,11 @@ impl Attention {
         }
         scoped(b, self.name.as_deref(), || {
             let opts = graph::Attention {
-                scale: self.scale,
                 window: self.window,
                 logit_soft_cap: self.logit_soft_cap,
                 query_positions,
                 kv_lengths,
+                ..graph::Attention::new(self.scale)
             };
             let attn = q.attention(k, v, opts);
             let (Ok(dims), Ok(shape)) = (attn.dims(), attn.shape()) else { return b.dead() };
@@ -269,10 +269,15 @@ impl Attention {
 
 /// Relative-position multi-head self-attention (Transformer-XL, Conformer).
 ///
-/// `pos_emb` is the projected `[heads, P, head_dim]` table and `pos_bias_u`,
-/// `pos_bias_v` the `[heads, head_dim]` learned biases; the head count and
-/// width are read off `pos_emb`, so nothing can disagree with it. A mask, for
-/// what a window cannot say (streaming padding), is given per call.
+/// A score is `((q + u)·k_j + (q + v)·pos[zero + j - i]) * scale`: the content
+/// term is ordinary attention of `q + u`, the position term one matmul against
+/// the table, which [`Value::attention`] adds as its `rel` input.
+///
+/// `pos_emb` is the projected table laid out as that matmul reads it,
+/// `[heads, head_dim, P]`, and `pos_bias_u`, `pos_bias_v` the optional
+/// `[heads, head_dim]` learned biases; the head count and width are read off
+/// `pos_emb`, so nothing can disagree with it. A mask `[query, key]`, for what a
+/// window cannot say (streaming padding), is given per call.
 #[derive(Debug, Clone)]
 pub struct RelPosSelfAttention {
     pub q_proj: Linear,
@@ -280,8 +285,8 @@ pub struct RelPosSelfAttention {
     pub v_proj: Linear,
     pub o_proj: Linear,
     pub pos_emb: Weight,
-    pub pos_bias_u: Weight,
-    pub pos_bias_v: Weight,
+    pub pos_bias_u: Option<Weight>,
+    pub pos_bias_v: Option<Weight>,
     pub scale: f32,
     /// Keys outside it are skipped, not masked.
     pub window: Window,
@@ -292,16 +297,13 @@ pub struct RelPosSelfAttention {
 }
 
 impl RelPosSelfAttention {
-    /// Full attention, scaled by `scale`.
-    #[allow(clippy::too_many_arguments)]
+    /// Full attention without position biases, scaled by `scale`.
     pub fn new(
         q_proj: Linear,
         k_proj: Linear,
         v_proj: Linear,
         o_proj: Linear,
         pos_emb: Weight,
-        pos_bias_u: Weight,
-        pos_bias_v: Weight,
         scale: f32,
     ) -> RelPosSelfAttention {
         RelPosSelfAttention {
@@ -310,14 +312,26 @@ impl RelPosSelfAttention {
             v_proj,
             o_proj,
             pos_emb,
-            pos_bias_u,
-            pos_bias_v,
+            pos_bias_u: None,
+            pos_bias_v: None,
             scale,
             window: Window::FULL,
             relative_zero_index: None,
             logit_soft_cap: 0.0,
             name: None,
         }
+    }
+
+    /// The content bias `u`, added to the query against the keys.
+    pub fn pos_bias_u(mut self, bias: Weight) -> RelPosSelfAttention {
+        self.pos_bias_u = Some(bias);
+        self
+    }
+
+    /// The position bias `v`, added to the query against the table.
+    pub fn pos_bias_v(mut self, bias: Weight) -> RelPosSelfAttention {
+        self.pos_bias_v = Some(bias);
+        self
     }
 
     pub fn window(mut self, window: Window) -> RelPosSelfAttention {
@@ -335,15 +349,15 @@ impl RelPosSelfAttention {
         self
     }
 
-    /// `[heads, P, head_dim]`, from `pos_emb`.
+    /// `[heads, head_dim, P]`, from `pos_emb`.
     fn table(&self, b: &Builder) -> Option<[usize; 3]> {
         let shape = self.pos_emb.shape();
         match shape[..] {
-            [h, p, d] if h > 0 && d > 0 => Some([h, p, d]),
+            [h, d, p] if h > 0 && d > 0 && p > 0 => Some([h, d, p]),
             _ => {
                 b.fail(Error::invalid(
                     "nn::RelPosSelfAttention",
-                    format!("pos_emb must be [heads, P, head_dim], not {shape:?}"),
+                    format!("pos_emb must be [heads, head_dim, P], not {shape:?}"),
                 ));
                 None
             }
@@ -356,7 +370,7 @@ impl RelPosSelfAttention {
     pub fn project<'b>(&self, x: Value<'b>) -> (Value<'b>, Value<'b>, Value<'b>) {
         let b = x.builder();
         let dead = (b.dead(), b.dead(), b.dead());
-        let Some([heads, _, head_dim]) = self.table(b) else { return dead };
+        let Some([heads, head_dim, _]) = self.table(b) else { return dead };
         scoped(b, self.name.as_deref(), || {
             let Ok(dims) = x.dims() else { return dead };
             let [d0, d1, ..] = &dims[..] else { return dead };
@@ -372,19 +386,33 @@ impl RelPosSelfAttention {
     /// that is attending over cached history.
     pub fn attend<'b>(&self, q: Value<'b>, k: Value<'b>, v: Value<'b>, mask: Option<Value<'b>>) -> Value<'b> {
         let b = q.builder();
-        let Some([heads, p, head_dim]) = self.table(b) else { return b.dead() };
+        let Some([heads, head_dim, p]) = self.table(b) else { return b.dead() };
         scoped(b, self.name.as_deref(), || {
-            let pos_emb = b.param("pos_emb", self.pos_emb.clone());
-            let bias_u = b.param("pos_bias_u", self.pos_bias_u.clone());
-            let bias_v = b.param("pos_bias_v", self.pos_bias_v.clone());
-            let opts = graph::RelPosAttention {
-                scale: self.scale,
-                window: self.window,
-                relative_zero_index: self.relative_zero_index.unwrap_or(p / 2),
-                logit_soft_cap: self.logit_soft_cap,
-                mask,
+            let biased = |name, bias: &Option<Weight>| match bias {
+                Some(w) => q + b.param(name, w.clone()),
+                None => q,
             };
-            let out = q.relpos_attention(k, v, pos_emb, bias_u, bias_v, opts);
+            let q_u = biased("pos_bias_u", &self.pos_bias_u);
+            let q_v = biased("pos_bias_v", &self.pos_bias_v);
+            // [batch, heads, query, P]: every query against every relative offset.
+            let rel = q_v.permute(&[0, 2, 1, 3]).matmul(b.param("pos_emb", self.pos_emb.clone()));
+            let bias = match mask {
+                None => None,
+                Some(m) => {
+                    let Ok(dims) = m.dims() else { return b.dead() };
+                    let [rows, cols] = &dims[..] else { return b.dead() };
+                    Some(m.reshape([Dim::Fixed(1), Dim::Fixed(1), rows.clone(), cols.clone()]))
+                }
+            };
+            let opts = graph::Attention {
+                window: self.window,
+                logit_soft_cap: self.logit_soft_cap,
+                rel: Some(rel),
+                rel_zero_index: self.relative_zero_index.unwrap_or(p / 2),
+                bias,
+                ..graph::Attention::new(self.scale)
+            };
+            let out = q_u.attention(k, v, opts);
             let Ok(dims) = out.dims() else { return b.dead() };
             let [d0, d1, ..] = &dims[..] else { return b.dead() };
             let merged = out.reshape([d0.clone(), d1.clone(), Dim::Fixed(heads * head_dim)]);

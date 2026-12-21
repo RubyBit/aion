@@ -72,7 +72,6 @@ pub const DispatchTable = struct {
     quantized: Quantized,
 
     attention: attention_registry.Kernels,
-    relpos_mha: attention_registry.Kernels,
     conv2d: conv2d_registry.Kernels,
     fft: fft_registry.FftKernels,
 };

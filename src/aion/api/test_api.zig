@@ -3178,8 +3178,7 @@ test "api: attention matches deterministic windowed-causal averages" {
         Q,
         K,
         V,
-        Pos,
-        End,
+        .{ .query_positions = Pos, .kv_lengths = End },
         1.0,
         .sliding(2, 0),
         0.0,
@@ -3242,7 +3241,7 @@ test "api: attention validates H_q % H_kv == 0" {
     const End: api.TensorRef = try bld.param(end_t);
 
     // H_q (3) % H_kv (2) != 0: eager per-op inference rejects this at the op call.
-    try std.testing.expectError(error.ShapeMismatch, bld.attention(Q, K, V, Pos, End, 1.0, .causal, 0.0));
+    try std.testing.expectError(error.ShapeMismatch, bld.attention(Q, K, V, .{ .query_positions = Pos, .kv_lengths = End }, 1.0, .causal, 0.0));
 }
 
 /// Dequantize a `[K, N]` q8_0 weight packed by `packQ8WeightKN` back to f32.

@@ -165,15 +165,9 @@ class AttentionAttrs:
     attn_logits_soft_cap: float = 0.0
     has_query_positions: bool = False
     has_kv_lengths: bool = False
-
-
-@dataclass(frozen=True)
-class RelposMhaAttrs:
-    #: No head count: it is q's dim 2 (q is ``[B, T, heads, head_dim]``).
-    scale: float
-    window: AttentionWindow = AttentionWindow.FULL
-    relative_zero_index: int = 0
-    attn_logits_soft_cap: float = 0.0
+    has_rel: bool = False
+    has_bias: bool = False
+    rel_zero_index: int = 0
 
 
 OpAttrs: TypeAlias = (
@@ -196,7 +190,6 @@ OpAttrs: TypeAlias = (
     | PermuteAttrs
     | PadAttrs
     | AttentionAttrs
-    | RelposMhaAttrs
     | None
 )
 
@@ -528,14 +521,12 @@ def emit_op(
         member.attn_logits_soft_cap = float(attrs.attn_logits_soft_cap)
         member.has_query_positions = 1 if attrs.has_query_positions else 0
         member.has_kv_lengths = 1 if attrs.has_kv_lengths else 0
+        member.has_rel = 1 if attrs.has_rel else 0
+        member.has_bias = 1 if attrs.has_bias else 0
+        member.rel_zero_index = int(attrs.rel_zero_index)
     elif isinstance(attrs, GatherAttrs):
         spec.attr.gather.axis = int(attrs.axis)
         spec.attr.gather.batch_dims = int(attrs.batch_dims)
-    elif isinstance(attrs, RelposMhaAttrs):
-        spec.attr.relpos_mha.scale = float(attrs.scale)
-        _set_window(spec.attr.relpos_mha.window, attrs.window)
-        spec.attr.relpos_mha.relative_zero_index = int(attrs.relative_zero_index)
-        spec.attr.relpos_mha.attn_logits_soft_cap = float(attrs.attn_logits_soft_cap)
 
     out = ffi.new("AionValueId*")
     status = lib.aion_builder_op(builder.raw, spec, out)
@@ -721,7 +712,6 @@ __all__ = [
     "OptionalAxisAttrs",
     "ReduceAttrs",
     "RegionId",
-    "RelposMhaAttrs",
     "ReshapeAttrs",
     "Rope1DAttrs",
     "SliceAttrs",

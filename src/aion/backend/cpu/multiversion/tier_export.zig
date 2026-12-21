@@ -74,7 +74,6 @@ const table: dt.DispatchTable = .{
     .quantized = dt.quantizedFor(tier_target),
 
     .attention = attention_registry.selectForTarget(tier_target).kernels,
-    .relpos_mha = attention_registry.selectForTarget(tier_target).kernels,
     .conv2d = conv2d_registry.selectForTarget(tier_target).kernels,
     .fft = fft_registry.selectForTarget(tier_target).kernels,
 };

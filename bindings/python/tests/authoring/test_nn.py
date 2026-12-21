@@ -463,7 +463,7 @@ def _relpos(heads=2, head_dim=2, time=3, seed=0):
     rng = np.random.default_rng(seed)
     d = heads * head_dim
     w = {n: rng.standard_normal((d, d)).astype(np.float32) for n in "qkvo"}
-    pos_emb = rng.standard_normal((heads, 2 * time - 1, head_dim)).astype(np.float32)
+    pos_emb = rng.standard_normal((heads, head_dim, 2 * time - 1)).astype(np.float32)
     bias = {n: rng.standard_normal((heads, head_dim)).astype(np.float32) for n in "uv"}
     layer = nn.RelPosSelfAttention(
         w["q"], w["k"], w["v"], w["o"], pos_emb, bias["u"], bias["v"],
@@ -498,6 +498,20 @@ def test_relpos_self_attention_names_its_parameters(b):
     for name in ("q_proj/weight", "k_proj/weight", "v_proj/weight", "o_proj/weight",
                  "pos_emb", "pos_bias_u", "pos_bias_v"):
         assert b.has_param_named(f"self_attn/{name}"), name
+
+
+def test_relpos_self_attention_without_position_biases_has_none(b):
+    """A model without `u`/`v` (Gemma's audio tower) leaves them out rather than
+    passing zeros: no parameter, and no add in the graph."""
+    rng = np.random.default_rng(0)
+    w = {n: rng.standard_normal((4, 4)).astype(np.float32) for n in "qkvo"}
+    pos_emb = rng.standard_normal((2, 2, 5)).astype(np.float32)
+    layer = nn.RelPosSelfAttention(w["q"], w["k"], w["v"], w["o"], pos_emb, scale=0.5, name="self_attn")
+    layer(b.input((1, 3, 4)).rename("x"))
+
+    assert b.has_param_named("self_attn/pos_emb")
+    assert not b.has_param_named("self_attn/pos_bias_u")
+    assert not b.has_param_named("self_attn/pos_bias_v")
 
 
 def test_relpos_self_attention_infers_head_geometry_from_pos_emb():

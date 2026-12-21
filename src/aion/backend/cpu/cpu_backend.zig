@@ -25,7 +25,6 @@ const exec_softmax = @import("exec/softmax.zig");
 const exec_conv = @import("exec/conv.zig");
 const exec_layernorm = @import("exec/layernorm.zig");
 const exec_attention = @import("exec/attention.zig");
-const exec_relpos_mha = @import("exec/relpos_mha.zig");
 const exec_argmax = @import("exec/argmax.zig");
 const exec_scatter = @import("exec/scatter.zig");
 const exec_topk = @import("exec/topk.zig");
@@ -171,7 +170,6 @@ pub const CpuBackend = struct {
     matvec: matvec_registry.Kernels = compiled_quantized.matvec,
 
     attention_kernels: attention_registry.Kernels = attention_registry.candidates[0].kernels,
-    relpos_mha_kernels: attention_registry.Kernels = attention_registry.candidates[0].kernels,
 
     depthwise_conv2d: conv2d_registry.Kernels = conv2d_registry.candidates[0].kernels,
 
@@ -245,7 +243,6 @@ pub const CpuBackend = struct {
             self.matmul_nt = quantized.nt;
             self.matvec = quantized.matvec;
             self.attention_kernels = table.attention;
-            self.relpos_mha_kernels = table.relpos_mha;
             self.depthwise_conv2d = table.conv2d;
             self.fft = table.fft;
         } else {
@@ -258,7 +255,6 @@ pub const CpuBackend = struct {
             self.matmul_nt = quantized.nt;
             self.matvec = quantized.matvec;
             self.attention_kernels = attention_registry.selectForTarget(target).kernels;
-            self.relpos_mha_kernels = attention_registry.selectForTarget(target).kernels;
             self.depthwise_conv2d = conv2d_registry.selectForTarget(target).kernels;
             self.fft = fft_registry.selectForTarget(target).kernels;
         }
@@ -528,11 +524,6 @@ pub const CpuBackend = struct {
             .Attention => |s| {
                 const pool_ptr = lane.poolPtr();
                 try exec_attention.execAttention(self.allocator, pool_ptr, lane.thread_count, self.attention_kernels, s, store);
-            },
-
-            .RelPosMHA => |s| {
-                const pool_ptr = lane.poolPtr();
-                try exec_relpos_mha.execRelPosMHA(self.allocator, pool_ptr, lane.thread_count, self.relpos_mha_kernels, s, store);
             },
 
             .ArgMax => |s| {

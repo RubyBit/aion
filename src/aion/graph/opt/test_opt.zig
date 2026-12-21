@@ -747,7 +747,7 @@ fn q8MatmulB(allocator: std.mem.Allocator, sm: *StorageManager, k: usize, n: usi
 }
 
 // ---------------------------------------------------------------------------
-// matmul_rows: MatMul over a transposed weight
+// matmul_folds: MatMul over a transposed weight
 // ---------------------------------------------------------------------------
 
 /// A `[n, k]` weight of `dtype`, blocked along its rows when quantized.
@@ -771,7 +771,7 @@ fn rowsWeight(allocator: std.mem.Allocator, sm: *StorageManager, dtype: types.DT
 // `a @ wᵀ` is how a model says it; lowering runs it as the contraction against
 // `w`'s rows, whatever passes run, and never copies the transpose. M covers the
 // row-dot kernel (1) and the packed GEMM (37).
-test "matmul_rows: a matmul over a transposed weight contracts against its rows" {
+test "matmul_folds: a matmul over a transposed weight contracts against its rows" {
     const allocator = std.testing.allocator;
     const k: usize = 96;
     const n: usize = 45;
@@ -826,7 +826,7 @@ test "matmul_rows: a matmul over a transposed weight contracts against its rows"
 
 // A transpose something other than a matmul reads is still a value of the model,
 // so it stays and lowers as before; only the matmul folds.
-test "matmul_rows: a transpose with another reader is kept" {
+test "matmul_folds: a transpose with another reader is kept" {
     const allocator = std.testing.allocator;
     const m: usize = 2;
     const k: usize = 8;
@@ -849,6 +849,96 @@ test "matmul_rows: a transpose with another reader is kept" {
     defer prog.deinit();
     try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .MatMulNT));
     try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .View));
+}
+
+// Heads moved ahead of time (`[B, T, H, D] -> [B, H, T, D]`) keep each row of A one
+// run of D, so the matmul reads the permute's source through strides and the
+// permute is never copied. T covers the matvec (1) and the packed GEMM (37); B is
+// batched per head, then one weight every head shares.
+test "matmul_folds: a matmul reads a K-keeping permute of A in place" {
+    const allocator = std.testing.allocator;
+    const h: usize = 3;
+    const d: usize = 8;
+    const p: usize = 5;
+
+    var cpu = cpu_backend_mod.CpuBackend.init(allocator);
+    defer cpu.deinit();
+    for ([_]usize{ 1, 37 }) |t| {
+        for ([_]bool{ true, false }) |per_head| {
+            var sm = StorageManager.init(allocator);
+            defer sm.deinit();
+            const x_tid = try f32Tensor(&sm, &[_]usize{ 1, t, h, d }, 3);
+            const b_shape: []const usize = if (per_head) &.{ h, d, p } else &.{ d, p };
+            const w_tid = try f32Tensor(&sm, b_shape, 5);
+
+            var g = Graph.init(allocator);
+            defer g.deinit();
+            const x = try g.addInput(.f32, &[_]usize{ 1, t, h, d });
+            try g.bindExternal(x, @intCast(x_tid));
+            const w = try g.addInput(.f32, b_shape);
+            try g.bindExternal(w, @intCast(w_tid));
+            try g.setOutputs(&[_]ValueId{try g.addMatMul(try g.addViewPermute(x, &.{ 0, 2, 1, 3 }), w, 0.5, 0.0)});
+
+            var prog = try program.compileGraph(allocator, &g, &sm, cpu_target);
+            defer prog.deinit();
+            try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .MatMul));
+            try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .View));
+            try cpu.backend().executeProgram(&prog, sm.tensorStore());
+
+            const xs = try allocator.alloc(f32, t * h * d);
+            defer allocator.free(xs);
+            const ws = try allocator.alloc(f32, (if (per_head) h else 1) * d * p);
+            defer allocator.free(ws);
+            const out = try allocator.alloc(f32, h * t * p);
+            defer allocator.free(out);
+            try sm.readToPackedScalar(x_tid, std.mem.sliceAsBytes(xs));
+            try sm.readToPackedScalar(w_tid, std.mem.sliceAsBytes(ws));
+            try sm.readToPackedScalar(prog.outputs[0], std.mem.sliceAsBytes(out));
+            for (0..h) |hh| for (0..t) |tt| for (0..p) |pp| {
+                const wb = if (per_head) hh * d * p else 0;
+                var acc: f64 = 0;
+                for (0..d) |dd| acc += @as(f64, xs[(tt * h + hh) * d + dd]) * ws[wb + dd * p + pp];
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(0.5 * acc)), out[(hh * t + tt) * p + pp], 1e-4);
+            };
+        }
+    }
+}
+
+// What a matmul cannot read through a row stride and one batch stride is copied
+// as before: a permute moving K, and batches that do not flatten (two sequences of
+// several steps). A permute something else reads too is kept for that reader,
+// while the matmul still reads in place, as with a transposed B.
+test "matmul_folds: a permute A that strides cannot express is kept" {
+    const allocator = std.testing.allocator;
+    const Case = struct { x: []const usize, perm: []const usize, b: []const usize, also_output: bool = false };
+    const cases = [_]Case{
+        .{ .x = &.{ 1, 4, 3, 8 }, .perm = &.{ 0, 2, 3, 1 }, .b = &.{ 4, 5 } },
+        .{ .x = &.{ 2, 4, 3, 8 }, .perm = &.{ 0, 2, 1, 3 }, .b = &.{ 8, 5 } },
+        .{ .x = &.{ 1, 4, 3, 8 }, .perm = &.{ 0, 2, 1, 3 }, .b = &.{ 8, 5 }, .also_output = true },
+    };
+    for (cases) |cs| {
+        var sm = StorageManager.init(allocator);
+        defer sm.deinit();
+        const x_tid = try f32Tensor(&sm, cs.x, 3);
+        const w_tid = try f32Tensor(&sm, cs.b, 5);
+        var g = Graph.init(allocator);
+        defer g.deinit();
+        const x = try g.addInput(.f32, cs.x);
+        try g.bindExternal(x, @intCast(x_tid));
+        const w = try g.addInput(.f32, cs.b);
+        try g.bindExternal(w, @intCast(w_tid));
+        const permuted = try g.addViewPermute(x, cs.perm);
+        const y = try g.addMatMul(permuted, w, 1.0, 0.0);
+        try g.setOutputs(if (cs.also_output) &[_]ValueId{ y, permuted } else &[_]ValueId{y});
+
+        var prog = try program.compileGraph(allocator, &g, &sm, cpu_target);
+        defer prog.deinit();
+        try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .View));
+        for (prog.steps) |st| switch (st.op) {
+            .MatMul => |mm| try std.testing.expectEqual(cs.also_output, mm.a_strides != null),
+            else => {},
+        };
+    }
 }
 
 test "weight_layout: a quantized matmul weight is re-laid and contracted row-wise" {

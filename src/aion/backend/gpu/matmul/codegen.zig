@@ -238,7 +238,7 @@ fn header(w: *Wgsl, cfg: MatmulConfig) void {
         w.lit("@group(0) @binding(3) var<storage, read_write> cmat: array<f32>;");
         w.lit("@group(0) @binding(4) var<uniform> p: Params;");
     } else {
-        w.lit("struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32> };");
+        w.lit("struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, periods: vec4<u32> };");
         w.line("@group(0) @binding(0) var<storage, read> a: {s};", .{ab_ty});
         w.line("@group(0) @binding(1) var<storage, read> b: {s};", .{ab_ty});
         w.lit("@group(0) @binding(2) var<storage, read_write> cmat: array<f32>;");
@@ -247,9 +247,10 @@ fn header(w: *Wgsl, cfg: MatmulConfig) void {
     // Different invocations stage adjacent rows. Scalar storage gives each
     // writer a separate memory location; vector-component stores can lower to
     // a read/modify/write of the whole vector (notably on Metal).
-    // Batch bases (workgroup z): A, B and C of batch `z` start at `z * dims.w`,
-    // `z * strides.w` and `c_off + z * M * c_row` (`c_off` rides in `ab.z` as
-    // bits). A zero stride broadcasts that operand.
+    // Batch bases (workgroup z): A, B and C of batch `z` start at
+    // `(z % periods.x) * dims.w`, `(z % periods.y) * strides.w` and
+    // `c_off + z * M * c_row` (`c_off` rides in `ab.z` as bits), so an operand with
+    // fewer batches than C repeats them.
     w.lit("var<private> a_base: u32; var<private> b_base: u32; var<private> c_base: u32;");
     if (cfg.matrix) {
         w.line("var<workgroup> Cs: array<f32, {d}>;", .{cfg.bm * cfg.bn});
@@ -320,7 +321,7 @@ fn operands(w: *Wgsl, cfg: MatmulConfig) void {
         w.lit("let b_row = p.strides.y;");
     } else {
         w.lit("let a_row = p.strides.x; let b_row = p.strides.y;");
-        w.lit("a_base = wid.z * p.dims.w; b_base = wid.z * p.strides.w; c_base = bitcast<u32>(p.ab.z) + wid.z * M * p.strides.z;");
+        w.lit("a_base = (wid.z % p.periods.x) * p.dims.w; b_base = (wid.z % p.periods.y) * p.strides.w; c_base = bitcast<u32>(p.ab.z) + wid.z * M * p.strides.z;");
     }
 }
 

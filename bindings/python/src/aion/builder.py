@@ -42,7 +42,6 @@ from ._ffi.authoring import (
     OptionalAxisAttrs,
     ReduceAttrs,
     RegionId,
-    RelposMhaAttrs,
     ReshapeAttrs,
     Rope1DAttrs,
     SliceAttrs,
@@ -849,45 +848,37 @@ class Builder:
     # --- attention --------------------------------------------------------
     def attention(self, q: TensorRef, k: TensorRef, v: TensorRef, *,
                   query_positions: Optional[TensorRef] = None,
-                  kv_lengths: Optional[TensorRef] = None, scale: float,
+                  kv_lengths: Optional[TensorRef] = None,
+                  rel: Optional[TensorRef] = None, rel_zero_index: int = 0,
+                  bias: Optional[TensorRef] = None, scale: float,
                   window: AttentionWindow = AttentionWindow.CAUSAL,
                   attn_logits_soft_cap: float = 0.0) -> TensorRef:
         """Grouped-query attention in canonical time-major layout.
 
         Q is `[batch, query, heads, key_dim]`; K/V are
-        `[batch, key, kv_heads, key/value_dim]`. `query_positions` and
-        `kv_lengths` are independent; they default to row indices and the full key
-        length. Causal unequal-length attention requires explicit positions.
+        `[batch, key, kv_heads, key/value_dim]`. The optional inputs are
+        independent. `kv_lengths` defaults to the full key length, and query `l`
+        sits at position `key - query + l`: the row itself when the lengths match, and
+        a chunk over cached history needs no positions.
+
+        A score is `(q·k + rel[.., rel_zero_index + key - query]) * scale`, then
+        softcapped, then plus `bias`. `rel` is `[batch, heads, query, P]`: relative
+        terms such as Transformer-XL's `(q + v)·posᵀ`; an offset outside `[0, P)`
+        adds nothing. `bias` is `[1|batch, 1|heads, query, key]`, for what a window
+        cannot express (padding).
         """
         inputs = [q, k, v]
-        if query_positions is not None:
-            inputs.append(query_positions)
-        if kv_lengths is not None:
-            inputs.append(kv_lengths)
+        for extra in (query_positions, kv_lengths, rel, bias):
+            if extra is not None:
+                inputs.append(extra)
         return self._emit(
             AionOp.AION_OP_ATTENTION,
             tuple(inputs),
             AttentionAttrs(
                 scale, window, attn_logits_soft_cap,
                 query_positions is not None, kv_lengths is not None,
+                rel is not None, bias is not None, rel_zero_index,
             ),
-        )
-
-    def relpos_mha(self, q: TensorRef, k: TensorRef, v: TensorRef, pos_emb: TensorRef, bu: TensorRef, bv: TensorRef,
-                   mask: Optional[TensorRef] = None, *, scale: float,
-                   window: AttentionWindow = AttentionWindow.FULL,
-                   relative_zero_index: int = 0,
-                   attn_logits_soft_cap: float = 0.0) -> TensorRef:
-        """Relative-position MHA. The head count is `q`'s dim 2 — never passed.
-        `window` is structural, so the kernels skip keys outside it; keep `mask` for
-        what an interval cannot express, such as streaming padding."""
-        inputs: list[TensorRef] = [q, k, v, pos_emb, bu, bv]
-        if mask is not None:
-            inputs.append(mask)
-        return self._emit(
-            AionOp.AION_OP_RELPOS_MHA,
-            inputs,
-            RelposMhaAttrs(scale, window, relative_zero_index, attn_logits_soft_cap),
         )
 
     # --- recurrent / indexed / misc ---------------------------------------

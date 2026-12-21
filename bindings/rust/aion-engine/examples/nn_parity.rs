@@ -110,9 +110,10 @@ fn relpos(b: &Builder) -> Result<()> {
     let x = b.input("x", DType::F32, &[1, 5, 8]);
     let mask = b.input("mask", DType::F32, &[5, 5]);
     let p = |seed| Linear::new(w(seed, &[8, 8]));
-    let layer =
-        RelPosSelfAttention::new(p(51), p(52), p(53), p(54), w(55, &[2, 9, 4]), w(56, &[2, 4]), w(57, &[2, 4]), 0.5)
-            .named("self_attn");
+    let layer = RelPosSelfAttention::new(p(51), p(52), p(53), p(54), w(55, &[2, 4, 9]), 0.5)
+        .pos_bias_u(w(56, &[2, 4]))
+        .pos_bias_v(w(57, &[2, 4]))
+        .named("self_attn");
     b.output("y", layer.forward(x, Some(mask)));
     Ok(())
 }

@@ -253,7 +253,7 @@ pub const Attention = struct {
         try self.check();
         const scope = try layer.enter(bld, self.name);
         defer layer.leave(bld, scope);
-        const out = try bld.attention(q, k, v, query_positions, kv_lengths, self.scale, self.window, self.attn_logits_soft_cap);
+        const out = try bld.attention(q, k, v, .{ .query_positions = query_positions, .kv_lengths = kv_lengths }, self.scale, self.window, self.attn_logits_soft_cap);
         // Heads merge back into one feature axis; batch and time carry over.
         const dims = try layer.Dims.of(bld, out);
         const shape = try layer.shapeOf(bld, out);
@@ -265,19 +265,24 @@ pub const Attention = struct {
 
 /// Relative-position multi-head self-attention (Transformer-XL, Conformer).
 ///
-/// `pos_emb` is the projected `[heads, P, head_dim]` table and `pos_bias_u`,
-/// `pos_bias_v` the `[heads, head_dim]` learned biases; `heads` and `head_dim` are
-/// read off `pos_emb`, so nothing can disagree with it. A `mask`, for what a window
-/// cannot say (streaming padding), is a graph value, so it is passed per call: a
-/// layer holds weights and settings only.
+/// A score is `((q + u)·k_j + (q + v)·pos[zero + j - i]) * scale`: the content term
+/// is ordinary attention of `q + u`, the position term one matmul against the table,
+/// which attention adds as its `rel` input.
+///
+/// `pos_emb` is the projected table laid out as that matmul reads it,
+/// `[heads, head_dim, P]`, and `pos_bias_u`, `pos_bias_v` the `[heads, head_dim]`
+/// learned biases, or null for a model without them; `heads` and `head_dim` are
+/// read off `pos_emb`, so nothing can disagree with it. A `mask` `[query, key]`,
+/// for what a window cannot say (streaming padding), is a graph value, so it is
+/// passed per call: a layer holds weights and settings only.
 pub const RelPosSelfAttention = struct {
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
     o_proj: Linear,
     pos_emb: Tensor,
-    pos_bias_u: Tensor,
-    pos_bias_v: Tensor,
+    pos_bias_u: ?Tensor = null,
+    pos_bias_v: ?Tensor = null,
     /// Logit scale, usually `1 / sqrt(head_dim)`.
     scale: f32,
     window: Builder.AttentionWindow = .full,
@@ -290,8 +295,8 @@ pub const RelPosSelfAttention = struct {
 
     fn heads(self: RelPosSelfAttention) Error![2]usize {
         const pe = self.pos_emb.shape;
-        if (pe.len != 3 or pe[0] == 0 or pe[2] == 0) return Error.InvalidArgument;
-        return .{ pe[0], pe[2] };
+        if (pe.len != 3 or pe[0] == 0 or pe[1] == 0 or pe[2] == 0) return Error.InvalidArgument;
+        return .{ pe[0], pe[1] };
     }
 
     /// Q, K and V split into heads, `[batch, time, heads, head_dim]` each; a streaming
@@ -317,19 +322,20 @@ pub const RelPosSelfAttention = struct {
         if (!std.math.isFinite(self.scale) or !std.math.isFinite(self.attn_logits_soft_cap)) return Error.InvalidArgument;
         const scope = try layer.enter(bld, self.name);
         defer layer.leave(bld, scope);
-        const out = try bld.relPosMHA(
-            q,
-            k,
-            v,
-            try layer.weight(bld, self.pos_emb, "pos_emb", null),
-            try layer.weight(bld, self.pos_bias_u, "pos_bias_u", null),
-            try layer.weight(bld, self.pos_bias_v, "pos_bias_v", null),
-            mask,
-            self.scale,
-            self.window,
-            self.relative_zero_index orelse (self.pos_emb.shape[1] / 2),
-            self.attn_logits_soft_cap,
-        );
+        const q_u = if (self.pos_bias_u) |u| try bld.add(q, try layer.weight(bld, u, "pos_bias_u", null)) else q;
+        const q_v = if (self.pos_bias_v) |v_bias| try bld.add(q, try layer.weight(bld, v_bias, "pos_bias_v", null)) else q;
+        // [batch, heads, query, P]: every query against every relative offset.
+        const rel = try bld.matmul(try bld.permute(q_v, &.{ 0, 2, 1, 3 }), try layer.weight(bld, self.pos_emb, "pos_emb", null), 1.0);
+        const bias: ?TensorRef = if (mask) |m| blk: {
+            const md = try layer.Dims.of(bld, m);
+            if (md.len != 2) return Error.InvalidArgument;
+            break :blk try layer.reshape(bld, m, &.{ .{ .size = 1 }, .{ .size = 1 }, md.buf[0], md.buf[1] });
+        } else null;
+        const out = try bld.attention(q_u, k, v, .{
+            .rel = rel,
+            .rel_zero_index = self.relative_zero_index orelse (self.pos_emb.shape[2] / 2),
+            .bias = bias,
+        }, self.scale, self.window, self.attn_logits_soft_cap);
         const od = try layer.Dims.of(bld, out);
         if (od.len < 2) return Error.InvalidArgument;
         const flat = try layer.reshape(bld, out, &.{ od.buf[0], od.buf[1], .{ .size = h * d } });

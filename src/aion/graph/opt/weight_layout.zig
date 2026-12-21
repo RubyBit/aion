@@ -2,7 +2,7 @@
 //! Re-lay a q8 matmul weight into the order a decode matvec reads it in, as
 //! `[N, K]`, and read it through a transpose: `MatMul(a, transpose2d(laid))`,
 //! which lowering turns into a contraction against its rows
-//! (`program/matmul_rows.zig`). Only q8: that is the one dtype the CPU's NT
+//! (`program/matmul_folds.zig`). Only q8: that is the one dtype the CPU's NT
 //! lowering has a kernel for.
 //!
 //! Two changes, both pure byte permutations of the same blocks:
@@ -37,7 +37,7 @@ const derived = @import("../../storage/derived.zig");
 const types = @import("../../backend/types.zig");
 const rewriter_mod = @import("rewriter.zig");
 const target_mod = @import("../target.zig");
-const matmul_rows = @import("../program/matmul_rows.zig");
+const matmul_folds = @import("../program/matmul_folds.zig");
 const thread_pool = @import("../../runtime/thread_pool.zig");
 
 
@@ -67,7 +67,7 @@ pub const Rule = struct {
     mgr: *StorageManager,
     target: Target,
     /// Every transpose's source, so a matmul over `wᵀ` is seen to read `w`.
-    sources: *const matmul_rows.Sources,
+    sources: *const matmul_folds.Sources,
 
     pub fn run(self: Rule, rw: *Rewriter) Error!void {
         var workers: Workers = .{ .threads = self.mgr.bulk_threads };
@@ -127,7 +127,7 @@ fn lookupTable(g: *const Graph, node: Node) ?TensorId {
     return @intCast(table.external orelse return null);
 }
 
-fn candidate(g: *const Graph, mgr: *const StorageManager, target: Target, sources: *const matmul_rows.Sources, node: Node) ?Cand {
+fn candidate(g: *const Graph, mgr: *const StorageManager, target: Target, sources: *const matmul_folds.Sources, node: Node) ?Cand {
     if (node.op != .MatMul or node.inputs.len != 2) return null;
     // A matmul over `wᵀ` already contracts against `w`'s rows; it still wants
     // them interleaved, which is the other half of what this pass does.

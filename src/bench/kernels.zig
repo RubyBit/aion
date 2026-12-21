@@ -234,7 +234,7 @@ pub const KA = struct {
     pub const MC_SOFT_CAP = 30.0; // attn logit soft cap (tanh), same layers
     pub const RP_T = 512;
     pub const RP_H = 8;
-    pub const RP_D = 64; // rel-pos MHA
+    pub const RP_D = 64; // rel-pos attention
     // Chunked-limited config the Nemotron checkpoint was trained on
     // (att_context_size = [70, 13] => chunk = 14, left = 70, window = 84 of 512).
     pub const RP_CHUNK = 14;
@@ -299,13 +299,13 @@ pub fn kInfo(op: KOp) KInfo {
             .bytes = @as(f64, 2 * KA.MC_HKV * KA.MC_WIN * KA.MC_D) * 4.0,
         },
         .relpos => .{
-            .label = "relpos_mha",
+            .label = "relpos_attn",
             .out_elems = KA.RP_T * KA.RP_H * KA.RP_D,
             .flops = 6.0 * @as(f64, KA.RP_H) * @as(f64, KA.RP_T) * @as(f64, KA.RP_T) * @as(f64, KA.RP_D),
         },
         // Same shape with the chunked-limited window engaged. FLOPs count only the
         // keys inside each row's window, so this row's GF/s is comparable with
-        // `relpos_mha` above and its *time* shows what the window actually saves.
+        // `relpos_attn` above and its *time* shows what the window actually saves.
         .relpos_chunked => .{
             .label = "relpos_chunked",
             .out_elems = KA.RP_T * KA.RP_H * KA.RP_D,
@@ -433,7 +433,7 @@ pub fn buildK(alloc: std.mem.Allocator, mgr: *StorageManager, op: KOp, target: a
             const q = try inputF32(alloc, &g, mgr, &.{ KA.AT_B, KA.AT_T, KA.AT_H, KA.AT_D }, 21);
             const k = try inputF32(alloc, &g, mgr, &.{ KA.AT_B, KA.AT_T, KA.AT_H, KA.AT_D }, 22);
             const v = try inputF32(alloc, &g, mgr, &.{ KA.AT_B, KA.AT_T, KA.AT_H, KA.AT_D }, 23);
-            break :blk try g.addAttention(q, k, v, null, null, 0.125, .causal, 0.0);
+            break :blk try g.addAttention(q, k, v, .{}, 0.125, .causal, 0.0);
         },
         .mha_cached => blk: {
             // Decode: one query row (L_q = 1) against a long GQA cache. The 8
@@ -444,7 +444,7 @@ pub fn buildK(alloc: std.mem.Allocator, mgr: *StorageManager, op: KOp, target: a
             const vc = try inputF32(alloc, &g, mgr, &.{ 1, KA.MC_T, KA.MC_HKV, KA.MC_D }, 26);
             const pos = try inputI32(&g, mgr, &.{ 1, 1 }, &.{KA.MC_T - 1});
             const end = try inputI32(&g, mgr, &.{1}, &.{KA.MC_T});
-            break :blk try g.addAttention(q, kc, vc, pos, end, 0.125, .causal, 0.0);
+            break :blk try g.addAttention(q, kc, vc, .{ .query_positions = pos, .kv_lengths = end }, 0.125, .causal, 0.0);
         },
         .mha_window => blk: {
             // Gemma-4 local layer at decode: same cache as `mha_cached`, but with
@@ -454,27 +454,23 @@ pub fn buildK(alloc: std.mem.Allocator, mgr: *StorageManager, op: KOp, target: a
             const vc = try inputF32(alloc, &g, mgr, &.{ 1, KA.MC_T, KA.MC_HKV, KA.MC_D }, 26);
             const pos = try inputI32(&g, mgr, &.{ 1, 1 }, &.{KA.MC_T - 1});
             const end = try inputI32(&g, mgr, &.{1}, &.{KA.MC_T});
-            break :blk try g.addAttention(q, kc, vc, pos, end, 0.125, .sliding(KA.MC_WIN - 1, 0), KA.MC_SOFT_CAP);
+            break :blk try g.addAttention(q, kc, vc, .{ .query_positions = pos, .kv_lengths = end }, 0.125, .sliding(KA.MC_WIN - 1, 0), KA.MC_SOFT_CAP);
         },
-        .relpos => blk: {
+        .relpos, .relpos_chunked => blk: {
+            // Conformer self-attention as models build it: the position term one
+            // matmul against the `[H, D, P]` table, read by `Attention` as `rel`.
             const t = KA.RP_T;
             const q = try inputF32(alloc, &g, mgr, &.{ 1, t, KA.RP_H, KA.RP_D }, 27);
             const k = try inputF32(alloc, &g, mgr, &.{ 1, t, KA.RP_H, KA.RP_D }, 28);
             const v = try inputF32(alloc, &g, mgr, &.{ 1, t, KA.RP_H, KA.RP_D }, 29);
-            const pe = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, 2 * t - 1, KA.RP_D }, 30);
+            const pe = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, KA.RP_D, 2 * t - 1 }, 30);
             const u = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, KA.RP_D }, 31);
             const vb = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, KA.RP_D }, 32);
-            break :blk try g.addRelPosMHA(q, k, v, pe, u, vb, null, 0.125, .full, t - 1, 0);
-        },
-        .relpos_chunked => blk: {
-            const t = KA.RP_T;
-            const q = try inputF32(alloc, &g, mgr, &.{ 1, t, KA.RP_H, KA.RP_D }, 27);
-            const k = try inputF32(alloc, &g, mgr, &.{ 1, t, KA.RP_H, KA.RP_D }, 28);
-            const v = try inputF32(alloc, &g, mgr, &.{ 1, t, KA.RP_H, KA.RP_D }, 29);
-            const pe = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, 2 * t - 1, KA.RP_D }, 30);
-            const u = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, KA.RP_D }, 31);
-            const vb = try inputF32(alloc, &g, mgr, &.{ KA.RP_H, KA.RP_D }, 32);
-            break :blk try g.addRelPosMHA(q, k, v, pe, u, vb, null, 0.125, .chunked(KA.RP_CHUNK, KA.RP_LEFT), t - 1, 0);
+            const q_u = try g.addElemwiseBinary(.add, q, u);
+            const q_v = try g.addElemwiseBinary(.add, q, vb);
+            const rel = try g.addMatMul(try g.addViewPermute(q_v, &.{ 0, 2, 1, 3 }), pe, 1.0, 0.0);
+            const window: aion.graph.AttentionWindow = if (op == .relpos) .full else .chunked(KA.RP_CHUNK, KA.RP_LEFT);
+            break :blk try g.addAttention(q_u, k, v, .{ .rel = rel, .rel_zero_index = t - 1 }, 0.125, window, 0);
         },
         .conv1d => blk: {
             const x = try inputF32(alloc, &g, mgr, &.{ 1, KA.C1_L, KA.C1_C }, 33);

@@ -84,8 +84,8 @@ pub fn fits(dk: usize, dv: usize, t_cap: usize, limits: wgpu.Limits) bool {
 pub const Shape = struct { heads: usize, rows: usize, batch: usize, dv: usize, kv_f16: bool };
 
 /// Record an attention that `fits`, with the bindings and `Params` bytes the
-/// other attention kernels take: q, k, v, positions, lengths, out.
-pub fn record(ctx: Ctx, frame: *Frame, params: []const u8, bufs: [6]c.WGPUBuffer, sizes: [6]u64, shape: Shape) ExecuteProgramError!void {
+/// other attention kernels take: q, k, v, positions, lengths, out, rel, bias.
+pub fn record(ctx: Ctx, frame: *Frame, params: []const u8, bufs: [8]c.WGPUBuffer, sizes: [8]u64, shape: Shape) ExecuteProgramError!void {
     var b = bufs;
     var n = sizes;
     if (shape.kv_f16) {
@@ -131,7 +131,7 @@ const kernels = blk: {
         const dv = i * DV_STEP;
         k.* = .{
             .name = std.fmt.comptimePrint("attention_mx_{d}", .{dv}),
-            .wgsl = source(dv) ++ @embedFile("../kernels/window.wgsl"),
+            .wgsl = source(dv) ++ @embedFile("../kernels/attention_common.wgsl"),
         };
     }
     break :blk out;

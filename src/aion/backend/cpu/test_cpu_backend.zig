@@ -1621,7 +1621,7 @@ test "cpu backend: attention over a plain sequence equals the cached path with i
         try g.bindExternal(v_in, @intCast(v_tid));
 
         // No positions, no end_index.
-        const out = try g.addAttention(q_in, k_in, v_in, null, null, scale, window, 0.0);
+        const out = try g.addAttention(q_in, k_in, v_in, .{}, scale, window, 0.0);
         try g.setOutputs(&[_]graph_mod.ValueId{out});
 
         var prog = try program.compileGraph(allocator, &g, &sm, .cpu());
@@ -1643,7 +1643,23 @@ test "cpu backend: attention over a plain sequence equals the cached path with i
     }
 }
 
-fn relPosMHARefF32(
+/// Conformer self-attention, `((q + u)·k_j + (q + v)·pe[zero + j - i]) * scale`
+/// plus `mask`, as models build it: the position term one matmul against the
+/// table, given to `Attention` as its `rel` input. `pe` is `[H, P, D]` as the
+/// reference reads it, so it is turned to `[H, D, P]` here.
+fn relPosAttention(g: *graph_mod.Graph, q: graph_mod.ValueId, k: graph_mod.ValueId, v: graph_mod.ValueId, pe: graph_mod.ValueId, u: graph_mod.ValueId, vb: graph_mod.ValueId, mask: ?graph_mod.ValueId, scale: f32, window: graph_mod.AttentionWindow, zero: usize) !graph_mod.ValueId {
+    const q_u = try g.addElemwiseBinary(.add, q, u);
+    const q_v = try g.addElemwiseBinary(.add, q, vb);
+    const table = try g.addViewPermute(pe, &.{ 0, 2, 1 });
+    const rel = try g.addMatMul(try g.addViewPermute(q_v, &.{ 0, 2, 1, 3 }), table, 1.0, 0.0);
+    const bias: ?graph_mod.ValueId = if (mask) |m| blk: {
+        const ms = g.values.items[@intCast(m)].shape;
+        break :blk try g.addViewReshape(m, &.{ 1, 1, ms[0], ms[1] });
+    } else null;
+    return g.addAttention(q_u, k, v, .{ .rel = rel, .rel_zero_index = zero, .bias = bias }, scale, window, 0);
+}
+
+fn relPosAttentionRefF32(
     allocator: std.mem.Allocator,
     ref: []f32,
     q: []align(1) const f32,
@@ -1708,7 +1724,7 @@ fn relPosMHARefF32(
     }
 }
 
-test "cpu backend: rel-pos multi-head attention matches reference (f32)" {
+test "cpu backend: rel-pos attention matches reference (f32)" {
     const allocator: std.mem.Allocator = std.testing.allocator;
 
     const batch: usize = 2;
@@ -1783,7 +1799,7 @@ test "cpu backend: rel-pos multi-head attention matches reference (f32)" {
     try g.bindExternal(u_in, @intCast(u_tid));
     try g.bindExternal(vb_in, @intCast(vb_tid));
 
-    const y = try g.addRelPosMHA(q_in, k_in, v_in, pe_in, u_in, vb_in, null, scale, .full, t - 1, 0);
+    const y = try relPosAttention(&g, q_in, k_in, v_in, pe_in, u_in, vb_in, null, scale, .full, t - 1);
     try g.setOutputs(&[_]graph_mod.ValueId{y});
 
     var prog = try program.compileGraph(allocator, &g, &sm, .cpu());
@@ -1797,15 +1813,15 @@ test "cpu backend: rel-pos multi-head attention matches reference (f32)" {
 
     const ref: []f32 = try allocator.alloc(f32, qkv_len);
     defer allocator.free(ref);
-    relPosMHARefF32(allocator, ref, q_vals, k_vals, v_vals, pe_vals, u_vals, vb_vals, batch, heads, t, d, scale);
+    relPosAttentionRefF32(allocator, ref, q_vals, k_vals, v_vals, pe_vals, u_vals, vb_vals, batch, heads, t, d, scale);
 
     var max_abs: f32 = 0.0;
     for (out_vals, ref) |got, r0| {
         try std.testing.expect(std.math.isFinite(got));
         max_abs = @max(max_abs, @abs(got - r0));
     }
-    if (!(max_abs <= 6e-2)) {
-        std.debug.print("rel-pos mha mismatch max_abs={}\n", .{max_abs});
+    if (!(max_abs <= 1e-5)) {
+        std.debug.print("rel-pos attention mismatch max_abs={}\n", .{max_abs});
         return error.TestExpectedEqual;
     }
 }
@@ -1912,9 +1928,9 @@ test "cpu backend: chunked-limited window equals the equivalent additive mask" {
             try g.bindExternal(m_in, @intCast(m_tid));
 
             const y = if (use_mask)
-                try g.addRelPosMHA(q_in, k_in, v_in, pe_in, u_in, vb_in, m_in, sc, .full, t - 1, 0)
+                try relPosAttention(&g, q_in, k_in, v_in, pe_in, u_in, vb_in, m_in, sc, .full, t - 1)
             else
-                try g.addRelPosMHA(q_in, k_in, v_in, pe_in, u_in, vb_in, null, sc, .chunked(chunk, left), t - 1, 0);
+                try relPosAttention(&g, q_in, k_in, v_in, pe_in, u_in, vb_in, null, sc, .chunked(chunk, left), t - 1);
             try g.setOutputs(&[_]graph_mod.ValueId{y});
 
             var prog = try program.compileGraph(alloc, &g, &sm, .cpu());
@@ -5006,8 +5022,7 @@ test "cpu backend: cached grouped-query attention matches reference (f32)" {
         q_in,
         k_in,
         v_in,
-        pos_in,
-        end_in,
+        .{ .query_positions = pos_in, .kv_lengths = end_in },
         scale,
         window,
         softcap,
@@ -5145,8 +5160,7 @@ test "cpu backend: cached grouped-query attention supports q=f32, kv=f16 with f3
         q_in,
         k_in,
         v_in,
-        pos_in,
-        end_in,
+        .{ .query_positions = pos_in, .kv_lengths = end_in },
         scale,
         window,
         softcap,

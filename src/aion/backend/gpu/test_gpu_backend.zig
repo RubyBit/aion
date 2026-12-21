@@ -385,6 +385,52 @@ test "gpu backend: batch-one f32 matmul (matvec) matches CPU" {
     try expectGpuMatchesCpu(buildMatvecF32, 4100, 1e-4);
 }
 
+/// `permute(x, [0, 2, 1, 3]) @ w` for `x` `[1, t, 3, d]`: heads moved ahead of time,
+/// which the matmul reads in place through a row and a batch stride. `w` is
+/// `[3, d, 5]` per head, or `[d, 5]` shared.
+fn buildPermutedA(comptime t: usize, comptime d: usize, comptime per_head: bool) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const x = try makeInput(&g, mgr, &.{ 1, t, 3, d }, 92);
+            const w = try makeInput(&g, mgr, if (per_head) &.{ 3, d, 5 } else &.{ d, 5 }, 93);
+            return finishProg(alloc, &g, mgr, try g.addMatMul(try g.addViewPermute(x, &.{ 0, 2, 1, 3 }), w, 0.5, 0.0));
+        }
+    }.build;
+}
+
+// One row and many, rows a multiple of four floats apart and not, one weight per
+// head and one shared.
+test "gpu backend: matmul over a permuted A read in place matches CPU" {
+    try expectGpuMatchesCpu(buildPermutedA(1, 8, true), 3 * 1 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildPermutedA(37, 8, true), 3 * 37 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildPermutedA(37, 6, true), 3 * 37 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildPermutedA(37, 8, false), 3 * 37 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildPermutedA(1, 6, false), 3 * 1 * 5, 1e-4);
+}
+
+/// `[2, 3, M, K] @ B`, where B has batches for some of C's axes: shared across
+/// the leading one (`[3, K, N]`, `[1, 3, K, N]`), one per batch, or one for all.
+fn buildBatchShared(comptime b_shape: []const usize) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const a = try makeInput(&g, mgr, &.{ 2, 3, 7, 6 }, 94);
+            const b = try makeInput(&g, mgr, b_shape, 95);
+            return finishProg(alloc, &g, mgr, try g.addMatMul(a, b, 1.0, 0.0));
+        }
+    }.build;
+}
+
+test "gpu backend: matmul with a B shared across leading batch axes matches CPU" {
+    try expectGpuMatchesCpu(buildBatchShared(&.{ 3, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildBatchShared(&.{ 1, 3, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildBatchShared(&.{ 2, 3, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildBatchShared(&.{ 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
+}
+
 test "gpu backend: matmul shared rows scalar staging" {
     try checkMatmulSharedRows("mm_128x128x8_8x8_s", 8, 4, 16);
     try checkMatmulSharedRows("mm_128x128x8_8x8_s", 9, 20, 12);
@@ -1665,7 +1711,7 @@ fn buildAttentionSeq(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg 
     const q = try makeInput(&g, mgr, &.{ 2, 300, 4, 32 }, 50);
     const k = try makeInput(&g, mgr, &.{ 2, 300, 2, 32 }, 51);
     const v = try makeInput(&g, mgr, &.{ 2, 300, 2, 24 }, 52);
-    const out = try g.addAttention(q, k, v, null, null, 0.1767767, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{}, 0.1767767, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1680,7 +1726,7 @@ fn buildAttentionSeqNonCausal(alloc: std.mem.Allocator, mgr: *StorageManager) !B
     const q = try makeInput(&g, mgr, &.{ 1, 24, 3, 32 }, 53);
     const k = try makeInput(&g, mgr, &.{ 1, 24, 3, 32 }, 54);
     const v = try makeInput(&g, mgr, &.{ 1, 24, 3, 32 }, 55);
-    const out = try g.addAttention(q, k, v, null, null, 0.25, .full, 0.0);
+    const out = try g.addAttention(q, k, v, .{}, 0.25, .full, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1698,7 +1744,7 @@ fn buildMHACached(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     const v = try makeInput(&g, mgr, &.{ 2, 600, 2, 32 }, 62);
     const pos = try makeInputI32(&g, mgr, &.{ 2, 3 }, &.{ 517, 518, 519, 97, 98, 99 });
     const end = try makeInputI32(&g, mgr, &.{2}, &.{ 520, 100 });
-    const out = try g.addAttention(q, k, v, pos, end, 0.1767767, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.1767767, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1732,7 +1778,7 @@ fn buildMHACachedF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg 
     const v = try makeInputF16(&g, mgr, &.{ 1, 64, 1, 16 }, 65);
     const pos = try makeInputI32(&g, mgr, &.{ 1, 2 }, &.{ 48, 49 });
     const end = try makeInputI32(&g, mgr, &.{1}, &.{50});
-    const out = try g.addAttention(q, k, v, pos, end, 0.25, .sliding(19, 0), 30.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.25, .sliding(19, 0), 30.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1746,7 +1792,7 @@ fn buildMHACachedSplitK(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltPr
     const v = try makeInput(&g, mgr, &.{ 1, 2048, 2, 32 }, 68);
     const pos = try makeInputI32(&g, mgr, &.{ 1, 2 }, &.{ 1990, 1991 });
     const end = try makeInputI32(&g, mgr, &.{1}, &.{1992});
-    const out = try g.addAttention(q, k, v, pos, end, 0.1767767, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.1767767, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1774,7 +1820,7 @@ fn buildPrefillSliding(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltPro
     for (&positions, 0..) |*x, i| x.* = @intCast(20 + i);
     const pos = try makeInputI32(&g, mgr, &.{ 1, 37 }, &positions);
     const end = try makeInputI32(&g, mgr, &.{1}, &.{57});
-    const out = try g.addAttention(q, k, v, pos, end, 0.0625, .sliding(31, 0), 30.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.0625, .sliding(31, 0), 30.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1790,7 +1836,7 @@ fn buildPrefillWide(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     const q = try makeInput(&g, mgr, &.{ 1, 24, 6, 512 }, 83);
     const k = try makeInputF16(&g, mgr, &.{ 1, 24, 2, 512 }, 84);
     const v = try makeInputF16(&g, mgr, &.{ 1, 24, 2, 512 }, 85);
-    const out = try g.addAttention(q, k, v, null, null, 0.044194, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{}, 0.044194, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1807,7 +1853,7 @@ fn buildPrefillMovingMax(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltP
     const q = try makeInput(&g, mgr, &.{ 2, 104, 8, 64 }, 86);
     const k = try makeInput(&g, mgr, &.{ 2, 104, 2, 64 }, 87);
     const v = try makeInput(&g, mgr, &.{ 2, 104, 2, 64 }, 88);
-    const out = try g.addAttention(q, k, v, null, null, 1.0, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{}, 1.0, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -1825,7 +1871,7 @@ fn buildPrefillWideTiles(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltP
     const q = try makeInput(&g, mgr, &.{ 1, 32, 6, 512 }, 83);
     const k = try makeInputF16(&g, mgr, &.{ 1, 32, 2, 512 }, 84);
     const v = try makeInputF16(&g, mgr, &.{ 1, 32, 2, 512 }, 85);
-    const out = try g.addAttention(q, k, v, null, null, 0.044194, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{}, 0.044194, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 fn buildPrefillMovingMaxF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
@@ -1834,7 +1880,7 @@ fn buildPrefillMovingMaxF16(alloc: std.mem.Allocator, mgr: *StorageManager) !Bui
     const q = try makeInput(&g, mgr, &.{ 2, 112, 8, 64 }, 86);
     const k = try makeInputF16(&g, mgr, &.{ 2, 112, 2, 64 }, 87);
     const v = try makeInputF16(&g, mgr, &.{ 2, 112, 2, 64 }, 88);
-    const out = try g.addAttention(q, k, v, null, null, 1.0, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{}, 1.0, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -2264,43 +2310,36 @@ test "gpu backend: stft (asr-scale, hop not dividing n_fft) matches CPU" {
     try expectGpuMatchesCpu(buildSTFTAudio, 1 * 101 * 514, 2e-3);
 }
 
-fn buildRelPosMHA(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+/// Conformer self-attention, `((q + u)·k_j + (q + v)·pe[zero + j - i]) * scale`
+/// plus `mask`, as models build it: the position term one matmul against the
+/// `[H, D, P]` table, given to `Attention` as its `rel` input.
+fn relPosAttention(g: *Graph, q: aion.graph.ValueId, k: aion.graph.ValueId, v: aion.graph.ValueId, pe: aion.graph.ValueId, u: aion.graph.ValueId, vb: aion.graph.ValueId, mask: ?aion.graph.ValueId, scale: f32, window: aion.graph.AttentionWindow, zero: usize, cap: f32) !aion.graph.ValueId {
+    const q_u = try g.addElemwiseBinary(.add, q, u);
+    const q_v = try g.addElemwiseBinary(.add, q, vb);
+    const rel = try g.addMatMul(try g.addViewPermute(q_v, &.{ 0, 2, 1, 3 }), pe, 1.0, 0.0);
+    const bias: ?aion.graph.ValueId = if (mask) |m| blk: {
+        const ms = g.values.items[@intCast(m)].shape;
+        break :blk try g.addViewReshape(m, &.{ 1, 1, ms[0], ms[1] });
+    } else null;
+    return g.addAttention(q_u, k, v, .{ .rel = rel, .rel_zero_index = zero, .bias = bias }, scale, window, cap);
+}
+
+fn buildRelPosMasked(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
-    // [B, T, H, D].
-    // B=2, T=10, H=2, D=16; pos_emb [H, 2T-1, D]; additive mask [T, T].
+    // [B, T, H, D] = [2, 10, 2, 16]; pe [H, D, 2T - 1]; an additive [T, T] mask.
     const q = try makeInput(&g, mgr, &.{ 2, 10, 2, 16 }, 103);
     const k = try makeInput(&g, mgr, &.{ 2, 10, 2, 16 }, 104);
     const v = try makeInput(&g, mgr, &.{ 2, 10, 2, 16 }, 105);
-    const pe = try makeInput(&g, mgr, &.{ 2, 19, 16 }, 106);
+    const pe = try makeInput(&g, mgr, &.{ 2, 16, 19 }, 106);
     const u = try makeInput(&g, mgr, &.{ 2, 16 }, 107);
     const vb = try makeInput(&g, mgr, &.{ 2, 16 }, 108);
     const mask = try makeInput(&g, mgr, &.{ 10, 10 }, 109);
-    const out = try g.addRelPosMHA(q, k, v, pe, u, vb, mask, 0.25, .full, 9, 0);
-    return finishProg(alloc, &g, mgr, out);
+    return finishProg(alloc, &g, mgr, try relPosAttention(&g, q, k, v, pe, u, vb, mask, 0.25, .full, 9, 0));
 }
 
-test "gpu backend: rel-pos mha (masked) matches CPU" {
-    try expectGpuMatchesCpu(buildRelPosMHA, 2 * 10 * 2 * 16, 2e-3);
-}
-
-/// Same shape, chunked-limited window instead of a mask, and a left context that is
-/// deliberately not a multiple of the chunk so the boundary arithmetic is exercised.
-fn buildRelPosMHAChunked(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    var g = Graph.init(alloc);
-    defer g.deinit();
-    const q = try makeInput(&g, mgr, &.{ 2, 10, 2, 16 }, 103);
-    const k = try makeInput(&g, mgr, &.{ 2, 10, 2, 16 }, 104);
-    const v = try makeInput(&g, mgr, &.{ 2, 10, 2, 16 }, 105);
-    const pe = try makeInput(&g, mgr, &.{ 2, 19, 16 }, 106);
-    const u = try makeInput(&g, mgr, &.{ 2, 16 }, 107);
-    const vb = try makeInput(&g, mgr, &.{ 2, 16 }, 108);
-    const out = try g.addRelPosMHA(q, k, v, pe, u, vb, null, 0.25, .chunked(4, 3), 9, 0);
-    return finishProg(alloc, &g, mgr, out);
-}
-
-test "gpu backend: rel-pos mha (chunked-limited window) matches CPU" {
-    try expectGpuMatchesCpu(buildRelPosMHAChunked, 2 * 10 * 2 * 16, 2e-3);
+test "gpu backend: rel-pos attention (masked) matches CPU" {
+    try expectGpuMatchesCpu(buildRelPosMasked, 2 * 10 * 2 * 16, 2e-3);
 }
 
 /// One window vocabulary, two kernels: sweep every shape through both so the GPU's
@@ -2325,7 +2364,7 @@ fn windowedAttention(comptime w: aion.graph.AttentionWindow) fn (std.mem.Allocat
             const q = try makeInput(&g, mgr, &.{ 1, 40, 4, 32 }, 70);
             const k = try makeInput(&g, mgr, &.{ 1, 40, 2, 32 }, 71);
             const v = try makeInput(&g, mgr, &.{ 1, 40, 2, 24 }, 72);
-            const out = try g.addAttention(q, k, v, null, null, 0.1767767, w, 0.0);
+            const out = try g.addAttention(q, k, v, .{}, 0.1767767, w, 0.0);
             return finishProg(alloc, &g, mgr, out);
         }
     }.build;
@@ -2337,6 +2376,8 @@ test "gpu backend: every attention window shape matches CPU" {
     }
 }
 
+// A table of 13 offsets narrower than most windows, so its edges add nothing, and
+// Gemma's soft cap.
 fn windowedRelPos(comptime w: aion.graph.AttentionWindow) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
     return struct {
         fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
@@ -2345,11 +2386,10 @@ fn windowedRelPos(comptime w: aion.graph.AttentionWindow) fn (std.mem.Allocator,
             const q = try makeInput(&g, mgr, &.{ 2, 20, 2, 16 }, 113);
             const k = try makeInput(&g, mgr, &.{ 2, 20, 2, 16 }, 114);
             const v = try makeInput(&g, mgr, &.{ 2, 20, 2, 16 }, 115);
-            const pe = try makeInput(&g, mgr, &.{ 2, 13, 16 }, 116);
+            const pe = try makeInput(&g, mgr, &.{ 2, 16, 13 }, 116);
             const u = try makeInput(&g, mgr, &.{ 2, 16 }, 117);
             const vb = try makeInput(&g, mgr, &.{ 2, 16 }, 118);
-            const out = try g.addRelPosMHA(q, k, v, pe, u, vb, null, 0.25, w, 12, 50.0);
-            return finishProg(alloc, &g, mgr, out);
+            return finishProg(alloc, &g, mgr, try relPosAttention(&g, q, k, v, pe, u, vb, null, 0.25, w, 6, 50.0));
         }
     }.build;
 }
@@ -2358,6 +2398,40 @@ test "gpu backend: every rel-pos window shape matches CPU" {
     inline for (window_cases) |w| {
         try expectGpuMatchesCpu(windowedRelPos(w), 2 * 20 * 2 * 16, 2e-3);
     }
+}
+
+/// `tq` queries over the last of `t` keys, with `rel` and a `bias` that is per batch
+/// and head or broadcast, through whichever kernel the shape selects: row (few
+/// queries), split-K (few queries over many keys), block (f32, d 16), and the f32
+/// and f16 matrix tiles (d 64, f16 caches for the latter).
+fn relAndBias(comptime tq: usize, comptime t: usize, comptime d: usize, comptime kv_f16: bool, comptime full_bias: bool) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const q = try makeInput(&g, mgr, &.{ 2, tq, 4, d }, 130);
+            var k = try makeInput(&g, mgr, &.{ 2, t, 2, d }, 131);
+            var v = try makeInput(&g, mgr, &.{ 2, t, 2, d }, 132);
+            if (kv_f16) {
+                k = try g.addCast(k, .f16);
+                v = try g.addCast(v, .f16);
+            }
+            const rel = try makeInput(&g, mgr, &.{ 2, 4, tq, 9 }, 133);
+            const bias = try makeInput(&g, mgr, if (full_bias) &.{ 2, 4, tq, t } else &.{ 1, 1, tq, t }, 134);
+            // Long enough to split only when the window spans the keys.
+            const window: aion.graph.AttentionWindow = if (t > 256) .causal else .sliding(11, 2);
+            const out = try g.addAttention(q, k, v, .{ .rel = rel, .rel_zero_index = 6, .bias = bias }, 0.2, window, 30.0);
+            return finishProg(alloc, &g, mgr, out);
+        }
+    }.build;
+}
+
+test "gpu backend: attention rel and bias terms match CPU on every kernel" {
+    try expectGpuMatchesCpu(relAndBias(2, 40, 16, false, true), 2 * 2 * 4 * 16, 2e-4);
+    try expectGpuMatchesCpu(relAndBias(1, 640, 16, false, false), 2 * 1 * 4 * 16, 2e-4);
+    try expectGpuMatchesCpu(relAndBias(20, 40, 16, false, true), 2 * 20 * 4 * 16, 2e-4);
+    try expectGpuMatchesCpu(relAndBias(16, 48, 64, false, false), 2 * 16 * 4 * 64, 2e-3);
+    try expectGpuMatchesCpu(relAndBias(16, 48, 64, true, true), 2 * 16 * 4 * 64, 2e-2);
 }
 
 // ---- concat / views -------------------------------------------------------------
@@ -3399,7 +3473,7 @@ fn buildMHAQueryF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     const v = try makeInputF16(&g, mgr, &.{ 1, 64, 1, 16 }, 255);
     const pos = try makeInputI32(&g, mgr, &.{ 1, 2 }, &.{ 48, 49 });
     const end = try makeInputI32(&g, mgr, &.{1}, &.{50});
-    const out = try g.addAttention(q, k, v, pos, end, 0.25, .sliding(19, 0), 30.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.25, .sliding(19, 0), 30.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -3416,7 +3490,7 @@ fn buildMHAQueryF16CacheF32(alloc: std.mem.Allocator, mgr: *StorageManager) !Bui
     const v = try makeInput(&g, mgr, &.{ 1, 64, 1, 16 }, 258);
     const pos = try makeInputI32(&g, mgr, &.{ 1, 2 }, &.{ 48, 49 });
     const end = try makeInputI32(&g, mgr, &.{1}, &.{50});
-    const out = try g.addAttention(q, k, v, pos, end, 0.25, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.25, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 
@@ -3433,7 +3507,7 @@ fn buildMHAQueryF16SplitK(alloc: std.mem.Allocator, mgr: *StorageManager) !Built
     const v = try makeInput(&g, mgr, &.{ 1, 2048, 2, 32 }, 261);
     const pos = try makeInputI32(&g, mgr, &.{ 1, 2 }, &.{ 1990, 1991 });
     const end = try makeInputI32(&g, mgr, &.{1}, &.{1992});
-    const out = try g.addAttention(q, k, v, pos, end, 0.1767767, .causal, 0.0);
+    const out = try g.addAttention(q, k, v, .{ .query_positions = pos, .kv_lengths = end }, 0.1767767, .causal, 0.0);
     return finishProg(alloc, &g, mgr, out);
 }
 

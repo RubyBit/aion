@@ -602,7 +602,7 @@ pub fn gemma4Attention(
         // repeat after the first and turn this into a cache benchmark.
         const k = try ctx.cache(t_len, head_dim, kind == .local);
         const v = try ctx.cache(t_len, head_dim, kind == .local);
-        cur = try g.addAttention(cur, k, v, positions, kv_len, 1.0, win, 0.0);
+        cur = try g.addAttention(cur, k, v, .{ .query_positions = positions, .kv_lengths = kv_len }, 1.0, win, 0.0);
     }
     try g.setOutputs(&.{cur});
 

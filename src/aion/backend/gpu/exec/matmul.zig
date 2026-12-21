@@ -71,6 +71,11 @@ pub const MatMulParams = extern struct {
     /// its columns of one C.
     c_off: u32 = 0,
     _a3: u32 = 0,
+    /// Batches A and B have: batch `z` of C reads batch `z % period` of each.
+    a_period: u32 = 1,
+    b_period: u32 = 1,
+    _p0: u32 = 0,
+    _p1: u32 = 0,
 };
 
 /// A config is eligible only when it fits this device's limits, the device has
@@ -85,8 +90,9 @@ pub fn eligibleConfig(cfg: MatmulConfig, limits: wgpu.Limits, a_row_bytes: isize
     return @rem(a_row_bytes, 16) == 0 and @rem(b_row_bytes, 16) == 0;
 }
 
-/// One GEMM over whole tensors: `batch` independent `[m, k] @ [k, n]` products,
-/// batch `z` of A/B starting `z * a_batch` / `z * b_batch` elements in (0 broadcasts).
+/// One GEMM over whole tensors: `batch` independent `[m, k] @ [k, n]` products.
+/// Batch `z` of C reads batch `z % a_period` of A, starting that many `a_batch`
+/// elements in, and likewise of B; A's rows are `a_row` apart.
 const Gemm = struct {
     m: usize,
     n: usize,
@@ -94,43 +100,51 @@ const Gemm = struct {
     batch: usize,
     a_batch: usize,
     b_batch: usize,
+    a_row: usize,
+    a_period: usize = 1,
+    b_period: usize = 1,
 };
 
-/// The GEMM a `C[.., M, N] = A[.., M, K] @ B[.., K, N]` step is. Leading dims of A
-/// and B each either match C's or are all 1 (broadcast); B's are right-aligned. A
-/// broadcast B folds A's batches into M, so the common activations-times-weight
-/// case is one plain 2-D GEMM.
-fn gemmShape(c_meta: TensorMeta, a_meta: TensorMeta, b_meta: TensorMeta) ExecuteProgramError!Gemm {
+/// How many batches an operand has against C's batch dims `cd`, when C's batch
+/// `z` reads its batch `z % period`: its batch dims, right-aligned (an axis it
+/// lacks counts as 1), must be C's innermost ones after a run of 1s, so it is
+/// shared across C's leading axes. Null when it broadcasts over an inner axis.
+fn batchPeriod(od: []const usize, cd: []const usize) ?usize {
+    if (od.len > cd.len) return null;
+    const off = cd.len - od.len;
+    var period: usize = 1;
+    var axis = cd.len;
+    while (axis > off and od[axis - 1 - off] == cd[axis - 1]) : (axis -= 1) period *= cd[axis - 1];
+    for (od[0 .. axis - off]) |d| if (d != 1) return null;
+    return period;
+}
+
+/// The GEMM a `C[.., M, N] = A[.., M, K] @ B[.., K, N]` step is. B's batch dims are
+/// right-aligned, and each operand either has C's batch dims or shares its batches
+/// across C's leading axes (`batchPeriod`). A B shared by every batch folds A's
+/// batches into M, so the common activations-times-weight case is one plain 2-D
+/// GEMM. A strided A (`a_strides`) has C's batch.
+fn gemmShape(c_meta: TensorMeta, a_meta: TensorMeta, b_meta: TensorMeta, a_strides: ?StepMatMul.AStrides) ExecuteProgramError!Gemm {
     const r: usize = c_meta.rank;
     const br: usize = b_meta.rank;
     if (r < 2 or a_meta.rank != r or br < 2 or br > r) return error.Unsupported;
     const m = c_meta.shape[r - 2];
     const n = c_meta.shape[r - 1];
     const k = a_meta.shape[r - 1];
-    if (a_meta.shape[r - 2] != m or b_meta.shape[br - 2] != k or b_meta.shape[br - 1] != n) return error.Unsupported;
+    if (b_meta.shape[br - 2] != k or b_meta.shape[br - 1] != n) return error.Unsupported;
+    if (a_strides == null and a_meta.shape[r - 2] != m) return error.Unsupported;
 
+    const c_batch = c_meta.shape[0 .. r - 2];
     var batch: usize = 1;
-    for (c_meta.shape[0 .. r - 2]) |d| batch *= d;
-    const a_full = std.mem.eql(usize, a_meta.shape[0 .. r - 2], c_meta.shape[0 .. r - 2]);
-    const a_ones = for (a_meta.shape[0 .. r - 2]) |d| {
-        if (d != 1) break false;
-    } else true;
-    const b_lead = b_meta.shape[0 .. br - 2];
-    const b_full = b_lead.len == r - 2 and std.mem.eql(usize, b_lead, c_meta.shape[0 .. r - 2]);
-    const b_ones = for (b_lead) |d| {
-        if (d != 1) break false;
-    } else true;
-    if (!(a_full or a_ones) or !(b_full or b_ones)) return error.Unsupported;
+    for (c_batch) |d| batch *= d;
+    const a_period: usize = if (a_strides != null) batch else batchPeriod(a_meta.shape[0 .. r - 2], c_batch) orelse return error.Unsupported;
+    const b_period: usize = batchPeriod(b_meta.shape[0 .. br - 2], c_batch) orelse return error.Unsupported;
+    const a_row: usize = if (a_strides) |st| st.row else k;
+    const a_batch: usize = if (a_strides) |st| st.batch else m * k;
 
-    if (batch == 1 or (b_ones and a_full)) return .{ .m = batch * m, .n = n, .k = k, .batch = 1, .a_batch = 0, .b_batch = 0 };
-    return .{
-        .m = m,
-        .n = n,
-        .k = k,
-        .batch = batch,
-        .a_batch = if (a_ones) 0 else m * k,
-        .b_batch = if (b_ones) 0 else k * n,
-    };
+    // A's batches fold into M when its rows run on evenly from one batch to the next.
+    if (batch == 1 or (b_period == 1 and a_period == batch and a_batch == m * a_row)) return .{ .m = batch * m, .n = n, .k = k, .batch = 1, .a_batch = 0, .b_batch = 0, .a_row = a_row };
+    return .{ .m = m, .n = n, .k = k, .batch = batch, .a_batch = a_batch, .b_batch = k * n, .a_row = a_row, .a_period = a_period, .b_period = b_period };
 }
 
 fn fits(cfg: MatmulConfig, g: Gemm) bool {
@@ -228,7 +242,7 @@ pub const Matmul = struct {
         // Every operand is one device buffer; a tensor past the binding limit is
         // chunked, which this kernel does not address.
         inline for (.{ c_meta, a_meta, b_meta }) |m| if (m.chunks != 1) return error.Unsupported;
-        const g = try gemmShape(c_meta, a_meta, b_meta);
+        const g = try gemmShape(c_meta, a_meta, b_meta, s.a_strides);
         if (g.m == 0 or g.n == 0) return;
         if (b_meta.dtype == .q8_0) return self.execQuantB(ctx, frame, s, g);
         if (b_meta.dtype != .f32) return error.Unsupported;
@@ -328,7 +342,7 @@ pub const Matmul = struct {
         const built = try ctx.pipes.get(gen.desc, gen.entry);
         const gy = context.ceilDiv(m_dim, gen.cfg.bm);
         if (gy > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
-        const params: MatMulParams = .{ .m = m_dim, .n = n_dim, .k = k_dim, .a_row = k_dim, .b_row = n_dim, .c_row = n_dim, .alpha = s.alpha, .beta = s.beta };
+        const params: MatMulParams = .{ .m = m_dim, .n = n_dim, .k = k_dim, .a_row = try castU32(g.a_row), .b_row = n_dim, .c_row = n_dim, .alpha = s.alpha, .beta = s.beta };
         const bufs = [_]c.WGPUBuffer{ ctx.devmem.bufferFor(da.handle).?, scratch, ctx.devmem.bufferFor(dc.handle).? };
         const sizes = [_]u64{ da.len, scratch_bytes, dc.len };
         try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ context.ceilDiv(n_dim, gen.cfg.bn), gy, 1 });
@@ -359,7 +373,7 @@ pub const Matmul = struct {
         if (s.beta != 0.0) return 0;
 
         // Row strides (bytes) drive vec4 eligibility.
-        const row_bytes: [2]isize = .{ @intCast(g.k * @sizeOf(f32)), @intCast(g.n * @sizeOf(f32)) };
+        const row_bytes: [2]isize = .{ @intCast(g.a_row * @sizeOf(f32)), @intCast(g.n * @sizeOf(f32)) };
         if (try forcedConfigIndex(self.generated, ctx.gpu.limits, row_bytes, g)) |idx| return idx;
 
         const Cand = struct {
@@ -440,12 +454,14 @@ fn recordGemm(ctx: Ctx, frame: *Frame, s: StepMatMul, gen: Generated, built: pip
         .n = try castU32(g.n),
         .k = try castU32(g.k),
         .a_batch = try castU32(g.a_batch),
-        .a_row = try castU32(g.k),
+        .a_row = try castU32(g.a_row),
         .b_row = try castU32(g.n),
         .c_row = try castU32(g.n),
         .b_batch = try castU32(g.b_batch),
         .alpha = s.alpha,
         .beta = s.beta,
+        .a_period = try castU32(g.a_period),
+        .b_period = try castU32(g.b_period),
     };
     const gx = context.ceilDiv(params.n, gen.cfg.bn);
     const gy = context.ceilDiv(params.m, gen.cfg.bm);
@@ -487,7 +503,7 @@ pub const Bound = struct {
 /// The fastest of `generated` for `op`'s shape, timed on the device the first
 /// time the shape is seen.
 fn chooseBoundConfig(ctx: Ctx, frame: *Frame, op: Bound, generated: []const Generated) ExecuteProgramError!usize {
-    const g: Gemm = .{ .m = op.m, .n = op.n, .k = op.k, .batch = 1, .a_batch = 0, .b_batch = 0 };
+    const g: Gemm = .{ .m = op.m, .n = op.n, .k = op.k, .batch = 1, .a_batch = 0, .b_batch = 0, .a_row = op.k };
     const Cand = struct {
         ctx: Ctx,
         op: Bound,

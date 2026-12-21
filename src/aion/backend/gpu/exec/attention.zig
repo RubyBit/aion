@@ -2,18 +2,18 @@
 //
 //! Attention execution for the GPU backend.
 //!
-//! Two steps route here:
-//!   - `Attention` -> `execAttention` (kernels/attention.wgsl):
-//!     GQA over single-buffer k/v (f32 or f16 — bound as u32 words, no
-//!     shader-f16 extension needed). Optional query positions and K/V lengths
-//!     are read ON DEVICE, with identity/rolling time mapping done in-kernel;
-//!     only cache GROWTH needs the host, where K/V lengths are read at record time
-//!     to pre-touch `mapSequenceStep` (same protocol as the CPU executor and the
-//!     GPU KV-append) before metadata is re-fetched. Defaults are position == row
-//!     and all T keys live, with no host round-trip. An f32 prefill takes
-//!     kernels/attention_block.wgsl: the same math, with a block of query rows per
-//!     workgroup sharing each K/V row.
-//!   - `RelPosMHA` -> `execRelPosMHA` (kernels/relpos_mha.wgsl).
+//! `Attention` -> `execAttention` (kernels/attention.wgsl): GQA over
+//! single-buffer k/v (f32 or f16, bound as u32 words, so no shader-f16 extension
+//! is needed). Optional query positions and K/V lengths are read ON DEVICE, with
+//! identity/rolling time mapping done in-kernel; only cache GROWTH needs the
+//! host, where K/V lengths are read at record time to pre-touch
+//! `mapSequenceStep` (same protocol as the CPU executor and the GPU KV-append)
+//! before metadata is re-fetched. Defaults are the last L_q of the T keys and all
+//! T keys live, with no host round-trip. The optional `rel` and `bias` score terms
+//! are read in-kernel too (`score` in kernels/attention_common.wgsl). An f32
+//! prefill takes kernels/attention_block.wgsl, or a matrix-tile kernel where the
+//! device has them: the same math, with a block of query rows per workgroup
+//! sharing each K/V row.
 //!
 //! v1 scope: f32 q/out; dk <= 512 (the kernels stage the q row in shared memory)
 //! and dv <= 1024 (per-thread accumulator registers). Wider heads fall back with
@@ -39,11 +39,10 @@ const KernelDesc = pipelines.KernelDesc;
 
 /// Both attention kernels share the window helper; appended, since WGSL wants its
 /// `enable` directives first and does not need forward declarations.
-const window_wgsl = @embedFile("../kernels/window.wgsl");
-const attn_kernel: KernelDesc = .{ .name = "attention", .wgsl = @embedFile("../kernels/attention.wgsl") ++ window_wgsl };
-const block_kernel: KernelDesc = .{ .name = "attention_block", .wgsl = @embedFile("../kernels/attention_block.wgsl") ++ window_wgsl };
+const common_wgsl = @embedFile("../kernels/attention_common.wgsl");
+const attn_kernel: KernelDesc = .{ .name = "attention", .wgsl = @embedFile("../kernels/attention.wgsl") ++ common_wgsl };
+const block_kernel: KernelDesc = .{ .name = "attention_block", .wgsl = @embedFile("../kernels/attention_block.wgsl") ++ common_wgsl };
 const merge_kernel: KernelDesc = .{ .name = "attention_merge", .wgsl = @embedFile("../kernels/attention_merge.wgsl") };
-const relpos_kernel: KernelDesc = .{ .name = "relpos_mha", .wgsl = @embedFile("../kernels/relpos_mha.wgsl") ++ window_wgsl };
 
 /// Kernel limits — must match MAX_DK / ACC * WG in the WGSL.
 const MAX_DK: u32 = 512;
@@ -55,22 +54,13 @@ const MAX_DV: u32 = 1024;
 // How many workgroups fill the device is timed on it (`BLOCK_TARGETS`,
 // `chooseSplit`). The rest are HEURISTICS, measured on an RTX 4080 Laptop (Vulkan)
 // 2026-07-30: static parameters feeding a shape-adaptive rule (`planSplit`).
-// Re-tune with `gpu-bench --suite kernels --op attn_seq|attn_cached|attn_window|
-// relpos_mha|relpos_chunked`, and mind the clock-ramp trap that `bench_gpu.warmUp`
-// exists for.
+// Re-tune with `gpu-bench --suite kernels --op attn_seq|attn_cached|attn_window`,
+// and mind the clock-ramp trap that `bench_gpu.warmUp` exists for.
 // ---------------------------------------------------------------------------
 
 /// Query rows per attention workgroup: attention.wgsl holds a block's rows as the
 /// lanes of a vec4.
 const MAX_ROWS: usize = 4;
-/// Query rows per RelPosMHA workgroup; must match `RMAX` in relpos_mha.wgsl.
-const MAX_RELPOS_ROWS: usize = 4;
-
-/// Floats in relpos_mha.wgsl's workgroup q-staging arrays (`qu_s`/`qv_s`). A row
-/// block must satisfy `rows * d <= this`, and the value is what keeps the kernel
-/// inside the 16 KiB workgroup-storage floor. WGSL array sizes must be literals, so
-/// this is a hand-kept mirror: change it here and in the kernel together.
-const Q_STAGE_FLOATS: usize = 1024;
 /// Block-grid sizes a decode can aim for, below which split-K pays off: enough
 /// workgroups to fill the device, which WebGPU does not describe, so the one used
 /// is timed on it per shape (`chooseSplit`). The first is the default.
@@ -222,126 +212,16 @@ const CachedParams = extern struct {
     has_lengths: u32,
     rl: u32,
     rh: u32,
+    has_rel: u32 = 0,
+    has_bias: u32 = 0,
+    rel_p: u32 = 0,
+    rel_zero: u32 = 0,
+    bias_b: u32 = 0,
+    bias_h: u32 = 0,
 };
 
 /// Field order matches `struct Params` in attention_merge.wgsl.
 const MergeParams = extern struct { rows: u32, segs: u32, dv: u32, stride: u32 };
-
-/// Field order matches `struct Params` in relpos_mha.wgsl.
-const RelPosParams = extern struct {
-    t_q: u32,
-    t_kv: u32,
-    d: u32,
-    p_len: u32,
-    heads: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-    has_mask: u32,
-    win_left: u32,
-    win_right: u32,
-    win_chunk: u32,
-    relative_zero_index: u32,
-    rl: u32,
-    scale: f32,
-    attn_logits_soft_cap: f32,
-};
-
-/// Conformer relative-positional MHA over `[B, T, H, D]` q/k/v/out: one dispatch,
-/// a workgroup per (row block, head, batch).
-pub fn execRelPosMHA(ctx: Ctx, frame: *Frame, s: executable.StepRelPosMHA) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const out_meta = hs.meta(s.out) catch return error.ExecutionFailed;
-    const q_meta = hs.meta(s.q) catch return error.ExecutionFailed;
-    const k_meta = hs.meta(s.k) catch return error.ExecutionFailed;
-    const pe_meta = hs.meta(s.pos_emb) catch return error.ExecutionFailed;
-    const bu_meta = hs.meta(s.pos_bias_u) catch return error.ExecutionFailed;
-    const bv_meta = hs.meta(s.pos_bias_v) catch return error.ExecutionFailed;
-
-    if (out_meta.rank != 4 or q_meta.rank != 4 or pe_meta.rank != 3) return error.Unsupported;
-    if (out_meta.dtype != .f32 or q_meta.dtype != .f32 or pe_meta.dtype != .f32) return error.Unsupported;
-
-    const batch = q_meta.shape[0];
-    const t_q = q_meta.shape[1];
-    const heads = q_meta.shape[2];
-    const d = q_meta.shape[3];
-    const t_kv = k_meta.shape[1];
-    const p_len = pe_meta.shape[1];
-    if (p_len == 0 or s.relative_zero_index >= p_len or t_q > t_kv or t_q == 0) return error.Unsupported;
-    // RelPosMHA has ONE head dim for q/k/v, so the attention kernel's separate
-    // dk/dv ceilings don't apply: the binding limits are the q staging arrays
-    // (`rl * d <= RELPOS_Q_STAGE`, checked once `rl` is chosen) and the per-thread
-    // accumulator array (`d <= ACC * WG`).
-    if (d > MAX_DV) return error.Unsupported;
-    if (heads > context.MAX_GROUPS_PER_DIM or batch > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
-    inline for (.{ out_meta, q_meta, k_meta, pe_meta, bu_meta, bv_meta }) |m| if (m.chunks != 1) return error.Unsupported;
-    if ((hs.meta(s.v) catch return error.ExecutionFailed).chunks != 1) return error.Unsupported;
-
-    const built = try ctx.pipes.get(relpos_kernel, "relpos_mha_row");
-
-    // Mask: bound once (dummy = q when absent).
-    var dmask: ?device_store.Chunk = null;
-    defer if (dmask) |mt| hs.releaseConst(mt.token);
-    if (s.mask) |mid| {
-        const m_meta = hs.meta(mid) catch return error.ExecutionFailed;
-        if (m_meta.rank != 2 or m_meta.dtype != .f32) return error.Unsupported;
-        if (m_meta.chunks != 1) return error.Unsupported;
-        dmask = ctx.store.acquireConst(mid) catch return error.ExecutionFailed;
-    }
-
-    const dq = ctx.store.acquireConst(s.q) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dq.token);
-    const dk_t = ctx.store.acquireConst(s.k) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dk_t.token);
-    const dv_t = ctx.store.acquireConst(s.v) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dv_t.token);
-    const dout = ctx.store.acquireMut(s.out) catch return error.ExecutionFailed;
-    defer hs.releaseMut(dout.token);
-    const dpe = ctx.store.acquireConst(s.pos_emb) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dpe.token);
-    const dbu = ctx.store.acquireConst(s.pos_bias_u) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dbu.token);
-    const dbv = ctx.store.acquireConst(s.pos_bias_v) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dbv.token);
-    inline for (.{ dq.len, dk_t.len, dv_t.len, dout.len, dpe.len }) |len| if (!context.storageBindingFits(ctx, len)) return error.Unsupported;
-
-    // `rl` query rows per workgroup: K/V rows are shared by the whole block
-    // (pos_emb is not — its band shifts per row). Bounded by the kernel's RMAX
-    // and by the q staging arrays.
-    const rl: usize = @min(@min(MAX_RELPOS_ROWS, t_q), @max(@as(usize, 1), Q_STAGE_FLOATS / @max(d, 1)));
-    if (rl * d > Q_STAGE_FLOATS) return error.Unsupported;
-    const row_blocks = ceilDiv(t_q, rl);
-    if (row_blocks > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
-
-    const params: RelPosParams = .{
-        .t_q = @intCast(t_q),
-        .t_kv = @intCast(t_kv),
-        .d = @intCast(d),
-        .p_len = @intCast(p_len),
-        .heads = @intCast(heads),
-        .has_mask = @intFromBool(dmask != null),
-        .win_left = s.window.left,
-        .win_right = s.window.right,
-        .win_chunk = s.window.chunk,
-        .relative_zero_index = std.math.cast(u32, s.relative_zero_index) orelse return error.Unsupported,
-        .rl = @intCast(rl),
-        .scale = s.scale,
-        .attn_logits_soft_cap = s.attn_logits_soft_cap,
-    };
-    const mask_buf = if (dmask) |mt| ctx.devmem.bufferFor(mt.handle).? else ctx.devmem.bufferFor(dq.handle).?;
-    const mask_len = if (dmask) |mt| mt.len else dq.len;
-    const bufs = [_]c.WGPUBuffer{
-        ctx.devmem.bufferFor(dq.handle).?,
-        ctx.devmem.bufferFor(dk_t.handle).?,
-        ctx.devmem.bufferFor(dv_t.handle).?,
-        ctx.devmem.bufferFor(dpe.handle).?,
-        ctx.devmem.bufferFor(dbu.handle).?,
-        ctx.devmem.bufferFor(dbv.handle).?,
-        mask_buf,
-        ctx.devmem.bufferFor(dout.handle).?,
-    };
-    const sizes = [_]u64{ dq.len, dk_t.len, dv_t.len, dpe.len, dbu.len, dbv.len, mask_len, dout.len };
-    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ @intCast(row_blocks), @intCast(heads), @intCast(batch) });
-}
 
 // ---- Attention --------------------------------------------------
 
@@ -358,6 +238,8 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     const v_meta = hs.meta(s.v) catch return error.ExecutionFailed;
     const pos_meta = if (s.query_positions) |t| hs.meta(t) catch return error.ExecutionFailed else null;
     const lengths_meta = if (s.kv_lengths) |t| hs.meta(t) catch return error.ExecutionFailed else null;
+    const rel_meta = if (s.rel) |t| hs.meta(t) catch return error.ExecutionFailed else null;
+    const bias_meta = if (s.bias) |t| hs.meta(t) catch return error.ExecutionFailed else null;
 
     if (out_meta.rank != 4 or q_meta.rank != 4 or k_meta.rank != 4 or v_meta.rank != 4) return error.Unsupported;
     if (has_pos and pos_meta.?.rank != 2) return error.Unsupported;
@@ -383,6 +265,9 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     inline for (.{ out_meta, q_meta, k_meta, v_meta }) |m| if (m.chunks != 1) return error.Unsupported;
     if (has_pos and pos_meta.?.chunks != 1) return error.Unsupported;
     if (has_lengths and lengths_meta.?.chunks != 1) return error.Unsupported;
+    inline for (.{ rel_meta, bias_meta }) |om| if (om) |m| {
+        if (m.rank != 4 or m.dtype != .f32 or m.chunks != 1) return error.Unsupported;
+    };
 
     const batch = q_meta.shape[0];
     const l_q = q_meta.shape[1];
@@ -405,7 +290,9 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     // the model boundary for growable state) establishes capacity before this
     // frame is recorded.
     const t_cap = k_meta.shape[1];
-    if (v_meta.shape[1] != t_cap or t_cap == 0) return error.Unsupported;
+    if (v_meta.shape[1] != t_cap or t_cap == 0 or t_cap < l_q) return error.Unsupported;
+    if (rel_meta) |m| if (m.shape[0] != batch or m.shape[1] != h_q or m.shape[2] != l_q or s.rel_zero_index >= m.shape[3]) return error.Unsupported;
+    if (bias_meta) |m| if ((m.shape[0] != 1 and m.shape[0] != batch) or (m.shape[1] != 1 and m.shape[1] != h_q) or m.shape[2] != l_q or m.shape[3] != t_cap) return error.Unsupported;
 
     // Time mapping: identity for none/growable, modulo for rolling — resolved
     // in-kernel (no per-token host round-trips). Ring is the physical layout; the
@@ -413,6 +300,8 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     // declared.
     const is_ring = hs.sequenceCachePolicyInfo(s.k).kind == .rolling;
     const ring_modulus: usize = if (is_ring) t_cap else 0;
+    // A bias is per key of `[0, T)`, and a ring holds more logical keys than T.
+    if (is_ring and s.bias != null) return error.Unsupported;
 
     const dq = hs.acquireConst(s.q) catch return error.ExecutionFailed;
     defer hs.releaseConst(dq.token);
@@ -424,11 +313,15 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     defer hs.releaseMut(dout.token);
     // WGSL has no optional binding, so slots 3/4 must be filled even when the
     // kernel never reads them: `dq` stands in, gated off by `has_pos` /
-    // `has_lengths`. Same dummy-operand idiom `execRelPosMHA` uses for its mask.
+    // `has_lengths`; likewise rel and bias.
     const dpos_opt: ?device_store.Chunk = if (s.query_positions) |t| hs.acquireConst(t) catch return error.ExecutionFailed else null;
     defer if (dpos_opt) |d| hs.releaseConst(d.token);
     const dend_opt: ?device_store.Chunk = if (s.kv_lengths) |t| hs.acquireConst(t) catch return error.ExecutionFailed else null;
     defer if (dend_opt) |d| hs.releaseConst(d.token);
+    const drel_opt: ?device_store.Chunk = if (s.rel) |t| hs.acquireConst(t) catch return error.ExecutionFailed else null;
+    defer if (drel_opt) |d| hs.releaseConst(d.token);
+    const dbias_opt: ?device_store.Chunk = if (s.bias) |t| hs.acquireConst(t) catch return error.ExecutionFailed else null;
+    defer if (dbias_opt) |d| hs.releaseConst(d.token);
     inline for (.{ dq.len, dk.len, dv.len, dout.len }) |len| if (!context.storageBindingFits(ctx, len)) return error.Unsupported;
 
     const q_buf = ctx.devmem.bufferFor(dq.handle).?;
@@ -439,6 +332,11 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     const pos_len = if (dpos_opt) |d| d.len else dq.len;
     const end_buf = if (dend_opt) |d| ctx.devmem.bufferFor(d.handle).? else q_buf;
     const end_len = if (dend_opt) |d| d.len else dq.len;
+    const rel_buf = if (drel_opt) |d| ctx.devmem.bufferFor(d.handle).? else q_buf;
+    const rel_len = if (drel_opt) |d| d.len else dq.len;
+    const bias_buf = if (dbias_opt) |d| ctx.devmem.bufferFor(d.handle).? else q_buf;
+    const bias_len = if (dbias_opt) |d| d.len else dq.len;
+    inline for (.{ drel_opt, dbias_opt }) |od| if (od) |d| if (!context.storageBindingFits(ctx, d.len)) return error.Unsupported;
 
     const gqa: usize = h_q / h_kv;
     var params: CachedParams = .{
@@ -461,12 +359,18 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
         .has_lengths = @intFromBool(has_lengths),
         .rl = 0,
         .rh = 0,
+        .has_rel = @intFromBool(s.rel != null),
+        .has_bias = @intFromBool(s.bias != null),
+        .rel_p = if (rel_meta) |m| std.math.cast(u32, m.shape[3]) orelse return error.Unsupported else 0,
+        .rel_zero = std.math.cast(u32, s.rel_zero_index) orelse return error.Unsupported,
+        .bias_b = if (bias_meta) |m| (if (m.shape[0] == 1) 0 else std.math.cast(u32, m.shape[1] * l_q * t_cap) orelse return error.Unsupported) else 0,
+        .bias_h = if (bias_meta) |m| (if (m.shape[1] == 1) 0 else std.math.cast(u32, l_q * t_cap) orelse return error.Unsupported) else 0,
     };
 
     // Prefill: a block of query rows shares every K/V row it reads.
     if (!q_f16 and l_q >= BLOCK_MIN_L) {
-        const bufs = [_]c.WGPUBuffer{ q_buf, k_buf, v_buf, pos_buf, end_buf, out_buf };
-        const sizes = [_]u64{ dq.len, dk.len, dv.len, pos_len, end_len, dout.len };
+        const bufs = [_]c.WGPUBuffer{ q_buf, k_buf, v_buf, pos_buf, end_buf, out_buf, rel_buf, bias_buf };
+        const sizes = [_]u64{ dq.len, dk.len, dv.len, pos_len, end_len, dout.len, rel_len, bias_len };
         if (attention_mx16.fits(q_f16, kv_f16, l_q, d_k, d_v, t_cap, ctx.gpu.limits)) {
             return attention_mx16.record(ctx, frame, std.mem.asBytes(&params), bufs, sizes, .{ .heads = h_q, .rows = l_q, .batch = batch, .dv = d_v });
         }
@@ -490,8 +394,8 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
     const op: Decode = .{
         .params = params,
         .q_f16 = q_f16,
-        .bufs = .{ q_buf, k_buf, v_buf, pos_buf, end_buf },
-        .sizes = .{ dq.len, dk.len, dv.len, pos_len, end_len },
+        .bufs = .{ q_buf, k_buf, v_buf, pos_buf, end_buf, rel_buf, bias_buf },
+        .sizes = .{ dq.len, dk.len, dv.len, pos_len, end_len, rel_len, bias_len },
         .out = out_buf,
         .out_len = dout.len,
         .batch = batch,
@@ -502,22 +406,22 @@ pub fn execAttention(ctx: Ctx, frame: *Frame, s: executable.StepAttention) Execu
 }
 
 /// A decode attention's operands: everything but how it is cut into workgroups.
-/// `bufs` are q, k, v, positions and lengths, as the kernel binds them.
+/// `bufs` are q, k, v, positions, lengths, rel and bias.
 const Decode = struct {
     params: CachedParams,
     q_f16: bool,
-    bufs: [5]c.WGPUBuffer,
-    sizes: [5]u64,
+    bufs: [7]c.WGPUBuffer,
+    sizes: [7]u64,
     out: c.WGPUBuffer,
     out_len: u64,
     batch: usize,
 
-    /// The kernel's bindings: the operands, then where it writes.
-    fn bound(op: Decode, dst: c.WGPUBuffer) [6]c.WGPUBuffer {
-        return .{ op.bufs[0], op.bufs[1], op.bufs[2], op.bufs[3], op.bufs[4], dst };
+    /// The kernel's bindings: q, k, v, positions, lengths, where it writes, rel, bias.
+    fn bound(op: Decode, dst: c.WGPUBuffer) [8]c.WGPUBuffer {
+        return .{ op.bufs[0], op.bufs[1], op.bufs[2], op.bufs[3], op.bufs[4], dst, op.bufs[5], op.bufs[6] };
     }
-    fn boundSizes(op: Decode, dst_len: u64) [6]u64 {
-        return .{ op.sizes[0], op.sizes[1], op.sizes[2], op.sizes[3], op.sizes[4], dst_len };
+    fn boundSizes(op: Decode, dst_len: u64) [8]u64 {
+        return .{ op.sizes[0], op.sizes[1], op.sizes[2], op.sizes[3], op.sizes[4], dst_len, op.sizes[5], op.sizes[6] };
     }
 };
 

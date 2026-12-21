@@ -877,7 +877,7 @@ fn benchProgramAttentionF32(
     }
 
     const scale: f32 = 1.0 / std.math.sqrt(@as(f32, @floatFromInt(dk)));
-    const y = try g.addAttention(q_in, k_in, v_in, p_in, e_in, scale, window, attn_logits_soft_cap);
+    const y = try g.addAttention(q_in, k_in, v_in, .{ .query_positions = p_in, .kv_lengths = e_in }, scale, window, attn_logits_soft_cap);
     try g.setOutputs(&[_]graph_mod.ValueId{y});
 
     var prog = try program_mod.compileGraph(allocator, &g, &sm, .cpu());

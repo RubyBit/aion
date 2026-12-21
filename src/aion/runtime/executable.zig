@@ -25,7 +25,19 @@ pub const Placement = struct {
     }
 };
 
-pub const StepMatMul = struct { c: TensorId, a: TensorId, b: TensorId, alpha: f32, beta: f32 };
+/// `c = alpha * a @ b + beta * c`. A is `a` as stored, unless lowering folded a
+/// K-keeping permute of it in (`graph/program/matmul_folds.zig`): then row `m` of
+/// batch `n` starts at element `n * a_strides.batch + m * a_strides.row` of `a`.
+pub const StepMatMul = struct {
+    c: TensorId,
+    a: TensorId,
+    b: TensorId,
+    alpha: f32,
+    beta: f32,
+    a_strides: ?AStrides = null,
+
+    pub const AStrides = struct { batch: usize, row: usize };
+};
 /// What a `Map` step computes for each output element from the same element of
 /// each operand. Operands broadcast against the output, right-aligned.
 pub const MapOp = union(enum) {
@@ -121,6 +133,8 @@ pub const StepRMSNorm = struct {
 /// Grouped-query attention; see `graph.Op.Attention`.
 ///
 /// Optional query positions and K/V lengths are independent.
+/// `graph.Op.Attention`, whose doc gives the score. `rel` is `[B, H_q, L_q, P]`,
+/// `bias` `[1|B, 1|H_q, L_q, T]`.
 pub const StepAttention = struct {
     out: TensorId,
     q: TensorId,
@@ -128,30 +142,12 @@ pub const StepAttention = struct {
     v: TensorId,
     query_positions: ?TensorId,
     kv_lengths: ?TensorId,
+    rel: ?TensorId = null,
+    bias: ?TensorId = null,
+    rel_zero_index: u32 = 0,
     scale: f32,
     window: @import("../graph/graph.zig").AttentionWindow,
     attn_logits_soft_cap: f32,
-};
-/// Relative-positional multi-head self-attention (Transformer-XL / Conformer).
-///
-/// Shapes:
-/// - q, k, v, out: [B, H, T*, D] (q rows T_q; k/v rows T_kv)
-/// - pos_emb:      [H, P, D]
-/// - pos_bias_u/_v:[H, D]
-/// - mask (opt):   [T_q, T_kv] additive
-pub const StepRelPosMHA = struct {
-    out: TensorId,
-    q: TensorId,
-    k: TensorId,
-    v: TensorId,
-    pos_emb: TensorId,
-    pos_bias_u: TensorId,
-    pos_bias_v: TensorId,
-    mask: ?TensorId,
-    scale: f32,
-    window: @import("../graph/graph.zig").AttentionWindow = .full,
-    relative_zero_index: usize,
-    attn_logits_soft_cap: f32 = 0,
 };
 /// `op` over the middle axis of `a` seen as `[outer, len, inner]`, into `out` seen
 /// as `[outer, inner]`: a whole-tensor reduce is `[1, n, 1]`, a last-axis one
@@ -395,7 +391,6 @@ pub const Step = union(enum) {
     LayerNorm: StepLayerNorm,
     RMSNorm: StepRMSNorm,
     Attention: StepAttention,
-    RelPosMHA: StepRelPosMHA,
     ArgMax: StepArgMax,
     TopK: StepTopK,
     ScatterRow: StepScatterRow,
@@ -533,16 +528,8 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.v, .read);
             out.addOptional(&s.query_positions, .read);
             out.addOptional(&s.kv_lengths, .read);
-        },
-        .RelPosMHA => |*s| {
-            out.add(&s.out, .write);
-            out.add(&s.q, .read);
-            out.add(&s.k, .read);
-            out.add(&s.v, .read);
-            out.add(&s.pos_emb, .read);
-            out.add(&s.pos_bias_u, .read);
-            out.add(&s.pos_bias_v, .read);
-            out.addOptional(&s.mask, .read);
+            out.addOptional(&s.rel, .read);
+            out.addOptional(&s.bias, .read);
         },
         .ArgMax => |*s| {
             out.add(&s.out, .write);

@@ -21,8 +21,11 @@ pub const magic_bytes: [4]u8 = .{ 'A', 'I', 'O', 'N' };
 /// v17: no `LSTMCell` or `ViewTranspose2D` op (an LSTM is matmuls and elementwise
 /// ops, a transpose is `ViewPermute`), new `ViewPermute` and `Pad`, and node
 /// operation tags renumbered without gaps.
+/// v18: no `RelPosMHA` op (relative-position attention is `Attention` with a `rel`
+/// term), `Attention` takes `rel` and `bias`, and node operation tags renumbered
+/// without gaps.
 /// Only this version is accepted.
-pub const current_version: u32 = 17;
+pub const current_version: u32 = 18;
 /// File offset every tensor payload starts at a multiple of (zero padding before it).
 /// A tensor's host bytes are 64-byte aligned, and a mapping starts on a page.
 pub const payload_alignment: usize = 64;
@@ -616,15 +619,8 @@ fn validateNode(pkg: *const Package, node: NodeRecord) PackageError!void {
             if (ln.normalized_shape.len == 0 or ln.normalized_shape.len > max_rank) return PackageError.InvalidFormat;
             try validateAttrFreeDims(pkg, ln.normalized_shape.len, ln.free_dims);
         },
-        .RelPosMHA => |attn| {
-            if (!(attn.scale > 0.0) or !std.math.isFinite(attn.scale)) return PackageError.InvalidFormat;
-            if (!std.math.isFinite(attn.attn_logits_soft_cap) or attn.attn_logits_soft_cap < 0) return PackageError.InvalidFormat;
-        },
         .Attention => |attn| {
-            const expected_inputs: usize = 3 +
-                @as(usize, @intFromBool(attn.has_query_positions)) +
-                @as(usize, @intFromBool(attn.has_kv_lengths));
-            if (node.inputs.len != expected_inputs) return PackageError.InvalidFormat;
+            if (node.inputs.len != attn.inputCount()) return PackageError.InvalidFormat;
             if (!(attn.scale > 0.0) or !std.math.isFinite(attn.scale)) return PackageError.InvalidFormat;
             if (!std.math.isFinite(attn.attn_logits_soft_cap) or attn.attn_logits_soft_cap < 0.0) return PackageError.InvalidFormat;
         },

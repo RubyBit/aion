@@ -29,7 +29,9 @@ enable f16;
 @group(0) @binding(3) var<storage, read>       pos: array<i32>;
 @group(0) @binding(4) var<storage, read>       endi: array<i32>;
 @group(0) @binding(5) var<storage, read_write> o: array<f32>;
-@group(0) @binding(6) var<uniform>             p: Params;
+@group(0) @binding(6) var<storage, read>       rel: array<f32>; // [B, th, tl, rel_p]
+@group(0) @binding(7) var<storage, read>       bias: array<f32>; // [1|B, 1|th, tl, t_cap]
+@group(0) @binding(8) var<uniform>             p: Params;
 
 // Identical to attention.wgsl `Params` (the host fills one struct for both).
 struct Params {
@@ -53,6 +55,12 @@ struct Params {
     has_lengths: u32,
     rl: u32, // rows per block along L
     rh: u32, // heads per block (within one GQA group)
+    has_rel: u32, // 0, or a `rel` table of rel_p offsets is bound
+    has_bias: u32, // 0, or a `bias` is bound
+    rel_p: u32,
+    rel_zero: u32, // the offset `rel` holds key == query at
+    bias_b: u32, // elements between `bias`'s batches, 0 when broadcast
+    bias_h: u32, // and between its heads; its rows are t_cap apart
 };
 
 const R: u32 = 32u;
@@ -72,6 +80,7 @@ var<workgroup> st: array<f32, 2048>;
 var<workgroup> t_sh: array<u32, 64>; // physical time of each tile key, or NO_KEY
 var<workgroup> lo_sh: array<u32, 32>;
 var<workgroup> hi_sh: array<u32, 32>;
+var<workgroup> pos_sh: array<u32, 32>; // each row's query position
 
 // The exp and tanh the decode kernel and the CPU use, so both kernels agree.
 fn expApprox(x_in: f32) -> f32 {
@@ -81,13 +90,6 @@ fn expApprox(x_in: f32) -> f32 {
     let tt = (yy - f32(nn)) * 0.6931471805599453;
     let e2 = bitcast<f32>(u32(nn + 127) << 23u);
     return e2 * (1.0 + tt * (1.0 + tt * (0.5 + tt * (0.16666667 + tt * 0.041666668))));
-}
-
-fn tanhApprox(v: f32) -> f32 {
-    var y: f32;
-    let x2 = 2.0 * v;
-    if (x2 >= 0.0) { y = 1.0 / (1.0 + expApprox(-x2)); } else { let e = expApprox(x2); y = e / (1.0 + e); }
-    return clamp(2.0 * clamp(y, 0.0, 1.0) - 1.0, -1.0, 1.0);
 }
 
 // One k / v element: two per word for f16 caches, one bitcast word for f32.
@@ -147,9 +149,9 @@ fn attn_block(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
         var hi = 0u;
         let l_local = blk_l + tid / p.rh;
         let h_local = blk_h + tid % p.rh;
+        var q_pos = 0u;
         if (tid < rows && l_local < p.tl && h_local < p.th) {
-            var q_pos = l_local;
-            if (p.has_pos != 0u) { q_pos = u32(pos[b_local * p.tl + l_local]); }
+            q_pos = queryPosition(b_local, l_local);
             let w = window_keys(p.win_left, p.win_right, p.win_chunk, q_pos, valid_end);
             lo = w.x;
             hi = w.y;
@@ -158,6 +160,7 @@ fn attn_block(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
         }
         lo_sh[tid] = lo;
         hi_sh[tid] = hi;
+        pos_sh[tid] = q_pos;
     }
     workgroupBarrier();
 
@@ -244,8 +247,8 @@ fn attn_block(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
             let live = t_sh[kk] != NO_KEY;
             var x0 = FMIN;
             var x1 = FMIN;
-            if (live && tj >= lo0 && tj < hi0) { x0 = capped(s0[j] * p.scale); }
-            if (live && tj >= lo1 && tj < hi1) { x1 = capped(s1[j] * p.scale); }
+            if (live && tj >= lo0 && tj < hi0) { x0 = score(s0[j], b, blk_h + r0 % p.rh, blk_l + r0 / p.rh, pos_sh[r0], tj); }
+            if (live && tj >= lo1 && tj < hi1) { x1 = score(s1[j], b, blk_h + r1 % p.rh, blk_l + r1 / p.rh, pos_sh[r1], tj); }
             s0[j] = x0;
             s1[j] = x1;
             pm0 = max(pm0, x0);
@@ -321,11 +324,6 @@ fn attn_block(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
         writeLanes(r0, blk_l, blk_h, b_local, vs + c * VD + tk, a0[c] * inv0);
         writeLanes(r1, blk_l, blk_h, b_local, vs + c * VD + tk, a1[c] * inv1);
     }
-}
-
-fn capped(x: f32) -> f32 {
-    if (p.soft_cap > 0.0) { return p.soft_cap * tanhApprox(x / p.soft_cap); }
-    return x;
 }
 
 /// Row `r`'s dims d0 + 16 * (0..3), the ones past `dv` dropped.

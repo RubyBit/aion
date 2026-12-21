@@ -525,7 +525,6 @@ pub const GpuBackend = struct {
                 .RoPE1D => |s| try decode_ops.execRoPE(op_ctx, frame, s),
                 .SequenceAppend => |s| try decode_ops.execSequenceAppend(op_ctx, frame, s),
                 .Attention => |s| try attention_exec.execAttention(op_ctx, frame, s),
-                .RelPosMHA => |s| try attention_exec.execRelPosMHA(op_ctx, frame, s),
                 .Conv1D => |s| try conv_exec.execConv1D(op_ctx, frame, s, &r.gb.matmul),
                 .Conv2D => |s| try conv_exec.execConv2D(op_ctx, frame, s, &r.gb.matmul),
                 .MaxPool2D => |s| try @import("exec/pool.zig").exec(op_ctx, frame, s),

@@ -414,7 +414,7 @@ fn expectRollingCacheMatches(head_dim: usize) !void {
         const KNext = try bld.name(try bld.sequenceAppend(KCache, try bld.copy(Kv), WriteIndex), "k_next");
         const VNext = try bld.name(try bld.sequenceAppend(VCache, try bld.relu(Kv), WriteIndex), "v_next");
         const Out = try bld.name(
-            try bld.attention(Q, KNext, VNext, Positions, VisibleEnd, 0.5, .sliding(7, 0), 0.0),
+            try bld.attention(Q, KNext, VNext, .{ .query_positions = Positions, .kv_lengths = VisibleEnd }, 0.5, .sliding(7, 0), 0.0),
             "out",
         );
 

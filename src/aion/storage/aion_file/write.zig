@@ -355,8 +355,11 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendInt(out, allocator, f32, attn.attn_logits_soft_cap);
             // Packed back into the one control byte the file stores.
             const controls: u8 = (if (attn.has_query_positions) @as(u8, 1) else 0) |
-                (if (attn.has_kv_lengths) @as(u8, 2) else 0);
+                (if (attn.has_kv_lengths) @as(u8, 2) else 0) |
+                (if (attn.has_rel) @as(u8, 4) else 0) |
+                (if (attn.has_bias) @as(u8, 8) else 0);
             try appendInt(out, allocator, u8, controls);
+            if (attn.has_rel) try appendSize(out, allocator, attn.rel_zero_index);
         },
         .Reduce => |rr| {
             try appendInt(out, allocator, u8, @backingInt(rr.op));
@@ -371,13 +374,6 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendSize(out, allocator, st.n_fft);
             try appendSize(out, allocator, st.hop_length);
             try appendInt(out, allocator, u8, if (st.center) 1 else 0);
-        },
-        .RelPosMHA => |attn| {
-            try appendInt(out, allocator, f32, attn.scale);
-            try appendInt(out, allocator, u8, if (attn.has_mask) 1 else 0);
-            try appendWindow(out, allocator, attn.window);
-            try appendSize(out, allocator, attn.relative_zero_index);
-            try appendInt(out, allocator, f32, attn.attn_logits_soft_cap);
         },
         .ArgMax => |am| {
             try appendInt(out, allocator, i32, am.axis);

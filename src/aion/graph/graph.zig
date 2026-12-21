@@ -59,6 +59,19 @@ pub const Value = struct {
 };
 
 /// Op ids shared by graph ops and serialized package node ops, without gaps.
+/// `Op.Attention`'s optional inputs, as graph values or builder handles.
+pub fn AttentionInputs(comptime V: type) type {
+    return struct {
+        query_positions: ?V = null,
+        kv_lengths: ?V = null,
+        /// `[B, H_q, L_q, P]`, read at `rel_zero_index + key - query position`.
+        rel: ?V = null,
+        rel_zero_index: usize = 0,
+        /// `[1|B, 1|H_q, L_q, T]`, added after the softcap.
+        bias: ?V = null,
+    };
+}
+
 pub const OpTag = enum(u16) {
     MatMul = 0,
     ElemwiseBinary = 1,
@@ -108,27 +121,24 @@ pub const OpTag = enum(u16) {
     /// Short-time Fourier transform (framing + window + real FFT).
     STFT = 24,
 
-    /// Relative-positional (Transformer-XL / Conformer) multi-head self-attention.
-    RelPosMHA = 25,
-
     /// Index of the maximum value along an axis (v1: last axis). Output dtype i32.
-    ArgMax = 26,
+    ArgMax = 25,
 
     /// In-place scatter of one row: buf[idx] = src. Output aliases buf.
-    ScatterRow = 27,
+    ScatterRow = 26,
     /// General gather with TensorFlow-style `axis` / `batch_dims` semantics.
-    Gather = 28,
+    Gather = 27,
     /// One input extent reified as an i32 one-element tensor.
-    Dim = 29,
+    Dim = 28,
     /// Coordinate tensor with the input's shape, increasing along one axis.
-    Iota = 30,
+    Iota = 29,
 
     /// The `k` largest (or smallest) values along an axis, and where they came
     /// from. Two outputs: values, then i32 indices.
-    TopK = 31,
-    MaxPool2D = 32,
+    TopK = 30,
+    MaxPool2D = 31,
     /// `a` where `cond` is nonzero, else `b`; all three broadcast together.
-    Where = 33,
+    Where = 32,
 };
 
 /// Which keys a query may attend to, as one interval: `[anchor - left, anchor +
@@ -362,18 +372,28 @@ pub const Op = union(OpTag) {
     /// - v:               [B, T, H_kv, D_v]
     /// - query_positions: [B, L_q] (i32) -- optional
     /// - kv_lengths:      [B] (i32)      -- optional
+    /// - rel:             [B, H_q, L_q, P] (f32) -- optional
+    /// - bias:            [1|B, 1|H_q, L_q, T] (f32) -- optional
     ///
     /// Output:
     /// - out:       [B, L_q, H_q, D_v]
     ///
-    /// The controls are independent. Query positions default to row indices; K/V
-    /// lengths default to T. Position-dependent attention with L_q != T must supply
-    /// explicit query positions.
+    /// The optional inputs are independent and come in that order. K/V lengths
+    /// default to T, and query positions to the LAST L_q of the T key slots
+    /// (`T - L_q + row`), as FlashAttention aligns them: the row itself when
+    /// L_q == T, and a chunk attending over cached history needs no positions.
+    ///
+    /// Score of query `i` (position `p_i`) against key `j`:
+    ///   s = (q_i·k_j + rel[b, h, i, rel_zero_index + j - p_i]) * scale
+    ///   s = cap * tanh(s / cap)            when attn_logits_soft_cap > 0
+    ///   s += bias[b, h, i, j]
+    /// A `rel` offset outside [0, P) adds nothing, so a table may be narrower than
+    /// the window. `rel` carries relative-position terms (Transformer-XL /
+    /// Conformer: `(q + v)·posᵀ`), `bias` what a window cannot express (padding).
     ///
     /// Semantics:
     /// - valid keys are in logical range [0, kv_lengths[b]), or [0, T) when absent
-    /// - `window` is measured in absolute query positions, from `query_positions`
-    ///   when present and the query's row index otherwise
+    /// - `window` is measured in absolute query positions
     /// - attn_logits_soft_cap == 0 means disabled
     /// - requires H_q % H_kv == 0
     Attention: struct {
@@ -382,6 +402,14 @@ pub const Op = union(OpTag) {
         attn_logits_soft_cap: f32,
         has_query_positions: bool,
         has_kv_lengths: bool,
+        has_rel: bool = false,
+        has_bias: bool = false,
+        rel_zero_index: usize = 0,
+
+        pub fn inputCount(a: @This()) usize {
+            return 3 + @as(usize, @intFromBool(a.has_query_positions)) + @as(usize, @intFromBool(a.has_kv_lengths)) +
+                @as(usize, @intFromBool(a.has_rel)) + @as(usize, @intFromBool(a.has_bias));
+        }
     },
 
     /// Elementwise scalar-dtype cast.
@@ -430,28 +458,6 @@ pub const Op = union(OpTag) {
         n_fft: usize,
         hop_length: usize,
         center: bool,
-    },
-
-    /// Relative-positional multi-head self-attention.
-    ///
-    /// Inputs (head-second layout):
-    /// - q, k, v:        [B, H, T*, D] (q rows T_q; k/v rows T_kv)
-    /// - pos_emb:        [H, P, D]  (P = 2*T_kv - 1; already projected by linear_pos)
-    /// - pos_bias_u/_v:  [H, D]
-    /// - mask (optional, when has_mask): [T_q, T_kv] additive
-    ///
-    /// Output:
-    /// - out: [B, H, T_q, D]
-    ///
-    /// scores[i,j] = ((q[i]+u)·k[j] + (q[i]+v)·pos_emb[zero + j - i]) * scale + mask[i,j],
-    /// where the position row is skipped when `zero + j - i` falls outside `[0, P)`.
-    /// `window` is structural, so `mask` only carries what an interval cannot.
-    RelPosMHA: struct {
-        scale: f32,
-        has_mask: bool,
-        window: AttentionWindow = .full,
-        relative_zero_index: usize,
-        attn_logits_soft_cap: f32 = 0,
     },
 
     /// Index of max value along `axis` (v1: must be the last axis). Output i32,
@@ -518,7 +524,7 @@ pub fn opInputArity(op: Op) InputArity {
         .LayerNorm => .{ .exact = 3 },
         .RMSNorm => .{ .exact = 3 },
         // q, k, v, [query_positions], [kv_lengths]
-        .Attention => |a| .{ .exact = 3 + @as(usize, @intFromBool(a.has_query_positions)) + @as(usize, @intFromBool(a.has_kv_lengths)) },
+        .Attention => |a| .{ .exact = a.inputCount() },
         .Reduce => .{ .exact = 1 },
         .Concat => .{ .at_least = 1 },
         .Copy => .{ .exact = 1 },
@@ -536,7 +542,6 @@ pub fn opInputArity(op: Op) InputArity {
         .RFFT => .{ .exact = 1 },
         .STFT => .{ .exact = 2 },
         // q, k, v, pos_emb, pos_bias_u, pos_bias_v, [mask]
-        .RelPosMHA => |r| .{ .exact = if (r.has_mask) 7 else 6 },
         .ArgMax => .{ .exact = 1 },
         .ScatterRow => .{ .exact = 3 },
         .Gather => .{ .exact = 2 },
@@ -1089,36 +1094,6 @@ pub const Graph = struct {
         return self.addNodeInternal(.{ .RMSNorm = .{ .eps = eps, .normalized_shape = ns } }, &[_]ValueId{ x, gamma, beta });
     }
 
-    /// Relative-positional multi-head self-attention (Conformer / Transformer-XL).
-    /// `pos_emb` is [H, P, D] (already projected); biases are [H, D]; `mask`
-    /// (optional) is an additive [T_q, T_kv] tensor. The head count is `q`'s dim 2.
-    pub fn addRelPosMHA(
-        self: *Self,
-        q: ValueId,
-        k: ValueId,
-        v: ValueId,
-        pos_emb: ValueId,
-        pos_bias_u: ValueId,
-        pos_bias_v: ValueId,
-        mask: ?ValueId,
-        scale: f32,
-        window: AttentionWindow,
-        relative_zero_index: usize,
-        attn_logits_soft_cap: f32,
-    ) GraphError!ValueId {
-        const op: Op = .{ .RelPosMHA = .{
-            .scale = scale,
-            .has_mask = (mask != null),
-            .window = window,
-            .relative_zero_index = relative_zero_index,
-            .attn_logits_soft_cap = attn_logits_soft_cap,
-        } };
-        if (mask) |m| {
-            return self.addNodeInternal(op, &[_]ValueId{ q, k, v, pos_emb, pos_bias_u, pos_bias_v, m });
-        }
-        return self.addNodeInternal(op, &[_]ValueId{ q, k, v, pos_emb, pos_bias_u, pos_bias_v });
-    }
-
     /// Index of the max value along `axis` (v1: last axis). Output dtype i32.
     pub fn addArgMax(self: *Self, x: ValueId, axis: i32) GraphError!ValueId {
         return self.addNodeInternal(.{ .ArgMax = .{ .axis = axis } }, &[_]ValueId{x});
@@ -1135,15 +1110,14 @@ pub const Graph = struct {
         return self.addNodeInternal(.{ .ScatterRow = {} }, &[_]ValueId{ buf, idx, src });
     }
 
-    /// Grouped-query attention; see `Op.Attention`. Optional query positions and
-    /// K/V lengths are independent and appended to the input list in that order.
+    /// Grouped-query attention; see `Op.Attention`. The optional inputs are
+    /// independent and appended to the input list in their field order.
     pub fn addAttention(
         self: *Self,
         q: ValueId,
         k: ValueId,
         v: ValueId,
-        query_positions: ?ValueId,
-        kv_lengths: ?ValueId,
+        extra: AttentionInputs(ValueId),
         scale: f32,
         window: AttentionWindow,
         attn_logits_soft_cap: f32,
@@ -1152,15 +1126,20 @@ pub const Graph = struct {
             .scale = scale,
             .window = window,
             .attn_logits_soft_cap = attn_logits_soft_cap,
-            .has_query_positions = (query_positions != null),
-            .has_kv_lengths = (kv_lengths != null),
+            .has_query_positions = extra.query_positions != null,
+            .has_kv_lengths = extra.kv_lengths != null,
+            .has_rel = extra.rel != null,
+            .has_bias = extra.bias != null,
+            .rel_zero_index = extra.rel_zero_index,
         } };
-        if (query_positions) |p| {
-            if (kv_lengths) |lens| return self.addNodeInternal(op, &[_]ValueId{ q, k, v, p, lens });
-            return self.addNodeInternal(op, &[_]ValueId{ q, k, v, p });
-        }
-        if (kv_lengths) |lens| return self.addNodeInternal(op, &[_]ValueId{ q, k, v, lens });
-        return self.addNodeInternal(op, &[_]ValueId{ q, k, v });
+        var inputs: [7]ValueId = undefined;
+        inputs[0..3].* = .{ q, k, v };
+        var n: usize = 3;
+        inline for (.{ extra.query_positions, extra.kv_lengths, extra.rel, extra.bias }) |maybe| if (maybe) |id| {
+            inputs[n] = id;
+            n += 1;
+        };
+        return self.addNodeInternal(op, inputs[0..n]);
     }
 
     pub fn addRelu(self: *Self, a: ValueId) GraphError!ValueId {

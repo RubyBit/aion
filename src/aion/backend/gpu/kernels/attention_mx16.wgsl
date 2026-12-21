@@ -27,7 +27,9 @@ enable wgpu_cooperative_matrix;
 @group(0) @binding(3) var<storage, read>       pos: array<i32>;
 @group(0) @binding(4) var<storage, read>       endi: array<i32>;
 @group(0) @binding(5) var<storage, read_write> o: array<f32>;
-@group(0) @binding(6) var<uniform>             p: Params;
+@group(0) @binding(6) var<storage, read>       rel: array<f32>; // [B, th, tl, rel_p]
+@group(0) @binding(7) var<storage, read>       bias: array<f32>; // [1|B, 1|th, tl, t_cap]
+@group(0) @binding(8) var<uniform>             p: Params;
 
 // Identical to attention.wgsl `Params` (the host fills one struct for all of them).
 struct Params {
@@ -35,6 +37,7 @@ struct Params {
     win_left: u32, win_right: u32, win_chunk: u32, ring: u32, ring_modulus: u32,
     kv_f16: u32, scale: f32, soft_cap: f32, segs: u32, has_pos: u32, has_lengths: u32,
     rl: u32, rh: u32,
+    has_rel: u32, has_bias: u32, rel_p: u32, rel_zero: u32, bias_b: u32, bias_h: u32, // see attention.wgsl
 };
 
 // #shape
@@ -52,6 +55,7 @@ var<workgroup> ps: array<f32, R * KB>; // [row][key] scores
 var<workgroup> ph: array<f16, R * KB>; // [row][key] probabilities, for P @ V
 var<workgroup> red: array<f32, TH>; // per-invocation partials of a row max or sum
 var<workgroup> row_lo: array<u32, R>; // each row's key window
+var<workgroup> row_pos: array<u32, R>; // each row's query position
 var<workgroup> row_hi: array<u32, R>;
 var<workgroup> row_m: array<f32, R>; // reference max
 var<workgroup> row_l: array<f32, R>; // sum of exp(s - reference)
@@ -59,7 +63,7 @@ var<workgroup> row_c: array<f32, R>; // this block's rescale of the row (1 = non
 var<workgroup> span: vec2<u32>; // the keys any row of the block sees
 var<workgroup> moved: u32; // some row's reference moved this block
 
-// The exp and tanh the other attention kernels and the CPU use, so all agree.
+// The exp the other attention kernels and the CPU use, so all agree.
 fn expApprox(x_in: f32) -> f32 {
     let xc = clamp(x_in, -80.0, 80.0);
     let yy = xc * 1.4426950408889634;
@@ -67,13 +71,6 @@ fn expApprox(x_in: f32) -> f32 {
     let tt = (yy - f32(nn)) * 0.6931471805599453;
     let e2 = bitcast<f32>(u32(nn + 127) << 23u);
     return e2 * (1.0 + tt * (1.0 + tt * (0.5 + tt * (0.16666667 + tt * 0.041666668))));
-}
-
-fn capped(x: f32) -> f32 {
-    if (p.soft_cap <= 0.0) { return x; }
-    let e = expApprox(-2.0 * abs(x / p.soft_cap));
-    let y = select(e / (1.0 + e), 1.0 / (1.0 + e), x >= 0.0);
-    return p.soft_cap * clamp(2.0 * y - 1.0, -1.0, 1.0);
 }
 
 // The cache slot of logical key `t`. Past the cache only when every key of its
@@ -115,8 +112,8 @@ fn attn_mx16(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
     if (p.has_lengths != 0u) { valid_end = u32(endi[b]); }
     if (t < R) {
         let l = row0 + t;
-        var q_pos = l;
-        if (p.has_pos != 0u) { q_pos = u32(pos[b * p.tl + l]); }
+        let q_pos = queryPosition(b, l);
+        row_pos[t] = q_pos;
         let w = window_keys(p.win_left, p.win_right, p.win_chunk, q_pos, valid_end);
         var lo = w.x;
         var hi = w.y;
@@ -174,7 +171,7 @@ fn attn_mx16(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
             let k = c0 + j;
             let tk = t0 + k;
             var x = FMIN;
-            if (tk >= lo && tk < hi) { x = capped(ps[r * KB + k] * p.scale); }
+            if (tk >= lo && tk < hi) { x = score(ps[r * KB + k], b, h, row0 + r, row_pos[r], tk); }
             ps[r * KB + k] = x;
             mx = max(mx, x);
         }

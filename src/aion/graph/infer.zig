@@ -609,7 +609,15 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
                 defer control_idx += 1;
                 break :blk try getValue(graph, node.inputs[control_idx]);
             } else null;
-            const kv_lengths = if (attn.has_kv_lengths) try getValue(graph, node.inputs[control_idx]) else null;
+            const kv_lengths = if (attn.has_kv_lengths) blk: {
+                defer control_idx += 1;
+                break :blk try getValue(graph, node.inputs[control_idx]);
+            } else null;
+            const rel = if (attn.has_rel) blk: {
+                defer control_idx += 1;
+                break :blk try getValue(graph, node.inputs[control_idx]);
+            } else null;
+            const bias = if (attn.has_bias) try getValue(graph, node.inputs[control_idx]) else null;
 
             try require(q.dtype != null and k.dtype != null and v.dtype != null);
 
@@ -663,9 +671,21 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
 
             if (!(attn.scale > 0.0) or !std.math.isFinite(attn.scale)) return InferError.InvalidGraph;
             if (!std.math.isFinite(attn.attn_logits_soft_cap) or attn.attn_logits_soft_cap < 0.0) return InferError.InvalidGraph;
-            // A bounded window is measured in absolute positions, so row indices
-            // only stand in for them when the query and key runs line up.
-            if (!attn.window.isFull() and query_positions == null and l_q != t_k) return InferError.ShapeMismatch;
+            // Without positions the queries are the last L_q keys.
+            if (query_positions == null and l_q > t_k) return InferError.ShapeMismatch;
+            if (rel) |r| {
+                try require(r.dtype != null and r.shape.len == 4);
+                if (r.dtype.? != .f32) return InferError.DTypeMismatch;
+                if (r.shape[0] != bsz or r.shape[1] != h_q or r.shape[2] != l_q) return InferError.ShapeMismatch;
+                if (r.shape[3] == 0 or attn.rel_zero_index >= r.shape[3]) return InferError.ShapeMismatch;
+            }
+            if (bias) |m| {
+                try require(m.dtype != null and m.shape.len == 4);
+                if (m.dtype.? != .f32) return InferError.DTypeMismatch;
+                if (m.shape[0] != 1 and m.shape[0] != bsz) return InferError.ShapeMismatch;
+                if (m.shape[1] != 1 and m.shape[1] != h_q) return InferError.ShapeMismatch;
+                if (m.shape[2] != l_q or m.shape[3] != t_k) return InferError.ShapeMismatch;
+            }
 
             const out_shape: []usize = graph.arenaAlloc().alloc(usize, 4) catch return InferError.InvalidGraph;
             out_shape[0] = bsz;
@@ -1133,63 +1153,6 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
 
             // In-place append semantics: output aliases cache shape/dtype.
             try setInferred(graph, node.output, cache.dtype.?, cache.shape, .{ .like = node.inputs[0] });
-        },
-
-        .RelPosMHA => |attn| {
-            const q = try getValue(graph, node.inputs[0]);
-            const k = try getValue(graph, node.inputs[1]);
-            const v = try getValue(graph, node.inputs[2]);
-            const pos_emb = try getValue(graph, node.inputs[3]);
-            const bu = try getValue(graph, node.inputs[4]);
-            const bv = try getValue(graph, node.inputs[5]);
-
-            try require(q.dtype != null and k.dtype != null and v.dtype != null);
-            try require(pos_emb.dtype != null and bu.dtype != null and bv.dtype != null);
-
-            // q,k,v:[B,H,T*,D]; pos_emb:[H,P,D]; pos_bias_u/_v:[H,D]
-            try require(q.shape.len == 4 and k.shape.len == 4 and v.shape.len == 4);
-            try require(pos_emb.shape.len == 3 and bu.shape.len == 2 and bv.shape.len == 2);
-
-            if (q.dtype.? != .f32 or k.dtype.? != .f32 or v.dtype.? != .f32) return InferError.DTypeMismatch;
-            if (pos_emb.dtype.? != .f32 or bu.dtype.? != .f32 or bv.dtype.? != .f32) return InferError.DTypeMismatch;
-
-            if (!(attn.scale > 0.0) or !std.math.isFinite(attn.scale)) return InferError.InvalidGraph;
-            if (!std.math.isFinite(attn.attn_logits_soft_cap) or attn.attn_logits_soft_cap < 0) return InferError.InvalidGraph;
-
-            // Layout [B, T*, H, D]; pos_emb [H, P, D]; biases [H, D].
-            const B: usize = q.shape[0];
-            const T_q: usize = q.shape[1];
-            const H: usize = q.shape[2];
-            const D: usize = q.shape[3];
-            const T_kv: usize = k.shape[1];
-            const P: usize = pos_emb.shape[1];
-
-            if (H == 0) return InferError.ShapeMismatch;
-            if (k.shape[0] != B or k.shape[2] != H or k.shape[3] != D) return InferError.ShapeMismatch;
-            if (v.shape[0] != B or v.shape[1] != T_kv or v.shape[2] != H or v.shape[3] != D) return InferError.ShapeMismatch;
-            if (pos_emb.shape[0] != H or pos_emb.shape[2] != D) return InferError.ShapeMismatch;
-            if (bu.shape[0] != H or bu.shape[1] != D) return InferError.ShapeMismatch;
-            if (bv.shape[0] != H or bv.shape[1] != D) return InferError.ShapeMismatch;
-            if (T_kv == 0 or P == 0 or attn.relative_zero_index >= P) return InferError.ShapeMismatch;
-            if (T_q > T_kv) return InferError.ShapeMismatch;
-
-            if (attn.has_mask) {
-                try require(node.inputs.len == 7);
-                const mask = try getValue(graph, node.inputs[6]);
-                try require(mask.dtype != null and mask.shape.len == 2);
-                if (mask.dtype.? != .f32) return InferError.DTypeMismatch;
-                if (mask.shape[0] != T_q or mask.shape[1] != T_kv) return InferError.ShapeMismatch;
-            }
-
-            var out_shape: []usize = graph.arenaAlloc().alloc(usize, 4) catch return InferError.InvalidGraph;
-            out_shape[0] = B;
-            out_shape[1] = T_q;
-            out_shape[2] = H;
-            out_shape[3] = D;
-            var sym_buf: [8]?usize = undefined;
-            try setInferred(graph, node.output, q.dtype.?, out_shape, .{
-                .mapped = .{ .of = node.inputs[0], .map = mapLeading(&sym_buf, 4, 3) },
-            });
         },
 
         .ArgMax => |am| {

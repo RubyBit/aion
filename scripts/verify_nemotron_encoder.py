@@ -2,7 +2,7 @@
 """Numerically verify the Aion Nemotron encoder against a faithful torch reference.
 
 The torch reference reimplements NeMo's FastConformer encoder forward from the same
-checkpoint weights, so a close match confirms the `.aion` graph (subsampling, RelPosMHA,
+checkpoint weights, so a close match confirms the `.aion` graph (subsampling, rel-pos attention,
 conv module, FFNs) is constructed correctly. Run:
 
   uv run --project bindings/python --extra dev \

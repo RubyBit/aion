@@ -50,37 +50,35 @@ pub struct Attention<'b> {
     pub window: Window,
     /// Caps logits at `cap * tanh(logit / cap)`; 0 leaves them alone.
     pub logit_soft_cap: f32,
-    /// i32 `[batch, query]` absolute positions; default: the row indices.
+    /// i32 `[batch, query]` absolute positions; default: query `l` is at
+    /// `keys - queries + l`, the row itself when the two match and the tail when a
+    /// chunk attends over cached history.
     pub query_positions: Option<Value<'b>>,
     /// i32 `[batch]` keys visible per batch; default: all of them.
     pub kv_lengths: Option<Value<'b>>,
+    /// f32 `[batch, heads, query, P]` relative terms, added to `q·k` before the
+    /// scale at offset `rel_zero_index + key - query`; an offset outside `[0, P)`
+    /// adds nothing. Transformer-XL's `(q + v)·posᵀ` is one.
+    pub rel: Option<Value<'b>>,
+    pub rel_zero_index: usize,
+    /// f32 `[1|batch, 1|heads, query, key]`, added after the soft cap: what a
+    /// window cannot express, such as padding.
+    pub bias: Option<Value<'b>>,
 }
 
 impl Attention<'_> {
     /// Causal attention scaled by `scale`.
     pub fn new(scale: f32) -> Self {
-        Attention { scale, window: Window::CAUSAL, logit_soft_cap: 0.0, query_positions: None, kv_lengths: None }
-    }
-}
-
-/// Relative-position attention's settings; [`RelPosAttention::new`] fills in
-/// the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct RelPosAttention<'b> {
-    pub scale: f32,
-    /// Keys outside it are skipped, not masked.
-    pub window: Window,
-    /// The position embedding's row for distance zero.
-    pub relative_zero_index: usize,
-    pub logit_soft_cap: f32,
-    /// For what a window cannot say, such as streaming padding.
-    pub mask: Option<Value<'b>>,
-}
-
-impl RelPosAttention<'_> {
-    /// Full attention scaled by `scale`.
-    pub fn new(scale: f32) -> Self {
-        RelPosAttention { scale, window: Window::FULL, relative_zero_index: 0, logit_soft_cap: 0.0, mask: None }
+        Attention {
+            scale,
+            window: Window::CAUSAL,
+            logit_soft_cap: 0.0,
+            query_positions: None,
+            kv_lengths: None,
+            rel: None,
+            rel_zero_index: 0,
+            bias: None,
+        }
     }
 }
 
@@ -370,30 +368,15 @@ impl<'b> Value<'b> {
         a.attention.attn_logits_soft_cap = opts.logit_soft_cap;
         a.attention.has_query_positions = opts.query_positions.is_some().into();
         a.attention.has_kv_lengths = opts.kv_lengths.is_some().into();
+        a.attention.has_rel = opts.rel.is_some().into();
+        a.attention.has_bias = opts.bias.is_some().into();
+        a.attention.rel_zero_index = opts.rel_zero_index;
         let inputs: Vec<Value<'b>> =
-            [Some(self), Some(k), Some(v), opts.query_positions, opts.kv_lengths].into_iter().flatten().collect();
+            [Some(self), Some(k), Some(v), opts.query_positions, opts.kv_lengths, opts.rel, opts.bias]
+                .into_iter()
+                .flatten()
+                .collect();
         self.b.op(Op::AION_OP_ATTENTION, &inputs, a)
-    }
-
-    /// Relative-position multi-head attention; the head count is `self`'s
-    /// axis 2.
-    pub fn relpos_attention(
-        self,
-        k: Value<'b>,
-        v: Value<'b>,
-        pos_emb: Value<'b>,
-        bias_u: Value<'b>,
-        bias_v: Value<'b>,
-        opts: RelPosAttention<'b>,
-    ) -> Value<'b> {
-        let mut a = attr();
-        a.relpos_mha.scale = opts.scale;
-        a.relpos_mha.window = opts.window.to_c();
-        a.relpos_mha.relative_zero_index = opts.relative_zero_index;
-        a.relpos_mha.attn_logits_soft_cap = opts.logit_soft_cap;
-        let mut inputs = vec![self, k, v, pos_emb, bias_u, bias_v];
-        inputs.extend(opts.mask);
-        self.b.op(Op::AION_OP_RELPOS_MHA, &inputs, a)
     }
 
     /// Rotate `self` by `positions` (i32).

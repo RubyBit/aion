@@ -278,10 +278,16 @@ class Attention(Module):
 class RelPosSelfAttention(Module):
     """Relative-position multi-head self-attention (Transformer-XL / Conformer).
 
-    `pos_emb` is the already-projected `[heads, P, head_dim]` table — projecting
-    the sinusoidal table through `linear_pos` is a fold the converter does once, on
-    the host — and `pos_bias_u`/`pos_bias_v` are the two `[heads, head_dim]` learned
-    biases. `head_dim` comes off `pos_emb`, so it cannot disagree with it.
+    A score is `((q + u)·k_j + (q + v)·pos[zero + j - i]) * scale`: the content
+    term is ordinary attention of `q + u`, and the position term one matmul
+    against the table, which `Builder.attention` adds as its `rel` input.
+
+    `pos_emb` is the already-projected table laid out as that matmul reads it,
+    `[heads, head_dim, P]` — projecting the sinusoidal table through
+    `linear_pos` is a fold the converter does once, on the host — and
+    `pos_bias_u`/`pos_bias_v` are the two `[heads, head_dim]` learned biases, or
+    `None` for a model without them. `heads` and `head_dim` come off `pos_emb`,
+    so they cannot disagree with it.
 
     A `mask`, for what a window cannot say (streaming padding), is a graph value,
     so it is given per call (`attend`, `forward`), not held: a layer holds weights
@@ -295,8 +301,8 @@ class RelPosSelfAttention(Module):
         v: WeightArg,
         o: WeightArg,
         pos_emb: WeightArg,
-        pos_bias_u: WeightArg,
-        pos_bias_v: WeightArg,
+        pos_bias_u: Optional[WeightArg] = None,
+        pos_bias_v: Optional[WeightArg] = None,
         *,
         scale: float,
         window: AttentionWindow = AttentionWindow.FULL,
@@ -307,17 +313,17 @@ class RelPosSelfAttention(Module):
     ) -> None:
         self._layer_name = name
 
-        # `heads` and `head_dim` are pos_emb's dims 0 and 2; neither is declared
+        # `heads` and `head_dim` are pos_emb's dims 0 and 1; neither is declared
         # separately, so neither can disagree with the weights.
         pe = _shape_of(pos_emb)
         if len(pe) != 3:
-            raise ValueError(f"pos_emb must be [heads, P, head_dim], got {pe}")
+            raise ValueError(f"pos_emb must be [heads, head_dim, P], got {pe}")
 
         self.heads = int(pe[0])
-        self.head_dim = int(pe[2])
+        self.head_dim = int(pe[1])
         self.scale = float(scale)
         self.window = window
-        self.relative_zero_index = int(pe[1] // 2 if relative_zero_index is None else relative_zero_index)
+        self.relative_zero_index = int(pe[2] // 2 if relative_zero_index is None else relative_zero_index)
         self.attn_logits_soft_cap = float(attn_logits_soft_cap)
 
         self.q_proj = Linear(q, dtype=dtype)
@@ -325,8 +331,8 @@ class RelPosSelfAttention(Module):
         self.v_proj = Linear(v, dtype=dtype)
         self.o_proj = Linear(o, dtype=dtype)
         self.pos_emb = as_parameter(pos_emb, dtype=float32)
-        self.pos_bias_u = as_parameter(pos_bias_u, dtype=float32)
-        self.pos_bias_v = as_parameter(pos_bias_v, dtype=float32)
+        self.pos_bias_u = None if pos_bias_u is None else as_parameter(pos_bias_u, dtype=float32)
+        self.pos_bias_v = None if pos_bias_v is None else as_parameter(pos_bias_v, dtype=float32)
 
     def project(self, x: TensorRef) -> tuple[TensorRef, TensorRef, TensorRef]:
         """Q/K/V split into heads, `[batch, time, heads, head_dim]` each.
@@ -349,18 +355,19 @@ class RelPosSelfAttention(Module):
         self, q: TensorRef, k: TensorRef, v: TensorRef, mask: Optional[TensorRef] = None
     ) -> TensorRef:
         """Attend and project out. `k`/`v` may be longer than `q` along time — that
-        is what attending over cached history is."""
+        is what attending over cached history is. `mask` is `[query, key]`."""
         b = builder_of(q)
         with self._scoped(b):
-            att = b.relpos_mha(
-                q, k, v,
-                self.pos_emb.value(b, "pos_emb"),
-                self.pos_bias_u.value(b, "pos_bias_u"),
-                self.pos_bias_v.value(b, "pos_bias_v"),
-                mask,
+            q_u = q if self.pos_bias_u is None else q + self.pos_bias_u.value(b, "pos_bias_u")
+            q_v = q if self.pos_bias_v is None else q + self.pos_bias_v.value(b, "pos_bias_v")
+            # [batch, heads, query, P]: every query against every relative offset.
+            rel = b.matmul(q_v.permute(0, 2, 1, 3), self.pos_emb.value(b, "pos_emb"))
+            att = b.attention(
+                q_u, k, v,
+                rel=rel, rel_zero_index=self.relative_zero_index,
+                bias=None if mask is None else b.reshape(mask, (1, 1, *mask.dims)),
                 scale=self.scale,
                 window=self.window,
-                relative_zero_index=self.relative_zero_index,
                 attn_logits_soft_cap=self.attn_logits_soft_cap,
             )
             return self.o_proj(

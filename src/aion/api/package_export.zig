@@ -43,8 +43,8 @@ pub fn buildPackage(
 
     var initializers_list: std.ArrayList(package_file.Initializer) = .empty;
     errdefer initializers_list.deinit(allocator);
-    var slot_of = std.AutoHashMap(TensorId, u32).init(allocator);
-    defer slot_of.deinit();
+    var slot_of = std.hash_map.Auto(TensorId, u32).empty;
+    defer slot_of.deinit(allocator);
 
     // Serialize each parameter once and point its record at the slot. A weight shared by
     // two values is one slot, which is what `initializer_index` is for.
@@ -54,7 +54,7 @@ pub fn buildPackage(
             const init = try initializers.exportInitializer(allocator, store, tid);
             const new_slot: u32 = @intCast(initializers_list.items.len);
             try initializers_list.append(allocator, init);
-            try slot_of.put(tid, new_slot);
+            try slot_of.put(allocator, tid, new_slot);
             break :blk new_slot;
         };
         parts.values[idx].initializer_index = slot;
@@ -101,8 +101,8 @@ pub fn buildPackage(
 fn symbolMap(
     allocator: std.mem.Allocator,
     dim_symbols: []const package_file.DimSymbol,
-) !std.StringHashMapUnmanaged(u32) {
-    var out: std.StringHashMapUnmanaged(u32) = .{};
+) !std.hash_map.String(u32) {
+    var out: std.hash_map.String(u32) = .empty;
     errdefer out.deinit(allocator);
     for (dim_symbols, 0..) |sym, idx| try out.put(allocator, sym.name, @intCast(idx));
     return out;

@@ -33,10 +33,7 @@ pub fn detect() cpuid_root.CpuInfo {
         info.features.sme = (hwcaps2 & HWCAP2_SME) != 0;
         info.features.sme2 = (hwcaps2 & HWCAP2_SME2) != 0;
     } else if (builtin.os.tag == .windows) {
-        const kernel32 = struct {
-            extern "kernel32" fn IsProcessorFeaturePresent(feature: u32) callconv(std.os.windows.WINAPI) std.os.windows.BOOL;
-        };
-        info.features.dotprod = kernel32.IsProcessorFeaturePresent(43) != 0;
+        info.features.dotprod = std.os.windows.IsProcessorFeaturePresent(.ARM_V82_DP_INSTRUCTIONS_AVAILABLE);
     } else if (builtin.os.tag.isDarwin()) {
         info.features.dotprod = sysctlBool("hw.optional.arm.FEAT_DotProd");
         info.features.i8mm = sysctlBool("hw.optional.arm.FEAT_I8MM");

@@ -25,7 +25,7 @@
     .fingerprint = 0xadb784e22824f161, // Changing this has security and trust implications.
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.18.0-dev.1180+2e9bb03df",
+    .minimum_zig_version = "0.18.0-dev.1936+475c4cee8",
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
@@ -74,6 +74,14 @@
         .wgpu_macos_x86_64 = .{
             .url = "https://github.com/RubyBit/wgpu-native/releases/download/v29.0.4-experimental.2/wgpu-macos-x86_64-release.zip",
             .hash = "N-V-__8AANCrLQHYStZm53ZqbLvG9sRSR8zMRm7Lxh4y69-u",
+            .lazy = true,
+        },
+        // Translates `wgpu.h` to the `wgpu` Zig module (see `wgpuDependency` in
+        // build.zig), so only a GPU build fetches it. Its `main` branch tracks Zig
+        // master: move it with `.minimum_zig_version`.
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c#97e75c54c6a70c7edd0f80ed138c7501f7e6bfdb",
+            .hash = "translate_c-3.0.0-dev.5-Q_BUWrNrBwAUdJRx9GiviM-EpTLd5J3WfRCBdKTnevvD",
             .lazy = true,
         },
     },

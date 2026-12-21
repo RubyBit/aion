@@ -37,7 +37,7 @@ pub fn rewrite(
 pub const Rewriter = struct {
     gpa: std.mem.Allocator,
     g: *Graph,
-    remap: std.AutoHashMapUnmanaged(ValueId, ValueId) = .empty,
+    remap: std.hash_map.Auto(ValueId, ValueId) = .empty,
 
     /// The list being rewritten: 0 is the top-level schedule, `i + 1` is region `i`'s
     /// body. Owned by `rewrite`.

@@ -16,7 +16,7 @@ const TensorId = manager_mod.TensorId;
 pub const Error = editor_mod.Error;
 
 /// destination -> source. The destination borrows the source's backing.
-pub const AliasMap = std.AutoHashMap(TensorId, TensorId);
+pub const AliasMap = std.hash_map.Auto(TensorId, TensorId);
 
 /// Whether two tensors hold byte-identical layouts: every tensor is packed row-major,
 /// so a reshape changes only the shape its bytes are read with.
@@ -43,7 +43,7 @@ pub fn elide(ed: *Editor, map: *AliasMap) Error!void {
         // Follow a chain: if the source is itself an elided destination, borrow what it
         // borrows, keeping `aliasTensorBacking`'s one-level rule intact.
         const root = map.get(pair.src) orelse pair.src;
-        map.put(pair.dst, root) catch return error.OutOfMemory;
+        map.put(ed.gpa, pair.dst, root) catch return error.OutOfMemory;
         ed.kill(i);
     }
 }

@@ -1052,7 +1052,7 @@ pub fn compileGraph(
 
     try placement.place(allocator, mgr, &compiled, &owned_tensors, target.backendKind());
     var view_alias = try opt_mod.stepPasses(opt_ctx, &compiled, owned_tensors.items);
-    defer view_alias.deinit();
+    defer view_alias.deinit(opt_ctx.gpa);
     try workspace.plan(allocator, mgr, &compiled, owned_tensors.items, &view_alias);
     compiled.owned_tensors = try owned_tensors.toOwnedSlice(allocator);
     compiled.constant_tensors = try constant_tensors.toOwnedSlice(allocator);

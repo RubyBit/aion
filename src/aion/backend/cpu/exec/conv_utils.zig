@@ -118,7 +118,7 @@ pub fn addBiasRowsF32(
 /// A model's packed conv weights, shared by its concurrent runs (hence the lock).
 pub const ConvCache = struct {
     mutex: std.Io.Mutex = .init,
-    map: std.AutoHashMapUnmanaged(PackedWeightKey, PackedWeightEntry) = .empty,
+    map: std.hash_map.Auto(PackedWeightKey, PackedWeightEntry) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) ConvCache {

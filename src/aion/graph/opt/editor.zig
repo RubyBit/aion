@@ -36,9 +36,9 @@ pub const Editor = struct {
         list: step_uses.List,
     ) Error!Editor {
         var uses = try step_uses.collect(gpa, prog);
-        errdefer uses.deinit();
+        errdefer uses.deinit(gpa);
         var set = try step_uses.ownedSet(gpa, owned);
-        errdefer set.deinit();
+        errdefer set.deinit(gpa);
         const steps = step_uses.listSteps(prog, list);
         const drop = gpa.alloc(bool, steps.len) catch return error.OutOfMemory;
         @memset(drop, false);
@@ -55,8 +55,8 @@ pub const Editor = struct {
     }
 
     pub fn deinit(self: *Editor) void {
-        self.uses.deinit();
-        self.owned.deinit();
+        self.uses.deinit(self.gpa);
+        self.owned.deinit(self.gpa);
         self.gpa.free(self.drop);
         self.* = undefined;
     }

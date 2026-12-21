@@ -28,7 +28,7 @@ pub const Error = error{OutOfMemory};
 
 /// Every transpose's source, graph-wide: a weight is transposed once at the top
 /// level and read inside a `Loop` body.
-pub const Sources = std.AutoHashMapUnmanaged(ValueId, ValueId);
+pub const Sources = std.hash_map.Auto(ValueId, ValueId);
 
 pub fn transposeSources(gpa: std.mem.Allocator, g: *const Graph) Error!Sources {
     var sources: Sources = .empty;
@@ -58,9 +58,9 @@ pub const Folds = struct {
     /// Every transpose's source (the B fold), graph-wide.
     transposes: Sources,
     /// Every K-keeping permute's node (the A fold), by its output.
-    permutes: std.AutoHashMapUnmanaged(ValueId, Node) = .empty,
+    permutes: std.hash_map.Auto(ValueId, Node) = .empty,
     /// The views something other than a folding matmul reads.
-    still_read: std.AutoHashMapUnmanaged(ValueId, void) = .empty,
+    still_read: std.hash_map.Auto(ValueId, void) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, g: *const Graph) Error!Folds {
         var self: Folds = .{ .transposes = try transposeSources(gpa, g) };

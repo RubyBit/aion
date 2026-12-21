@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
             var q = base;
             // The architecture's generic model (LLVM "generic"; Zig 0.18 names it
             // `armv8a`), asked for by role so a rename cannot break the floor.
-            q.cpu_model = .{ .explicit = std.Target.Cpu.Model.generic(.aarch64) };
+            q.cpu_model = .{ .explicit = std.Target.Cpu.Model.generic(.aarch64).? };
             q.cpu_features_add = std.Target.Cpu.Feature.Set.empty;
             q.cpu_features_sub = std.Target.Cpu.Feature.Set.empty;
             q.cpu_features_add.addFeature(@backingInt(floor));
@@ -163,23 +163,8 @@ pub fn build(b: *std.Build) void {
     // unsupported target, or on the lazy-fetch's first pass (build re-runs once
     // fetched). `enable_gpu` follows this so the in-tree gpu code is only enabled
     // once its `wgpu` import is actually wired - never half-configured.
-    const wgpu_dep: ?WgpuDep = if (want_gpu) wgpuDependency(b, target) else null;
+    const wgpu_dep: ?WgpuDep = if (want_gpu) wgpuDependency(b, main_target, optimize) else null;
     const enable_gpu = wgpu_dep != null;
-
-    // Target used to translate `wgpu.h`. MSVC's <stdint.h> uses non-standard
-    // integer suffixes (e.g. `4294967295ui32`) that Zig's translate-c rejects, so
-    // when building for -windows-msvc we translate against the GNU libc headers
-    // instead. wgpu's public types are all fixed-width, so the generated bindings
-    // are ABI-identical to what MSVC would produce; only the header parse differs.
-    const wgpu_tc_target: std.Build.ResolvedTarget = blk: {
-        const t = main_target.result;
-        if (t.os.tag == .windows and t.abi == .msvc) {
-            var q = main_target.query;
-            q.abi = .gnu;
-            break :blk b.resolveTargetQuery(q);
-        }
-        break :blk main_target;
-    };
 
     // Expose a public Zig module for consumers (and our examples). With
     // multiversioning enabled this is the same portable-dispatch module shape as
@@ -213,13 +198,7 @@ pub fn build(b: *std.Build) void {
     // `backend/gpu/wgpu.zig`). `-Dgpu=false` keeps consumers fully CPU-only (the
     // `wgpu` import is never created).
     if (wgpu_dep) |wd| {
-        const translate = b.addTranslateC(.{
-            .root_source_file = wd.dep.path("include/webgpu/wgpu.h"),
-            .target = wgpu_tc_target,
-            .optimize = optimize,
-        });
-        translate.addIncludePath(wd.dep.path("include/webgpu"));
-        aion_mod.addImport("wgpu", translate.createModule());
+        aion_mod.addImport("wgpu", wd.bindings);
     }
 
     // Portable multiversioning: compile `kernels_export.zig` once per ISA tier.
@@ -321,13 +300,7 @@ pub fn build(b: *std.Build) void {
         lib_mod.addOptions("build_options", bo);
     }
     if (wgpu_dep) |wd| {
-        const translate_lib = b.addTranslateC(.{
-            .root_source_file = wd.dep.path("include/webgpu/wgpu.h"),
-            .target = wgpu_tc_target,
-            .optimize = optimize,
-        });
-        translate_lib.addIncludePath(wd.dep.path("include/webgpu"));
-        const wgpu_c = translate_lib.createModule();
+        const wgpu_c = wd.bindings;
         lib_mod.addImport("wgpu", wgpu_c);
 
         // The archive's only member that references wgpu-native symbols, holding
@@ -591,6 +564,8 @@ pub fn build(b: *std.Build) void {
 const WgpuDep = struct {
     dep: *std.Build.Dependency,
     os: std.Target.Os.Tag,
+    /// `wgpu.h` translated to Zig: the `wgpu` import of the modules that need it.
+    bindings: *std.Build.Module,
 
     /// Platform filename of the wgpu-native dynamic library within the dep's `lib/`.
     fn runtimeLibName(self: WgpuDep) []const u8 {
@@ -613,30 +588,35 @@ const WgpuDep = struct {
         } else {
             m.addLibraryPath(lib_dir);
             m.linkSystemLibrary("wgpu_native", .{ .preferred_link_mode = .dynamic, .use_pkg_config = .no });
-            // Absolute: the package path is relative to the build root, and a
-            // relative rpath resolves against wherever the binary is started.
-            const db = self.dep.builder;
-            const rel = db.root.joinString(db.allocator, "lib") catch @panic("OOM");
-            const abs = std.Io.Dir.cwd().realPathFileAlloc(db.graph.io, rel, db.allocator) catch
-                @panic("wgpu-native: cannot resolve the package's lib directory");
-            m.addRPath(db.graph.cwdRelativePath(abs));
+            // Absolute: a relative rpath resolves against wherever the binary is
+            // started.
+            m.addRPath(exe.step.owner.graph.cwdRelativePath(self.libDir(exe.step.owner)));
         }
+    }
+
+    /// The absolute path of the package's `lib/`.
+    fn libDir(self: WgpuDep, b: *std.Build) []const u8 {
+        const graph = b.graph;
+        const rel = self.dep.package.root.joinString(graph.arena, "lib") catch @panic("OOM");
+        return std.Io.Dir.cwd().realPathFileAlloc(graph.io, rel, graph.arena) catch
+            @panic("wgpu-native: cannot resolve the package's lib directory");
     }
 
     /// Windows has no rpath: the run finds `wgpu_native.dll` through PATH.
     fn prepareRun(self: WgpuDep, b: *std.Build, run: *std.Build.Step.Run) void {
         if (self.os != .windows) return;
-        const dir = self.dep.builder.root.joinString(b.allocator, "lib") catch @panic("OOM");
+        const dir = self.libDir(b);
         const env = run.getEnvMap();
         const path = if (env.get("PATH")) |old| b.fmt("{s};{s}", .{ dir, old }) else dir;
         env.put("PATH", path) catch @panic("OOM");
     }
 };
 
-/// Select the prebuilt wgpu-native package matching the build target. Lazy:
-/// returns null (triggering a fetch + build re-run) the first time, and null
-/// for unsupported target triples (with a helpful message).
-fn wgpuDependency(b: *std.Build, target: std.Build.ResolvedTarget) ?WgpuDep {
+/// Select the prebuilt wgpu-native package matching the build target, and
+/// translate its header with the translate-c package. Lazy: returns null
+/// (triggering a fetch + build re-run) the first time, and null for unsupported
+/// target triples (with a helpful message).
+fn wgpuDependency(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?WgpuDep {
     const t = target.result;
     const name: ?[]const u8 = switch (t.os.tag) {
         .windows => if (t.cpu.arch == .x86_64) "wgpu_windows_x86_64" else null,
@@ -656,8 +636,27 @@ fn wgpuDependency(b: *std.Build, target: std.Build.ResolvedTarget) ?WgpuDep {
         std.debug.print("gpu: no prebuilt wgpu-native for {s}-{s}\n", .{ @tagName(t.cpu.arch), @tagName(t.os.tag) });
         return null;
     };
-    const dep = b.lazyDependency(dep_name, .{}) orelse return null;
-    return .{ .dep = dep, .os = t.os.tag };
+    const dep = b.dependencyLazy(dep_name, .{}) catch return null;
+    const translate_c = b.dependencyLazy("translate_c", .{}) catch return null;
+    const Translator = (b.lazyImport(@This(), "translate_c") orelse return null).Translator;
+
+    // MSVC's <stdint.h> uses non-standard integer suffixes (e.g. `4294967295ui32`)
+    // that translate-c rejects, so for -windows-msvc the header is translated
+    // against the GNU libc headers instead. wgpu's public types are all
+    // fixed-width, so the bindings are ABI-identical to what MSVC would produce;
+    // only the header parse differs.
+    const tc_target = if (t.os.tag == .windows and t.abi == .msvc) gnu: {
+        var q = target.query;
+        q.abi = .gnu;
+        break :gnu b.resolveTargetQuery(q);
+    } else target;
+    const header = Translator.init(b, translate_c, .{
+        .c_source_file = dep.path("include/webgpu/wgpu.h"),
+        .target = tc_target,
+        .optimize = optimize,
+    });
+    header.addIncludePath(dep.path("include/webgpu"));
+    return .{ .dep = dep, .os = t.os.tag, .bindings = header.mod };
 }
 
 /// Keep the raw `zig test` runner workaround, but provide the generated options

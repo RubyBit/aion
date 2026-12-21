@@ -107,9 +107,9 @@ pub fn stepPasses(ctx: Ctx, prog: *Program, owned: []const TensorId) Error!Alias
     // releases it, so the stale placement entry has to go first.
     if (fused != 0) try placement.pruneOrphaned(ctx.gpa, prog);
 
-    if (!ctx.target.passes.contains(.alias_views)) return .init(ctx.gpa);
-    var map: AliasMap = .init(ctx.gpa);
-    errdefer map.deinit();
+    var map: AliasMap = .empty;
+    if (!ctx.target.passes.contains(.alias_views)) return map;
+    errdefer map.deinit(ctx.gpa);
     var list: usize = 0;
     while (list < step_uses.listCount(prog)) : (list += 1) {
         var ed = try Editor.init(ctx.gpa, ctx.mgr, prog, owned, list);

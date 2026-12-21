@@ -483,8 +483,7 @@ pub fn gemma4E2BDecode(
                 q,
                 k_cache[src].?,
                 v_cache[src].?,
-                positions,
-                visible_end,
+                .{ .query_positions = positions, .kv_lengths = visible_end },
                 1.0,
                 G4.window(layer),
                 0.0,
@@ -630,9 +629,9 @@ pub fn attnKindCount(kind: AttnKind) usize {
 // ---------------------------------------------------------------------------
 
 /// Count lowered steps by tag.
-pub fn stepHistogram(prog: *const aion.program.Program, counts: *std.StringHashMap(usize)) !void {
+pub fn stepHistogram(alloc: std.mem.Allocator, prog: *const aion.program.Program, counts: *std.hash_map.String(usize)) !void {
     for (prog.steps) |step| {
-        const gop = try counts.getOrPut(@tagName(step.op));
+        const gop = try counts.getOrPut(alloc, @tagName(step.op));
         if (!gop.found_existing) gop.value_ptr.* = 0;
         gop.value_ptr.* += 1;
     }
@@ -689,9 +688,9 @@ pub fn countNoopViews(mgr: *StorageManager, prog: *const aion.program.Program) s
 
 /// Print step counts in descending frequency.
 pub fn printStepHistogram(alloc: std.mem.Allocator, prog: *const aion.program.Program) !void {
-    var counts: std.StringHashMap(usize) = .init(alloc);
-    defer counts.deinit();
-    try stepHistogram(prog, &counts);
+    var counts: std.hash_map.String(usize) = .empty;
+    defer counts.deinit(alloc);
+    try stepHistogram(alloc, prog, &counts);
 
     const Row = struct { name: []const u8, n: usize };
     var rows: std.ArrayList(Row) = .empty;

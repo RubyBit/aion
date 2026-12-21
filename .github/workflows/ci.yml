@@ -18,7 +18,7 @@ concurrency:
 env:
   # Keep in sync with the version the repo is developed against
   # (build.zig.zon minimum_zig_version is a floor, not the pin).
-  ZIG_VERSION: 0.18.0-dev.1180+2e9bb03df
+  ZIG_VERSION: 0.18.0-dev.1936+475c4cee8
 
 jobs:
   test:

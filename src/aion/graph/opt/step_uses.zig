@@ -38,24 +38,24 @@ pub const Use = struct {
     list: ?List = null,
 };
 
-pub const Map = std.AutoHashMap(TensorId, Use);
+pub const Map = std.hash_map.Auto(TensorId, Use);
 
 /// Walk every list of the program once, recording each tensor's facts within its own.
 pub fn collect(allocator: std.mem.Allocator, prog: *const Program) Error!Map {
-    var uses: Map = .init(allocator);
-    errdefer uses.deinit();
+    var uses: Map = .empty;
+    errdefer uses.deinit(allocator);
     var list: List = 0;
     while (list < listCount(prog)) : (list += 1) {
-        try gather(&uses, listSteps(prog, list), list);
+        try gather(allocator, &uses, listSteps(prog, list), list);
     }
     return uses;
 }
 
-fn gather(uses: *Map, steps: []PlacedStep, list: List) Error!void {
+fn gather(allocator: std.mem.Allocator, uses: *Map, steps: []PlacedStep, list: List) Error!void {
     for (steps, 0..) |*placed, i| {
         const walk = executable.tensorUses(&placed.op);
         for (walk.slice()) |use| {
-            const gop = uses.getOrPut(use.id.*) catch return error.OutOfMemory;
+            const gop = uses.getOrPut(allocator, use.id.*) catch return error.OutOfMemory;
             if (!gop.found_existing) gop.value_ptr.* = .{ .list = list };
             const u = gop.value_ptr;
             const own = u.list orelse continue; // already crosses lists
@@ -81,13 +81,13 @@ fn gather(uses: *Map, steps: []PlacedStep, list: List) Error!void {
     }
 }
 
-pub const OwnedSet = std.AutoHashMap(TensorId, void);
+pub const OwnedSet = std.hash_map.Auto(TensorId, void);
 
 /// The tensors the compiler owns: workspace it may re-point, re-slot or release.
 /// Inputs, parameters and model state are deliberately absent.
 pub fn ownedSet(allocator: std.mem.Allocator, owned: []const TensorId) Error!OwnedSet {
-    var set: OwnedSet = .init(allocator);
-    errdefer set.deinit();
-    for (owned) |id| set.put(id, {}) catch return error.OutOfMemory;
+    var set: OwnedSet = .empty;
+    errdefer set.deinit(allocator);
+    for (owned) |id| set.put(allocator, id, {}) catch return error.OutOfMemory;
     return set;
 }

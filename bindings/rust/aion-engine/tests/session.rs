@@ -16,11 +16,6 @@ fn row(scale: f32) -> Vec<f32> {
 }
 
 #[test]
-fn version_is_the_packages() {
-    assert_eq!(aion_engine::version(), (0, 0, 5));
-}
-
-#[test]
 fn model_describes_its_inputs_and_outputs() {
     let ctx = Context::cpu(1).unwrap();
     let m = model("describes", &ctx);

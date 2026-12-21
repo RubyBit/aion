@@ -96,7 +96,7 @@ pub fn collectInputRoles(
     allocator: std.mem.Allocator,
     inputs: []const package_file.NamedValue,
     decls: []const types_mod.InputRoleDecl,
-    symbol_map: *const std.StringHashMapUnmanaged(u32),
+    symbol_map: *const std.hash_map.String(u32),
 ) ![]package_file.InputRole {
     if (decls.len == 0) return &[_]package_file.InputRole{};
     const out = try allocator.alloc(package_file.InputRole, decls.len);

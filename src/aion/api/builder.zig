@@ -65,28 +65,28 @@ pub const Builder = struct {
     // Every bound parameter, and where it came from. This is what distinguishes a
     // model weight from a constant the Builder had to invent, structurally rather
     // than by inspecting names.
-    params: std.AutoHashMapUnmanaged(ValueId, ParamKind) = .{},
+    params: std.hash_map.Auto(ValueId, ParamKind) = .empty,
     // Every tensor bound as a weight, and what it was bound as: one tensor is one
     // weight whatever names it is bound under. Tensor ids are never reused, so a key
     // stays this weight's after its tensor is gone.
-    weights: std.AutoHashMapUnmanaged(WeightKey, ValueId) = .{},
+    weights: std.hash_map.Auto(WeightKey, ValueId) = .empty,
     // Every weight's name: one name is one weight.
-    weight_names: std.StringHashMapUnmanaged(void) = .{},
+    weight_names: std.hash_map.String(void) = .empty,
 
     // Weights the builder quantizes itself (see `ParamOptions.quantize`), keyed by
     // the input they occupy: pending until an op reading them fixes their axis.
-    quantized: std.AutoArrayHashMapUnmanaged(ValueId, QuantizedParam) = .{},
+    quantized: std.array_hash_map.Auto(ValueId, QuantizedParam) = .empty,
     // Transposes of those weights, view -> weight: a reader of the view fixes the
     // weight's axis, swapped (`x @ wᵀ` over a `[N, K]` weight blocks it along K).
-    quantized_transposes: std.AutoHashMapUnmanaged(ValueId, ValueId) = .{},
+    quantized_transposes: std.hash_map.Auto(ValueId, ValueId) = .empty,
     // How many nodes of the root list and of the open region `bindReaders` has seen.
     readers_seen: struct { root: usize = 0, region: usize = 0 } = .{},
 
     // Cached synthesized constants, so a model that needs the same identity vector
     // or scalar in 35 places binds it once. Keyed by width / by f32 bit pattern.
-    zero_vecs: std.AutoHashMapUnmanaged(usize, ValueId) = .{},
-    one_vecs: std.AutoHashMapUnmanaged(usize, ValueId) = .{},
-    scalars: std.AutoHashMapUnmanaged(u32, ValueId) = .{},
+    zero_vecs: std.hash_map.Auto(usize, ValueId) = .empty,
+    one_vecs: std.hash_map.Auto(usize, ValueId) = .empty,
+    scalars: std.hash_map.Auto(u32, ValueId) = .empty,
 
     // Symbolic dims used in view-op attributes (reshape new_shape / slice lens).
     // `tensor` is the view op's *output* value; `axis` indexes the attr dim; the
@@ -712,7 +712,7 @@ pub const Builder = struct {
 
     fn filledVec(
         self: *Self,
-        cache: *std.AutoHashMapUnmanaged(usize, ValueId),
+        cache: *std.hash_map.Auto(usize, ValueId),
         dim: usize,
         value: f32,
         comptime name_fmt: []const u8,

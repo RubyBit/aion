@@ -665,7 +665,7 @@ const WriteCursor = struct {
 
 const StringInterner = struct {
     allocator: std.mem.Allocator,
-    map: std.StringHashMapUnmanaged(u32) = .{},
+    map: std.hash_map.String(u32) = .empty,
     items: std.ArrayList([]const u8) = .empty,
 
     fn init(allocator: std.mem.Allocator) StringInterner {

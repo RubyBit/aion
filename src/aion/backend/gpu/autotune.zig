@@ -68,7 +68,8 @@ const MAX_RUNS: usize = 256;
 const ROUNDS: usize = 4;
 
 pub const Tuner = struct {
-    choices: std.AutoHashMap(Key, usize),
+    allocator: std.mem.Allocator,
+    choices: std.hash_map.Auto(Key, usize) = .empty,
     /// Concurrent runs share the choices. A run that has to time a problem holds
     /// it for the trials: tuning happens once per problem class, and two runs
     /// timing at once would only skew each other's numbers.
@@ -79,11 +80,11 @@ pub const Tuner = struct {
     pinned: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Tuner {
-        return .{ .choices = .init(allocator) };
+        return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *Tuner) void {
-        self.choices.deinit();
+        self.choices.deinit(self.allocator);
     }
 
     /// Problems tuned so far in `family`.
@@ -131,7 +132,7 @@ pub const Tuner = struct {
             frame.flushInPlace() catch return error.ExecutionFailed;
             best = try fastest(ctx, key, candidates, cand);
         }
-        if (best) |idx| self.choices.put(key, idx) catch {}; // remembering is best-effort
+        if (best) |idx| self.choices.put(self.allocator, key, idx) catch {}; // remembering is best-effort
         return best;
     }
 };

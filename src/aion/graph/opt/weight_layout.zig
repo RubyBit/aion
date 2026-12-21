@@ -75,7 +75,7 @@ pub const Rule = struct {
 
         // A row lookup of a weight a matmul re-lays reads the re-laid copy too, so
         // the source is left unread and freed instead of kept beside it.
-        var laid_rows: std.AutoHashMapUnmanaged(TensorId, void) = .empty;
+        var laid_rows: std.hash_map.Auto(TensorId, void) = .empty;
         defer laid_rows.deinit(rw.gpa);
         for (rw.input()) |node| {
             const c = candidate(rw.g, self.mgr, self.target, self.sources, node) orelse continue;

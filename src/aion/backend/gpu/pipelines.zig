@@ -48,8 +48,8 @@ pub const Built = struct {
 pub const Pipelines = struct {
     gpu: *wgpu.Gpu,
     allocator: std.mem.Allocator,
-    modules: std.StringHashMap(c.WGPUShaderModule), // key: kernel name
-    entries: std.StringHashMap(Built), // key: "<kernel>\x00<entry>" (owned)
+    modules: std.hash_map.String(c.WGPUShaderModule) = .empty, // key: kernel name
+    entries: std.hash_map.String(Built) = .empty, // key: "<kernel>\x00<entry>" (owned)
     /// The runtime checks modules are compiled with (see the module doc).
     checks: c.WGPUShaderRuntimeChecks,
     /// Names and sources of the kernels generated at run time (`getGenerated`),
@@ -64,8 +64,6 @@ pub const Pipelines = struct {
         return .{
             .gpu = gpu,
             .allocator = allocator,
-            .modules = std.StringHashMap(c.WGPUShaderModule).init(allocator),
-            .entries = std.StringHashMap(Built).init(allocator),
             .checks = if (env.flagEnabled("AION_GPU_SHADER_CHECKS"))
                 c.WGPUShaderRuntimeChecks_BoundsChecks | c.WGPUShaderRuntimeChecks_ForceLoopBounding
             else
@@ -80,10 +78,10 @@ pub const Pipelines = struct {
             fns.wgpuComputePipelineRelease(e.value_ptr.pipeline);
             self.allocator.free(e.key_ptr.*);
         }
-        self.entries.deinit();
+        self.entries.deinit(self.allocator);
         var mit = self.modules.valueIterator();
         while (mit.next()) |m| fns.wgpuShaderModuleRelease(m.*);
-        self.modules.deinit();
+        self.modules.deinit(self.allocator);
         for (self.generated.items) |bytes| self.allocator.free(bytes);
         self.generated.deinit(self.allocator);
         self.* = undefined;
@@ -97,7 +95,7 @@ pub const Pipelines = struct {
         var smd: c.WGPUShaderModuleDescriptor = std.mem.zeroes(c.WGPUShaderModuleDescriptor);
         smd.nextInChain = &w.chain;
         const m = fns.wgpuDeviceCreateShaderModuleTrusted(self.gpu.device, &smd, self.checks) orelse return error.ExecutionFailed;
-        self.modules.put(kernel.name, m) catch return error.ExecutionFailed;
+        self.modules.put(self.allocator, kernel.name, m) catch return error.ExecutionFailed;
         return m;
     }
 
@@ -146,7 +144,7 @@ pub const Pipelines = struct {
             fns.wgpuComputePipelineRelease(pipeline);
             return error.ExecutionFailed;
         };
-        self.entries.put(owned_key, built) catch {
+        self.entries.put(self.allocator, owned_key, built) catch {
             self.allocator.free(owned_key);
             fns.wgpuBindGroupLayoutRelease(bgl);
             fns.wgpuComputePipelineRelease(pipeline);

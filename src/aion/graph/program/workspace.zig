@@ -61,8 +61,8 @@ pub fn plan(
 ) PlanError!void {
     if (owned.len == 0) return;
 
-    var by_id: std.AutoHashMap(TensorId, usize) = .init(allocator);
-    defer by_id.deinit();
+    var by_id: std.hash_map.Auto(TensorId, usize) = .empty;
+    defer by_id.deinit(allocator);
     const intervals = allocator.alloc(Interval, owned.len) catch return error.OutOfMemory;
     defer allocator.free(intervals);
     for (owned, 0..) |id, i| {
@@ -73,12 +73,12 @@ pub fn plan(
             .preserve_contents = preserve_contents,
         };
         mgr.markWorkspaceTensor(id) catch return error.InvalidArgument;
-        by_id.put(id, i) catch return error.OutOfMemory;
+        by_id.put(allocator, id, i) catch return error.OutOfMemory;
     }
 
     const Liveness = struct {
         prog: *Program,
-        by_id: *const std.AutoHashMap(TensorId, usize),
+        by_id: *const std.hash_map.Auto(TensorId, usize),
         intervals: []Interval,
         visiting: []bool,
         tick: usize = 0,
@@ -434,8 +434,8 @@ test "workspace planner grows capacity for disjoint lifetimes in one domain" {
         allocator.free(prog.workspace_slots);
     }
 
-    var no_alias: alias_views.AliasMap = .init(allocator);
-    defer no_alias.deinit();
+    var no_alias: alias_views.AliasMap = .empty;
+    defer no_alias.deinit(allocator);
     try plan(allocator, &mgr, &prog, &owned, &no_alias);
     try std.testing.expectEqual(@as(usize, 3), prog.workspace_slots.len);
     try std.testing.expect((try mgr.physicalBackingId(b)) != b);
@@ -485,9 +485,9 @@ test "workspace planner holds an aliased source's slot exactly until its last vi
         allocator.free(prog.workspace_slots);
     }
 
-    var alias: alias_views.AliasMap = .init(allocator);
-    defer alias.deinit();
-    try alias.put(view, src);
+    var alias: alias_views.AliasMap = .empty;
+    defer alias.deinit(allocator);
+    try alias.put(allocator, view, src);
     try plan(allocator, &mgr, &prog, &owned, &alias);
 
     const src_slot = try mgr.physicalBackingId(src);
@@ -550,8 +550,8 @@ test "workspace planner isolates loop-body reuse from the enclosing schedule" {
         allocator.free(prog.workspace_slots);
     }
 
-    var no_alias: alias_views.AliasMap = .init(allocator);
-    defer no_alias.deinit();
+    var no_alias: alias_views.AliasMap = .empty;
+    defer no_alias.deinit(allocator);
     try plan(allocator, &mgr, &prog, &owned, &no_alias);
     try std.testing.expectEqual(@as(usize, 3), prog.workspace_slots.len);
     try std.testing.expect((try mgr.physicalBackingId(outer_tmp)) != try mgr.physicalBackingId(body_a));

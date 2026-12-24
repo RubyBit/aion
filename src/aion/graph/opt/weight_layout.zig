@@ -140,7 +140,6 @@ fn candidate(g: *const Graph, mgr: *const StorageManager, target: Target, source
     // The NT lowering has a q8 kernel only; any other quantized B would lower to
     // an op the backend cannot run.
     if (t.dtype != .q8_0) return null;
-    const info = t.dtype.info();
     // The NT lowering takes a rank-2 B only, and reads its rows, so a batched
     // weight has no `[n, k]` form to move to.
     if (t.rank != 2) return null;
@@ -150,13 +149,11 @@ fn candidate(g: *const Graph, mgr: *const StorageManager, target: Target, source
         // cannot take it would be copied into the layout it already has.
         if (t.quant_axis != 1) return null;
         const k_nt: usize = t.shape[1];
-        if (k_nt % info.block_elems != 0) return null;
         if (orderFor(target, t.shape[0]) != target.quant_block_order or target.quant_block_order == .row_major) return null;
         return .{ .b_tid = b_tid, .dtype = t.dtype, .k = k_nt, .n = t.shape[0], .already_nt = true };
     }
     if (t.quant_axis != 0) return null;
     const k: usize = t.shape[0];
-    if (k % info.block_elems != 0) return null;
     // A target reads its own grouping fastest; a weight that cannot take it stays
     // as it is rather than moving to a layout the target never asked for.
     if (orderFor(target, t.shape[1]) != target.quant_block_order) return null;
@@ -257,13 +254,12 @@ fn relayoutWith(
     const from_nt = src.quant_axis == 1;
     const k: usize = if (from_nt) src.shape[1] else src.shape[0];
     const n: usize = if (from_nt) src.shape[0] else src.shape[1];
-    if (k % info.block_elems != 0) return Error.InvalidArgument;
 
     const order = orderFor(target, n);
     if (from_nt and order == .row_major) return Error.InvalidArgument;
     if (mgr.derivedFind(order, target.device, source)) |tid| return tid;
 
-    const blocks: usize = k / info.block_elems;
+    const blocks: usize = info.blocks(k);
     const bb: usize = info.block_bytes;
     const row_bytes = blocks * bb;
     // Every block of the result is written below, so its bytes start unfilled.
@@ -298,7 +294,7 @@ fn relayoutWith(
     while (first < n) {
         const count = @min(if (host) step_rows else @min(step_rows, dev_step), n - first);
         const base = if (from_nt and in_place == null) first * blocks else 0;
-        if (from_nt and in_place == null) try mgr.readQuantBlocksAtPlacement(source, base, in_buf[0 .. count * row_bytes]);
+        if (from_nt and in_place == null) try mgr.readAtPlacement(source, base * bb, in_buf[0 .. count * row_bytes]);
         // Through the order: the step starts on a group, so its offsets are the result's.
         const dst = if (host) out_t.data[first * row_bytes ..][0 .. count * row_bytes] else out_buf[0 .. count * row_bytes];
         const job: RelayJob = .{ .dst = dst, .src = in_place orelse in_buf, .view = view, .first = first, .base = base };

@@ -137,9 +137,21 @@ impl Default for Conv2d {
     }
 }
 
-/// 2-D max pooling, NHWC. Padding is negative infinity; NaNs propagate.
+/// What a pooling window becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MaxPool2d {
+pub enum PoolKind {
+    /// The largest element. Padding is negative infinity; NaNs propagate.
+    Max,
+    /// The mean, with padding counted as zeros.
+    Avg,
+    /// The mean of the elements inside the input alone.
+    AvgUnpadded,
+}
+
+/// 2-D pooling, NHWC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pool2d {
+    pub kind: PoolKind,
     /// Height, width.
     pub kernel: (usize, usize),
     pub stride: (usize, usize),
@@ -152,10 +164,11 @@ pub struct MaxPool2d {
     pub ceil_mode: bool,
 }
 
-impl MaxPool2d {
+impl Pool2d {
     /// A `height` × `width` kernel, stride and dilation 1, no padding.
-    pub fn new(height: usize, width: usize) -> MaxPool2d {
-        MaxPool2d {
+    pub fn new(kind: PoolKind, height: usize, width: usize) -> Pool2d {
+        Pool2d {
+            kind,
             kernel: (height, width),
             stride: (1, 1),
             dilation: (1, 1),
@@ -293,6 +306,15 @@ impl<'b> Value<'b> {
         self.unary(Un::AION_UNARY_COS)
     }
 
+    /// To the nearest integer, halves to the even one.
+    pub fn round(self) -> Value<'b> {
+        self.unary(Un::AION_UNARY_ROUND)
+    }
+
+    pub fn floor(self) -> Value<'b> {
+        self.unary(Un::AION_UNARY_FLOOR)
+    }
+
     /// The larger of `self` and `other`, element by element; operands broadcast.
     pub fn maximum(self, other: Value<'b>) -> Value<'b> {
         self.binary(Bin::AION_BINARY_MAX, other)
@@ -416,20 +438,25 @@ impl<'b> Value<'b> {
         self.b.op(Op::AION_OP_CONV2D, &inputs, a)
     }
 
-    pub fn max_pool2d(self, opts: MaxPool2d) -> Value<'b> {
+    pub fn pool2d(self, opts: Pool2d) -> Value<'b> {
         let mut a = attr();
-        a.maxpool2d.kernel_h = opts.kernel.0;
-        a.maxpool2d.kernel_w = opts.kernel.1;
-        a.maxpool2d.stride_h = opts.stride.0;
-        a.maxpool2d.stride_w = opts.stride.1;
-        a.maxpool2d.dilation_h = opts.dilation.0;
-        a.maxpool2d.dilation_w = opts.dilation.1;
-        a.maxpool2d.pad_top = opts.pad_h.0;
-        a.maxpool2d.pad_bottom = opts.pad_h.1;
-        a.maxpool2d.pad_left = opts.pad_w.0;
-        a.maxpool2d.pad_right = opts.pad_w.1;
-        a.maxpool2d.ceil_mode = opts.ceil_mode.into();
-        self.b.op(Op::AION_OP_MAXPOOL2D, &[self], a)
+        a.pool2d.kind = match opts.kind {
+            PoolKind::Max => sys::AionPoolKind::AION_POOL_MAX,
+            PoolKind::Avg => sys::AionPoolKind::AION_POOL_AVG,
+            PoolKind::AvgUnpadded => sys::AionPoolKind::AION_POOL_AVG_UNPADDED,
+        };
+        a.pool2d.kernel_h = opts.kernel.0;
+        a.pool2d.kernel_w = opts.kernel.1;
+        a.pool2d.stride_h = opts.stride.0;
+        a.pool2d.stride_w = opts.stride.1;
+        a.pool2d.dilation_h = opts.dilation.0;
+        a.pool2d.dilation_w = opts.dilation.1;
+        a.pool2d.pad_top = opts.pad_h.0;
+        a.pool2d.pad_bottom = opts.pad_h.1;
+        a.pool2d.pad_left = opts.pad_w.0;
+        a.pool2d.pad_right = opts.pad_w.1;
+        a.pool2d.ceil_mode = opts.ceil_mode.into();
+        self.b.op(Op::AION_OP_POOL2D, &[self], a)
     }
 
     /// The STFT of `self` under `window`.
@@ -638,9 +665,14 @@ impl<'b> Value<'b> {
         self.b.op(Op::AION_OP_GATHER, &[self, indices], a)
     }
 
-    /// `self` with row `index` (i32 `[1]`) replaced by `src`.
-    pub fn scatter_row(self, index: Value<'b>, src: Value<'b>) -> Value<'b> {
-        self.b.op(Op::AION_OP_SCATTER_ROW, &[self, index, src], attr())
+    /// `self` with `updates` written where [`gather`](Value::gather) with the same
+    /// arguments reads. `updates` has that gather's shape, and may leave out axes of
+    /// length one. Which of two updates to one place wins is unspecified.
+    pub fn scatter(self, indices: Value<'b>, updates: Value<'b>, axis: i32, batch_dims: usize) -> Value<'b> {
+        let mut a = attr();
+        a.gather.axis = axis;
+        a.gather.batch_dims = batch_dims;
+        self.b.op(Op::AION_OP_SCATTER, &[self, indices, updates], a)
     }
 
     /// The cache `self`, `[batch, time, heads, dim]`, with `new`

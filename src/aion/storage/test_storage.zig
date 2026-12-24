@@ -195,7 +195,7 @@ test "storage file: cast and matmul nodes roundtrip through write/parse" {
 
     const file = try createTestFile(tmp.dir, "cast_mm.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);
@@ -340,7 +340,7 @@ test "storage file: if/loop control-flow nodes roundtrip through write/parse" {
 
     const file = try createTestFile(tmp.dir, "ctrl_flow.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);
@@ -506,7 +506,7 @@ test "storage file: model package write/parse roundtrip" {
 
     const file = try createTestFile(tmp.dir, "model.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);
@@ -594,7 +594,7 @@ test "storage file: a norm's normalized_shape can be free" {
     defer tmp.cleanup();
     const file = try createTestFile(tmp.dir, "free_norm.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);
@@ -643,7 +643,7 @@ test "storage file: dim expressions evaluate after parse" {
     defer tmp.cleanup();
     const file = try createTestFile(tmp.dir, "dyn.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);
@@ -754,7 +754,7 @@ test "storage file: input roles roundtrip through write/parse" {
     defer tmp.cleanup();
     const file = try createTestFile(tmp.dir, "roles.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);
@@ -777,7 +777,7 @@ test "storage file: package without input roles parses to empty slice" {
     defer tmp.cleanup();
     const file = try createTestFile(tmp.dir, "noroles.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
 
     const bytes = try package_file.readAlloc(allocator, file);
     defer allocator.free(bytes);

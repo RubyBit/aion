@@ -236,6 +236,22 @@ def _decode_ids(tokenizer: Optional[_Tokenizer], ids: Iterable[int]) -> str:
     return str(tokenizer.decode(list(ids)))
 
 
+# Inputs with one entry per prompt token, along axis 1.
+PER_TOKEN_INPUTS = ("tokens", "text_embedding_mask", "image_embed_map", "audio_embed_map")
+
+
+def _prefill(session, inputs: dict[str, np.ndarray], chunk: int) -> None:
+    """Run a prompt `chunk` tokens at a time; the last run's outputs are the prompt's.
+
+    A run's working memory grows with the tokens in it, and past a few hundred they
+    run no faster for being together. The session carries the caches and the position
+    from one run to the next, so the pieces add up to the same prompt.
+    """
+    for start in range(0, inputs["tokens"].shape[1], chunk):
+        piece = {name: inputs[name][:, start:start + chunk] for name in PER_TOKEN_INPUTS}
+        session.run({**inputs, **piece}, outputs=())
+
+
 def _ns_to_ms(ns: int) -> float:
     return float(ns) / 1.0e6
 
@@ -583,6 +599,12 @@ def main() -> None:
         help="Open the template's thinking channel (<|think|>) in the system turn.",
     )
     p.add_argument("--thread-count", type=int, default=1, help="Context thread count (default: 1)")
+    p.add_argument(
+        "--prefill-chunk",
+        type=int,
+        default=256,
+        help="Tokens of a text prompt to run at a time [default: 256]",
+    )
     add_device_args(p)
     p.add_argument("--timing", action="store_true", help="Print per-stage timing and throughput")
     p.add_argument("--timing-json", action="store_true", help="Emit one structured aion.model_timing.v1 JSON line")
@@ -620,6 +642,8 @@ def main() -> None:
 
     if args.max_new_tokens <= 0:
         raise SystemExit("--max-new-tokens must be > 0")
+    if args.prefill_chunk <= 0:
+        raise SystemExit("--prefill-chunk must be > 0")
     if args.global_cache_capacity <= 0:
         raise SystemExit("--global-cache-capacity must be > 0")
 
@@ -740,7 +764,10 @@ def main() -> None:
         # ---- Prefill ----
         print(f"prefill: tokens={s0}")
         t0_prefill_run_ns = time.perf_counter_ns()
-        session.run(prefill_inputs, outputs=())
+        # The image and audio towers run whenever their input is present, so a prompt
+        # with either goes in whole rather than encoding it again for every piece.
+        media = args.image is not None or args.audio is not None
+        _prefill(session, prefill_inputs, s0 if media else args.prefill_chunk)
         prefill_run_ns = time.perf_counter_ns() - t0_prefill_run_ns
 
         # No cache bookkeeping: the shared aliased slots already hold prefill's

@@ -7,7 +7,7 @@
 
 use super::{Layer, named, scoped};
 use crate::Error;
-use crate::graph::{self, Value, Weight};
+use crate::graph::{self, PoolKind, Value, Weight};
 
 /// `y = alpha * x @ wᵀ (+ bias)`, with `w` as `[out, in]`: the layout torch and
 /// GGUF store, so a checkpoint's weight binds as it is. The transposed read is
@@ -256,29 +256,29 @@ impl Layer for Conv2d {
     }
 }
 
-/// 2-D max pooling, NHWC. It holds no weights, so it has no name.
+/// 2-D pooling, NHWC. It holds no weights, so it has no name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct MaxPool2d {
-    pub opts: graph::MaxPool2d,
+pub struct Pool2d {
+    pub opts: graph::Pool2d,
 }
 
-impl MaxPool2d {
+impl Pool2d {
     /// A `height` × `width` window, moved by its own size.
-    pub fn new(height: usize, width: usize) -> MaxPool2d {
-        let mut opts = graph::MaxPool2d::new(height, width);
+    pub fn new(kind: PoolKind, height: usize, width: usize) -> Pool2d {
+        let mut opts = graph::Pool2d::new(kind, height, width);
         opts.stride = (height, width);
-        MaxPool2d { opts }
+        Pool2d { opts }
     }
 
-    pub fn opts(mut self, opts: graph::MaxPool2d) -> MaxPool2d {
+    pub fn opts(mut self, opts: graph::Pool2d) -> Pool2d {
         self.opts = opts;
         self
     }
 }
 
-impl Layer for MaxPool2d {
+impl Layer for Pool2d {
     fn forward<'b>(&self, x: Value<'b>) -> Value<'b> {
-        x.max_pool2d(self.opts)
+        x.pool2d(self.opts)
     }
 
     fn has_weights(&self) -> bool {

@@ -260,9 +260,7 @@ class DepthwiseConv1D(Conv1D):
         )
 
 
-class MaxPool2D(Module):
-    """NHWC max pooling; stride defaults to kernel size."""
-
+class _Pool2D(Module):
     def __init__(self, kernel_size: int | tuple[int, int], *,
                  stride: int | tuple[int, int] | None = None,
                  dilation: int | tuple[int, int] = 1,
@@ -270,19 +268,33 @@ class MaxPool2D(Module):
                  ceil_mode: bool = False):
         def pair(value):
             return (value, value) if isinstance(value, int) else value
-        self.kernel = pair(kernel_size)
-        self.stride = self.kernel if stride is None else pair(stride)
-        self.dilation = pair(dilation)
-        self.padding = padding
-        self.ceil_mode = ceil_mode
+        kernel = pair(kernel_size)
+        stride = kernel if stride is None else pair(stride)
+        dilation = pair(dilation)
+        self.window = dict(
+            kernel_h=kernel[0], kernel_w=kernel[1], stride_h=stride[0], stride_w=stride[1],
+            dilation_h=dilation[0], dilation_w=dilation[1],
+            pad_top=padding[0], pad_bottom=padding[1], pad_left=padding[2], pad_right=padding[3],
+            ceil_mode=ceil_mode)
+
+
+class MaxPool2D(_Pool2D):
+    """NHWC max pooling; stride defaults to kernel size, padding is `(top, bottom, left, right)`."""
 
     def forward(self, x: TensorRef) -> TensorRef:
-        return builder_of(x).max_pool2d(
-            x, *self.kernel, stride_h=self.stride[0], stride_w=self.stride[1],
-            dilation_h=self.dilation[0], dilation_w=self.dilation[1],
-            pad_top=self.padding[0], pad_bottom=self.padding[1],
-            pad_left=self.padding[2], pad_right=self.padding[3],
-            ceil_mode=self.ceil_mode)
+        return builder_of(x).max_pool2d(x, **self.window)
+
+
+class AvgPool2D(_Pool2D):
+    """NHWC average pooling, set up like `MaxPool2D`. Padding counts as zeros, or with
+    `count_include_pad=False` not at all."""
+
+    def __init__(self, kernel_size: int | tuple[int, int], *, count_include_pad: bool = True, **window):
+        super().__init__(kernel_size, **window)
+        self.count_include_pad = count_include_pad
+
+    def forward(self, x: TensorRef) -> TensorRef:
+        return builder_of(x).avg_pool2d(x, **self.window, count_include_pad=self.count_include_pad)
 
 
 class Conv2D(Module):
@@ -329,6 +341,8 @@ class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
 
     Weights are Aion-native: `w_ih [input, 4h]`, `w_hh [h, 4h]`, biases `[4h]`.
     Built from matmuls and elementwise ops: there is no LSTM op.
+
+    Pass ``dtype=aion.q8_0`` to quantize both weights in the core (biases stay float).
     """
 
     def __init__(
@@ -339,6 +353,7 @@ class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
         b_hh: Optional[WeightArg] = None,
         *,
         name: Optional[str] = None,
+        dtype: DTypeLike = float32,
     ) -> None:
         self._layer_name = name
         if (b_ih is None) != (b_hh is None):
@@ -356,8 +371,8 @@ class LSTMCell(Module["tuple[TensorRef, TensorRef]"]):
 
         self.input_size = int(ih[0])
         self.hidden_size = hidden
-        self.weight_ih = as_parameter(w_ih, dtype=float32)
-        self.weight_hh = as_parameter(w_hh, dtype=float32)
+        self.weight_ih = as_parameter(w_ih, dtype=dtype)
+        self.weight_hh = as_parameter(w_hh, dtype=dtype)
         self.bias_ih = as_parameter(b_ih, dtype=float32) if b_ih is not None else None
         self.bias_hh = as_parameter(b_hh, dtype=float32) if b_hh is not None else None
 

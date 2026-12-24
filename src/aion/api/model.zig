@@ -201,7 +201,8 @@ pub const Model = struct {
     template: template_mod.Template,
     template_owner: TemplateOwner,
     /// This model's weights, keyed by graph value. One representation for both sources
-    /// (see `model/params.zig`).
+    /// (see `model/params.zig`). Programs are compiled per shape and can be evicted, so
+    /// this, not any one program, is what keeps the weights alive.
     params: Params,
     input_signatures: []SignatureInfo,
     output_signatures: []SignatureInfo,
@@ -244,8 +245,7 @@ pub const Model = struct {
         for (self.plans.items) |plan| self.destroyPlan(plan);
         self.plans.deinit(self.allocator);
         self.exec.deinit();
-        for (self.params.by_value) |tid| if (tid != params_mod.invalid) self.store.releaseHold(tid);
-        self.params.deinit(self.allocator);
+        self.params.deinit(self.allocator, self.store);
         self.allocator.free(self.input_signatures);
         self.allocator.free(self.output_signatures);
         self.allocator.free(self.output_aliases);
@@ -421,7 +421,7 @@ pub const Model = struct {
         if (!ok) return api_errors.ApiError.InvalidArgument;
 
         self.params.set(value_index, new_tid);
-        // A model holds every weight it names (see `init`), so it swaps holds too.
+        // `params` holds every weight it names, so the holds swap too.
         self.store.holdTensor(new_tid);
         self.store.releaseHold(old_tid);
         for (self.plans.items) |plan| for (plan.instances.items) |inst| {
@@ -860,10 +860,6 @@ pub const Model = struct {
 
         const exec = try backend.createSession();
         errdefer exec.deinit();
-
-        // Programs are compiled per shape and can be evicted, so it is the model, not
-        // any one program, that keeps its weights: it holds each for its lifetime.
-        for (params.by_value) |tid| if (tid != params_mod.invalid) store.holdTensor(tid);
 
         return .{
             .allocator = allocator,

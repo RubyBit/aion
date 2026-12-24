@@ -261,7 +261,15 @@ typedef enum AionUnaryOp {
     AION_UNARY_ABS = 8,
     AION_UNARY_SIN = 9,
     AION_UNARY_COS = 10,
+    AION_UNARY_ROUND = 11,
+    AION_UNARY_FLOOR = 12,
 } AionUnaryOp;
+
+typedef enum AionPoolKind {
+    AION_POOL_MAX = 0,
+    AION_POOL_AVG = 1,
+    AION_POOL_AVG_UNPADDED = 2,
+} AionPoolKind;
 
 typedef enum AionBinaryOp {
     AION_BINARY_ADD = 0,
@@ -324,11 +332,11 @@ typedef enum AionOp {
     AION_OP_STFT = 21,
     AION_OP_CAST = 22,
     AION_OP_ARGMAX = 23,
-    AION_OP_SCATTER_ROW = 24,
+    AION_OP_SCATTER = 24,
     AION_OP_GATHER = 25,
     AION_OP_DIM = 26,
     AION_OP_IOTA = 27,
-    AION_OP_MAXPOOL2D = 28,
+    AION_OP_POOL2D = 28,
     AION_OP_WHERE = 29,
 } AionOp;
 
@@ -339,7 +347,7 @@ typedef struct AionAttentionWindow {
 } AionAttentionWindow;
 
 typedef union AionOpAttr {
-    struct { size_t kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w, pad_top, pad_bottom, pad_left, pad_right; uint32_t ceil_mode; } maxpool2d;
+    struct { AionPoolKind kind; size_t kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w, pad_top, pad_bottom, pad_left, pad_right; uint32_t ceil_mode; } pool2d;
     struct { float alpha; } matmul;
     struct { AionBinaryOp op; } elemwise;
     struct { AionUnaryOp op; } unary;

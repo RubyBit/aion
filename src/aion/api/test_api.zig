@@ -5,6 +5,7 @@ const api = @import("api.zig");
 const manager_mod = @import("../storage/manager.zig");
 const package_file = @import("../storage/aion_file.zig");
 const quantize = @import("../storage/quantize.zig");
+const backend_utils = @import("../backend/utils.zig");
 const types = @import("../backend/types.zig");
 const fast = @import("../backend/cpu/kernels/fast_math.zig");
 
@@ -12,7 +13,7 @@ const nn = api.nn;
 
 /// `vals` of `shape` quantized to q8_0 in one call over every block. Caller frees.
 fn quantizeWhole(allocator: std.mem.Allocator, shape: []const usize, axis: usize, vals: []const f32) ![]u8 {
-    const out = try allocator.alloc(u8, vals.len / 32 * 34);
+    const out = try allocator.alloc(u8, try backend_utils.packedBytes(.q8_0, shape, axis));
     errdefer allocator.free(out);
     try quantize.quantizeBlocks(.q8_0, shape, axis, vals, 0, 0, out);
     return out;
@@ -1369,6 +1370,9 @@ test "api: unbound recurrent state auto-initializes, carries across runs, and re
     expect.x = x_t;
     // Run 1: state auto-zeroed -> 0 + x.
     try expect.run(&session, 1.0, 2.0);
+    // The state is its slot's bytes alone: what it started from is only a shape.
+    const seed = session.values[model.findInputIndex("state_in").?];
+    try std.testing.expect(!try session.store.tensorHasBacking(seed));
     // Run 2/3: state carried via the io-alias -> accumulates.
     try expect.run(&session, 2.0, 4.0);
     try expect.run(&session, 3.0, 6.0);
@@ -3404,6 +3408,42 @@ test "api: pages a released mapped weight gives back still read correctly" {
     for (y, vals) |got, v| try std.testing.expectEqual(1 + 2 * v, got);
 }
 
+test "api: a loaded model's weights go with it, except one something else holds" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const x = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
+    const w = try bld.name(try bld.param(try ctx.fromF32(&[_]usize{ 1, 2 }, &.{ 1, 2 })), "w");
+    const b = try bld.name(try bld.param(try ctx.fromF32(&[_]usize{ 1, 2 }, &.{ 3, 4 })), "b");
+    const y = try bld.add(try bld.mul(x, w), b);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(tmp.dir, "weights.aion", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+    try ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = y }}, .{});
+
+    var model = try ctx.loadModel(file, .{});
+    const model_w = try model.initializerTensorByDebugName("w");
+    const model_b = try model.initializerTensorByDebugName("b");
+    model_b.hold();
+    model.deinit();
+    try std.testing.expect(!try ctx.store.tensorHasBacking(model_w.id));
+    var held: [2]f32 = undefined;
+    try model_b.read(&held);
+    try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, &held);
+    model_b.release();
+    try std.testing.expect(!try ctx.store.tensorHasBacking(model_b.id));
+
+    var weights = try ctx.loadWeights(file, .{});
+    const loaded_w = try weights.initializerTensorByDebugName("w");
+    try std.testing.expect(try ctx.store.tensorHasBacking(loaded_w.id));
+    weights.deinit();
+    try std.testing.expect(!try ctx.store.tensorHasBacking(loaded_w.id));
+}
+
 // What an export hands out: bytes that stay valid and unchanged while it is held,
 // whatever the tensor does; a write then goes to a copy, and once the export is
 // gone the tensor takes its buffer back without one.
@@ -4014,6 +4054,27 @@ test "api: symbolic input dim lets one compiled model serve multiple shapes" {
     try runFor(&ctx, &session, 2, &wv);
     const reused = model.planCacheStats();
     try std.testing.expectEqual(warm.builds, reused.builds);
+
+    // With the budget full, a new shape drops the one used longest ago (5 rows) and
+    // keeps the others; dropped, it compiles again and gives the same results.
+    model.plan_budget_bytes = reused.workspace_bytes;
+    try runFor(&ctx, &session, 3, &wv);
+    try runFor(&ctx, &session, 1, &wv);
+    try runFor(&ctx, &session, 2, &wv);
+    const full = model.planCacheStats();
+    try std.testing.expectEqual(@as(u64, 4), full.builds);
+    try std.testing.expectEqual(@as(u64, 1), full.evictions);
+    try std.testing.expect(full.workspace_bytes <= full.budget_bytes);
+    try runFor(&ctx, &session, 5, &wv);
+    try std.testing.expectEqual(@as(u64, 5), model.planCacheStats().builds);
+
+    // One shape over the whole budget still runs, kept alone.
+    model.plan_budget_bytes = 1;
+    try runFor(&ctx, &session, 4, &wv);
+    try runFor(&ctx, &session, 4, &wv);
+    const alone = model.planCacheStats();
+    try std.testing.expectEqual(@as(usize, 1), alone.entries);
+    try std.testing.expectEqual(@as(u64, 6), alone.builds);
 }
 
 test "api: symbolic compile still optimizes (parallel projections fuse) across shapes" {
@@ -4414,7 +4475,7 @@ test "api: two threads on one context see only their own diagnostic" {
             defer bld.deinit();
             const x = bld.input(.f32, &[_]usize{ 1, 4, 4, 2 }) catch return;
             // kernel 0 is an invalid window; kernel 9 leaves no output rows.
-            _ = bld.maxPool2D(x, .{ .kernel_h = kernel, .kernel_w = kernel }) catch {};
+            _ = bld.pool2D(x, .{ .kernel_h = kernel, .kernel_w = kernel }) catch {};
             _ = sh.recorded.fetchAdd(1, .release);
             while (sh.recorded.load(.acquire) < 2) std.Thread.yield() catch {};
             out.* = diagnostic.current().code;
@@ -4531,6 +4592,8 @@ test "api: a run reads host views in place or converted, and state is set, not g
     try session.run(&.{.{ .name = "x", .value = .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) } }});
     try (try session.outputTensor("state_out")).read(&got);
     try std.testing.expectEqualSlices(f32, &.{ 11, 22, 33, 44 }, &got);
+    // The state took the value: the session keeps no second copy of it.
+    try std.testing.expect(!try session.store.tensorHasBacking(session.values[model.findInputIndex("state_in").?]));
 
     // A reset drops a value set and not yet run from.
     try session.setState("state_in", .{ .view = api.HostView.contiguous(.f32, &.{ 2, 2 }, std.mem.sliceAsBytes(&xs)) });
@@ -4572,7 +4635,7 @@ test "api: a diagnostic names the values the author named" {
     var bld2 = api.Builder.init(&ctx);
     defer bld2.deinit();
     const anon = try bld2.input(.f32, &[_]usize{ 3, 3 });
-    try std.testing.expectError(error.RankMismatch, bld2.maxPool2D(anon, .{ .kernel_h = 2, .kernel_w = 2 }));
+    try std.testing.expectError(error.RankMismatch, bld2.pool2D(anon, .{ .kernel_h = 2, .kernel_w = 2 }));
     try std.testing.expect(std.mem.find(u8, diagnostic.current().message(), "input[0] value 0") != null);
 }
 
@@ -4654,6 +4717,82 @@ test "api: a quantized weight blocks along the axis its reader contracts over" {
     }
 }
 
+// An axis that ends inside a block is stored with that block filled up with zeros, and
+// what reads it does the same to its activation: every reader must match the same
+// weight and activation padded by hand, bit for bit, also once exported and loaded.
+test "api: a quantized weight's axis may end inside a block" {
+    const allocator: std.mem.Allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 2 });
+    defer ctx.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Case = enum { matmul, transposed, permuted_a, gather };
+    // 1 row takes the matvec kernels and 40 the GEMM; 32 columns are re-laid in
+    // groups and 10 are not.
+    for (std.enums.values(Case)) |case| for ([_]usize{ 48, 33, 5 }) |k| for ([_]usize{ 1, 40 }) |m| for ([_]usize{ 32, 10 }) |n| {
+        const whole = std.mem.alignForward(usize, k, 32);
+        const rows_k = case == .transposed or case == .gather;
+        var outs: [3][]f32 = undefined;
+        var made: usize = 0;
+        defer for (outs[0..made]) |o| allocator.free(o);
+
+        for ([_]usize{ whole, k }) |width| {
+            // `[width, n]` or `[n, width]`, and `[m, width]`: zeros past `k`.
+            const w_vals = try allocator.alloc(f32, width * n);
+            defer allocator.free(w_vals);
+            for (w_vals, 0..) |*v, i| {
+                const at_k, const at_n = if (rows_k) .{ i % width, i / width } else .{ i / n, i % n };
+                v.* = if (at_k < k) @as(f32, @floatFromInt(@as(i32, @intCast((at_k * 7 + at_n * 13) % 23)) - 11)) * 0.05 else 0;
+            }
+            const x_vals = try allocator.alloc(f32, m * width);
+            defer allocator.free(x_vals);
+            for (x_vals, 0..) |*v, i| v.* = if (i % width < k) @as(f32, @floatFromInt(@as(i32, @intCast(((i / width) * 3 + (i % width) * 5) % 17)) - 8)) * 0.1 else 0;
+
+            var bld = api.Builder.init(&ctx);
+            defer bld.deinit();
+            const w_shape: [2]usize = if (rows_k) .{ n, width } else .{ width, n };
+            const w_t = try ctx.fromF32(&w_shape, w_vals);
+            defer w_t.release();
+            const w = try bld.paramNamed(w_t, "w", .{ .quantize = .q8_0 });
+            const x_t = try ctx.fromF32(&.{ m, width }, x_vals);
+            defer x_t.release();
+            const y = switch (case) {
+                .matmul => try bld.matmul(try bld.param(x_t), w, 1.0),
+                .transposed => try bld.matmul(try bld.param(x_t), try bld.permute(w, &.{ 1, 0 }), 1.0),
+                // `[m, 1, width]` heads moved to `[1, m, width]`, which a matmul would
+                // otherwise read in place.
+                .permuted_a => try bld.matmul(try bld.permute(try bld.unsqueeze(try bld.param(x_t), 1), &.{ 1, 0, 2 }), w, 1.0),
+                .gather => try bld.sliceLastDim(try bld.gather(w, try bld.param(try ctx.fromArray([1][3]i32{.{ 5, 1, 9 }})), 0, 0), 0, k),
+            };
+            const file = try tmp.dir.createFile(std.testing.io, "partial.aion", .{ .read = true, .truncate = true });
+            defer file.close(std.testing.io);
+            try ctx.exportModel(file, &bld, &.{.{ .name = "y", .tensor = y }}, .{});
+            if (width == k) {
+                // The weight keeps its real shape; only its bytes are whole blocks.
+                const stored = try ctx.store.getConst(@intCast(bld.innerGraph().values.items[@intCast(w.value)].external.?));
+                try std.testing.expectEqualSlices(usize, &w_shape, stored.shape);
+                try std.testing.expectEqual(n * whole / 32 * 34, try stored.byteLen());
+            }
+
+            for ([_]bool{ false, true }) |from_file| {
+                if (from_file and width == whole) continue;
+                var model = if (from_file) try ctx.loadModel(file, .{}) else try ctx.compile(&bld, &[_]api.TensorRef{y}, .{});
+                defer model.deinit();
+                var session = try model.createSession();
+                defer session.deinit();
+                try session.run(&.{});
+                const out = try allocator.alloc(f32, if (case == .gather) 3 * k else m * n);
+                outs[made] = out;
+                made += 1;
+                try (try session.outputTensorAt(0)).read(out);
+            }
+        }
+        try std.testing.expectEqualSlices(f32, outs[0], outs[1]);
+        try std.testing.expectEqualSlices(f32, outs[0], outs[2]);
+    };
+}
+
 // A tensor's data lives while something holds it — its creator, a builder that binds
 // it, a model it is bound to — or a compiled program reads it, and goes with the last.
 test "api: a tensor's data goes when its last holder lets go" {
@@ -4728,6 +4867,10 @@ test "api: a weight quantized a chunk at a time is byte-identical to quantizing 
         .{ .shape = &.{ 4096, 2048 }, .axis = 0 },
         .{ .shape = &.{ 4096, 2048 }, .axis = 1 },
         .{ .shape = &.{ 3, 1024, 2048 }, .axis = 1 },
+        // Axes that end inside a block.
+        .{ .shape = &.{ 4100, 1030 }, .axis = 0 },
+        .{ .shape = &.{ 4100, 1030 }, .axis = 1 },
+        .{ .shape = &.{ 3, 2060, 1030 }, .axis = 1 },
     };
     for (cases) |case| {
         var n: usize = 1;
@@ -4798,7 +4941,7 @@ test "api: an exported package reads its weights from the store as it writes the
     defer tmp.cleanup();
     const file = try createTestFile(tmp.dir, "streamed.aion", .{ .read = true, .truncate = true });
     defer file.close(std.testing.io);
-    try package_file.writeFile(file, &pkg);
+    try package_file.writeFile(std.testing.allocator, file, &pkg);
     var model = try ctx.loadModel(file, .{});
     defer model.deinit();
     var session = try model.createSession();

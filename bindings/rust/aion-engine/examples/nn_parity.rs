@@ -8,10 +8,10 @@
 //! cargo run --example nn_parity -- OUT_DIR
 //! ```
 
-use aion_engine::graph::{Builder, Conv2d as Conv2dOpts, Weight};
+use aion_engine::graph::{Builder, Conv2d as Conv2dOpts, PoolKind, Weight};
 use aion_engine::nn::{
     self, Activation, Attention, Conv1d, Conv2d, Embedding, FeedForward, GatedMlp, Glu, KvCache, KvCacheOptions, Layer,
-    LayerNorm, Linear, LstmCell, MaxPool2d, RelPosSelfAttention, Residual, RmsNorm, Rope, Sequential,
+    LayerNorm, Linear, LstmCell, Pool2d, RelPosSelfAttention, Residual, RmsNorm, Rope, Sequential,
 };
 use aion_engine::{Context, DType, Result};
 use std::path::Path;
@@ -77,7 +77,7 @@ fn conv(b: &Builder) -> Result<()> {
         .with_bias(w(28, &[4]))
         .opts(Conv2dOpts { pad_h: (1, 1), pad_w: (1, 1), ..Conv2dOpts::default() })
         .named("conv2d");
-    b.output("pooled", MaxPool2d::new(2, 2).forward(c.forward(image).relu()));
+    b.output("pooled", Pool2d::new(PoolKind::Max, 2, 2).forward(c.forward(image).relu()));
     Ok(())
 }
 
@@ -85,7 +85,8 @@ fn lstm(b: &Builder) -> Result<()> {
     let x = b.input("x", DType::F32, &[1, 4]);
     let h = b.input("h", DType::F32, &[1, 8]);
     let c = b.input("c", DType::F32, &[1, 8]);
-    let cell = LstmCell::new(w(31, &[4, 32]), w(32, &[8, 32])).with_bias(w(33, &[32]), w(34, &[32])).named("lstm");
+    let q8 = |seed, shape: &[usize]| w(seed, shape).stored_as(DType::Q8_0);
+    let cell = LstmCell::new(q8(31, &[4, 32]), q8(32, &[8, 32])).with_bias(w(33, &[32]), w(34, &[32])).named("lstm");
     let (h_out, c_out) = cell.forward(x, h, c);
     b.output("h_out", h_out);
     b.output("c_out", c_out);

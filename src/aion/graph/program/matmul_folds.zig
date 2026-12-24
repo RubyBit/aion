@@ -88,6 +88,10 @@ pub const Folds = struct {
     pub fn permutedA(self: *const Folds, g: *const Graph, node: Node) ?PermutedA {
         if (node.op != .MatMul or rows(g, &self.transposes, node) != null) return null;
         const permute = self.permutes.get(node.inputs[0]) orelse return null;
+        // Rows a weight's blocks run past are padded, which is a copy already.
+        const b = g.values.items[@intCast(node.inputs[1])];
+        const k = b.shape[b.shape.len - 2];
+        if ((b.dtype orelse return null).info().wholeBlocks(k) != k) return null;
         return readsInPlace(g, permute, node);
     }
 
@@ -164,17 +168,17 @@ fn readsInPlace(g: *const Graph, permute: Node, matmul: Node) ?PermutedA {
 const max_rank: usize = 8;
 
 /// The `[N, K]` operand a matmul over `bᵀ` contracts against, when the NT step
-/// takes it: f32 A, and an f32 B or a q8_0 one of whole blocks. An f32 B gains too:
+/// takes it: f32 A with an f32 or q8_0 B, or both f16. A float B gains too:
 /// its transpose would otherwise be copied every run.
 pub fn rows(g: *const Graph, sources: *const Sources, node: Node) ?ValueId {
     if (node.op != .MatMul) return null;
     const b = sources.get(node.inputs[1]) orelse return null;
     const a_v = g.values.items[@intCast(node.inputs[0])];
     const b_v = g.values.items[@intCast(b)];
-    if (a_v.dtype != .f32 or b_v.shape.len != 2) return null;
+    if (b_v.shape.len != 2) return null;
     return switch (b_v.dtype orelse return null) {
-        .q8_0 => if (b_v.shape[1] % 32 == 0) b else null,
-        .f32 => b,
+        .q8_0, .f32 => if (a_v.dtype == .f32) b else null,
+        .f16 => if (a_v.dtype == .f16) b else null,
         else => null,
     };
 }

@@ -178,7 +178,7 @@ pub fn execTopK(
     const idx_meta = try store.meta(s.indices);
 
     const rank: usize = @as(usize, in_meta.rank);
-    if (rank == 0 or s.axis != rank - 1) return BackendError.InvalidArgument;
+    if (rank == 0) return BackendError.InvalidArgument;
     if (in_meta.dtype != .f32 and in_meta.dtype != .f16) return BackendError.InvalidArgument;
     if (val_meta.dtype != in_meta.dtype or idx_meta.dtype != .i32) return BackendError.InvalidArgument;
     if (val_meta.rank != in_meta.rank or idx_meta.rank != in_meta.rank) return BackendError.InvalidArgument;

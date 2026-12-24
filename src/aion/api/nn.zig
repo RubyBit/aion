@@ -52,7 +52,7 @@ pub const RMSNorm = norm_mod.RMSNorm;
 // --- convolution and pooling ------------------------------------------------
 pub const Conv1D = conv_mod.Conv1D;
 pub const Conv2D = conv_mod.Conv2D;
-pub const MaxPool2D = conv_mod.MaxPool2D;
+pub const Pool2D = conv_mod.Pool2D;
 pub const PadMode = conv_mod.PadMode;
 
 // --- recurrent --------------------------------------------------------------

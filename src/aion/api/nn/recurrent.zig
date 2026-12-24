@@ -4,6 +4,7 @@ const layer = @import("layer.zig");
 const Builder = layer.Builder;
 const TensorRef = layer.TensorRef;
 const Tensor = layer.Tensor;
+const DType = layer.DType;
 const Error = layer.Error;
 
 pub const LSTMState = struct {
@@ -22,6 +23,8 @@ pub const LSTMCell = struct {
     bias_ih: ?Tensor = null,
     bias_hh: ?Tensor = null,
     name: ?[]const u8 = null,
+    /// Store both weights as this quantized type (`.q8_0`); the biases stay as they are.
+    dtype: ?DType = null,
 
     pub fn hiddenSize(self: LSTMCell) Error!usize {
         const ih = self.weight_ih.shape;
@@ -37,8 +40,8 @@ pub const LSTMCell = struct {
         const hidden = try self.hiddenSize();
         const scope = try layer.enter(bld, self.name);
         defer layer.leave(bld, scope);
-        const w_ih = try layer.weight(bld, self.weight_ih, "weight_ih", null);
-        const w_hh = try layer.weight(bld, self.weight_hh, "weight_hh", null);
+        const w_ih = try layer.weight(bld, self.weight_ih, "weight_ih", self.dtype);
+        const w_hh = try layer.weight(bld, self.weight_hh, "weight_hh", self.dtype);
         const b_ih = if (self.bias_ih) |t| try layer.weight(bld, t, "bias_ih", null) else null;
         const b_hh = if (self.bias_hh) |t| try layer.weight(bld, t, "bias_hh", null) else null;
         var gates = try bld.add(try bld.matmul(x, w_ih, 1.0), try bld.matmul(h, w_hh, 1.0));

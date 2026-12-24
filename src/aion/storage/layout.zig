@@ -10,6 +10,7 @@
 const std = @import("std");
 const types = @import("../backend/types.zig");
 const utils = @import("../backend/utils.zig");
+const max_rank = @import("../runtime/tensor_store.zig").max_rank;
 
 /// Rows of dim 0 a chunk holds a multiple of: a whole quantization block when
 /// dim 0 is the block axis, and a whole row group of the grouped block orders
@@ -23,14 +24,12 @@ pub fn chunkRows(dtype: types.DType, shape: []const usize, quant_axis: u8, max_b
     if (shape.len == 0) return 0;
     const rows = shape[0];
     if (max_binding_bytes == 0) return rows;
-    var inner: usize = 1;
-    for (shape[1..]) |d| inner = std.math.mul(usize, inner, d) catch return rows;
-    const info = dtype.info();
     // Bytes of one granule of dim 0.
-    const granule_bytes: usize = if (info.is_quantized and quant_axis == 0)
-        std.math.mul(usize, inner, info.block_bytes) catch return CHUNK_GRANULE
-    else
-        std.math.mul(usize, utils.requiredBytesForElems(dtype, inner) catch return rows, CHUNK_GRANULE) catch return CHUNK_GRANULE;
+    var granule: [max_rank]usize = undefined;
+    if (shape.len > max_rank) return rows;
+    @memcpy(granule[0..shape.len], shape);
+    granule[0] = CHUNK_GRANULE;
+    const granule_bytes = utils.packedBytes(dtype, granule[0..shape.len], quant_axis) catch return @min(rows, CHUNK_GRANULE);
     // 3/4 of the limit leaves headroom for allocation rounding and other bindings.
     const budget: u64 = max_binding_bytes / 4 * 3;
     if (granule_bytes == 0) return rows;

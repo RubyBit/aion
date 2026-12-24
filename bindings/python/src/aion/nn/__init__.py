@@ -34,6 +34,7 @@ from .attention import Attention, AxialRoPE, KVCache, RelPosSelfAttention, RoPE
 from .functional import scale, shift, softcap
 from .layers import (
     Activation,
+    AvgPool2D,
     Conv1D,
     Conv2D,
     MaxPool2D,
@@ -66,6 +67,7 @@ __all__ = [
     "Conv1D",
     "Conv2D",
     "MaxPool2D",
+    "AvgPool2D",
     "DepthwiseConv1D",
     # recurrent
     "LSTMCell",

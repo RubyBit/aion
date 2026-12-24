@@ -61,18 +61,18 @@ pub fn Kernel(comptime t: Tuning) type {
             }
         }
 
-        /// `packBTileF32` for a B stored as rows, `[N, K]`: the tile's `n` rows are
+        /// `packBTileF32` for a B of `T` (f32 or f16) stored as rows, `[N, K]`: the tile's `n` rows are
         /// `ldb` elements apart and each holds its `k` reduction values in a run.
-        pub fn packBTileF32Rows(scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) BackendError!void {
+        pub fn packBTileRows(comptime T: type, scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) BackendError!void {
             if (k > KC or n > NC) return BackendError.InvalidArgument;
-            const b: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, b_bytes);
+            const b: []align(1) const T = simd.bytesAsSliceConstUnaligned(T, b_bytes);
             if (n > 0 and b.len < (n - 1) * ldb + k) return BackendError.InvalidArgument;
 
             const s = try splitScratch(scratch_bytes);
             var jr: usize = 0;
             while (jr < n) : (jr += NR) {
                 const nr = @min(NR, n - jr);
-                simd.transposeRowsIntoPanel(NR, s.pb[(jr / NR) * (KC * NR) ..][0 .. KC * NR], k, nr, b, ldb, jr);
+                simd.transposeRowsIntoPanel(T, NR, s.pb[(jr / NR) * (KC * NR) ..][0 .. KC * NR], k, nr, b, ldb, jr);
             }
         }
 
@@ -91,7 +91,7 @@ pub fn Kernel(comptime t: Tuning) type {
                 const panel_idx: usize = ir / MR;
                 const offset: usize = panel_idx * (MR * KC);
                 const dest: *[MR * KC]f32 = @ptrCast(packed_a_out[offset..][0 .. MR * KC]);
-                packPanelA(k, mr, a, k, ir, 0, dest);
+                packPanelA(f32, k, mr, a, k, ir, 0, dest);
             }
         }
 
@@ -138,49 +138,8 @@ pub fn Kernel(comptime t: Tuning) type {
             }
         }
 
-        pub fn packATileF16ToPackedF32(packed_a_out: []align(32) f32, m: usize, k: usize, a_bytes: []const u8) BackendError!void {
-            if (k > KC) return BackendError.InvalidArgument;
-            const a: []align(1) const f16 = simd.bytesAsSliceConstUnaligned(f16, a_bytes);
-            if (a.len < m * k) return BackendError.InvalidArgument;
-
-            const panel_elems: usize = MR * KC;
-            const panel_count: usize = (m + MR - 1) / MR;
-            const need: usize = panel_count * panel_elems;
-            if (packed_a_out.len < need) return BackendError.InvalidArgument;
-
-            @memset(packed_a_out[0..need], 0.0);
-
-            const lanes: usize = LANES;
-            const VF16 = @Vector(lanes, f16);
-            const VF32 = @Vector(lanes, f32);
-
-            var i: usize = 0;
-            while (i < m) : (i += MR) {
-                const mr: usize = @min(MR, m - i);
-                const panel_idx: usize = i / MR;
-                const base: usize = panel_idx * panel_elems;
-
-                var r: usize = 0;
-                while (r < mr) : (r += 1) {
-                    const src_row: usize = (i + r) * k;
-                    const dst_row: usize = base + r * KC;
-
-                    var kk: usize = 0;
-                    while (kk + lanes <= k) : (kk += lanes) {
-                        const src_ptr: [*]align(1) const f16 = @ptrCast(a.ptr + src_row + kk);
-                        const hv: VF16 = simd.load(VF16, src_ptr);
-                        const fv: VF32 = @floatCast(hv);
-                        const dst_ptr: [*]align(1) f32 = @ptrCast(packed_a_out.ptr + dst_row + kk);
-                        simd.store(VF32, dst_ptr, fv);
-                    }
-                    while (kk < k) : (kk += 1) {
-                        packed_a_out[dst_row + kk] = @as(f32, @floatCast(a[src_row + kk]));
-                    }
-                }
-            }
-        }
-
-        pub fn matmulF32PackedB(scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: MatMulParams, c_bytes: []u8, a_bytes: []const u8) BackendError!void {
+        /// The GEMM over an A of `A` (f32 or f16), packed as f32 here, and a B already packed.
+        pub fn matmulPackedB(comptime A: type, scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: MatMulParams, c_bytes: []u8, a_bytes: []const u8) BackendError!void {
             const m: usize = params.m;
             const n: usize = params.n;
             const k: usize = params.k;
@@ -200,7 +159,7 @@ pub fn Kernel(comptime t: Tuning) type {
             if (packed_b_view.len < need_b) return BackendError.InvalidArgument;
 
             const c: []align(1) f32 = simd.bytesAsSliceMutUnaligned(f32, c_bytes);
-            const a: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, a_bytes);
+            const a: []align(1) const A = simd.bytesAsSliceConstUnaligned(A, a_bytes);
             if (m == 0 or n == 0) return BackendError.InvalidArgument;
             if (c.len < (m - 1) * c_stride + n or a.len < (m - 1) * a_stride + k) return BackendError.InvalidArgument;
 
@@ -218,7 +177,7 @@ pub fn Kernel(comptime t: Tuning) type {
                     const panel_idx: usize = ir / MR;
                     const offset: usize = panel_idx * (MR * KC);
                     const dest: *[MR * KC]f32 = @ptrCast(packed_a[offset..][0 .. MR * KC]);
-                    packPanelA(k, mr, a, a_stride, ic + ir, 0, dest);
+                    packPanelA(A, k, mr, a, a_stride, ic + ir, 0, dest);
                 }
 
                 var jr_ex: usize = 0;
@@ -687,9 +646,10 @@ pub fn Kernel(comptime t: Tuning) type {
         }
 
         fn packPanelA(
+            comptime A: type,
             kc: usize,
             mr: usize,
-            a: []align(1) const f32,
+            a: []align(1) const A,
             k_stride: usize,
             m_start: usize,
             k_start: usize,
@@ -699,7 +659,7 @@ pub fn Kernel(comptime t: Tuning) type {
             while (r < mr) : (r += 1) {
                 const a_row_off: usize = (m_start + r) * k_stride + k_start;
                 const p_row_off: usize = r * KC;
-                @memcpy(packed_out[p_row_off .. p_row_off + kc], a[a_row_off .. a_row_off + kc]);
+                for (packed_out[p_row_off..][0..kc], a[a_row_off..][0..kc]) |*d, v| d.* = v;
             }
         }
 
@@ -796,7 +756,7 @@ fn runLaneWidthCase(comptime lanes: usize, m: usize, n: usize, k: usize, alpha: 
         @memset(c_buf[m * n ..], canary);
 
         switch (ep) {
-            .packed_b => try K.matmulF32PackedB(scratch, packed_b_view, params, std.mem.sliceAsBytes(c_buf[0 .. m * n]), std.mem.sliceAsBytes(a)),
+            .packed_b => try K.matmulPackedB(f32, scratch, packed_b_view, params, std.mem.sliceAsBytes(c_buf[0 .. m * n]), std.mem.sliceAsBytes(a)),
             .packed_ab => try K.matmulF32PackedAB(packed_a, packed_b_view, params, std.mem.sliceAsBytes(c_buf[0 .. m * n])),
         }
 
@@ -837,7 +797,7 @@ fn packRowsMatchesColumns(comptime K: type) !void {
         @memset(want, 0xAA);
         @memset(got, 0xAA);
         try K.packBTileF32(want, k, n, 0, std.mem.sliceAsBytes(cols));
-        try K.packBTileF32Rows(got, k, n, ldb, std.mem.sliceAsBytes(rows));
+        try K.packBTileRows(f32, got, k, n, ldb, std.mem.sliceAsBytes(rows));
         const pb_bytes = K.KC * K.NC * @sizeOf(f32);
         try std.testing.expectEqualSlices(u8, want[0..pb_bytes], got[0..pb_bytes]);
     }

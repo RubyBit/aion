@@ -2,22 +2,23 @@
 //
 //! MatMulNT execution for the GPU backend:
 //!   C[m, n] = alpha * sum_k A[m, k] * B[n, k]  +  beta * C[m, n]
-//! with A f32 [.., K] and B [N, K] in q8_0 or f32 (same contract as the CPU
+//! with A [.., K] and C in f32 and B [N, K] in q8_0 or f32, or all in f16 (same contract as the CPU
 //! executor in `backend/cpu/exec/matmul_nt.zig`). A B past the binding limit is
 //! chunked along N; each chunk writes its columns of the one C.
 //!
 //! Two regimes, split on M:
 //!   - small M (decode, streaming chunks; see `gemvMaxM`): bandwidth-bound matvec —
-//!     `kernels/matmul_nt_gemv.wgsl` reads B once per row of A (dequant-in-
-//!     registers for q8_0), one dispatch per row.
-//!   - larger M (prefill; from two rows on matrix tiles): an f32 B runs the
-//!     autotuned GEMM that stages B from its rows (`Matmul.execBound`), so nothing
-//!     is copied. A q8_0 B in `lanes32x16` order runs on matrix tiles, dequantized
+//!     `kernels/matmul_nt_gemv.wgsl` reads B once per row of A, dequantizing it in
+//!     registers, one dispatch per row.
+//!   - larger M (prefill; from two rows on matrix tiles). A q8_0 B in `lanes32x16` order runs on matrix tiles, dequantized
 //!     as it is staged (`matmul_q8_mx16.zig` on 16x16 f16 tiles,
 //!     `matmul_q8_mx.zig` on 8x8 f32 ones), where the device has them. Otherwise
 //!     it is dequantized into a pooled f32 [K, n] scratch first, then the f32 GEMM
 //!     runs on it. Scratch is reused across chunks; the frame's compute-pass ordering
 //!     serializes dequant(i+1) after gemm(i).
+//!
+//! That is a q8_0 B. A float one is a plain product over a B stored as rows, which
+//! `Matmul.run` takes, small M and large.
 //!
 //! q8_0 path requires K % 64 == 0 (whole word-aligned block pairs per row —
 //! see the kernel headers); other shapes fall back to `error.Unsupported`.
@@ -27,7 +28,6 @@ const types = @import("../../types.zig");
 const wgpu = @import("../wgpu.zig");
 const pipelines = @import("../pipelines.zig");
 const context = @import("../context.zig");
-const codegen = @import("../matmul/codegen.zig");
 const matmul_exec = @import("matmul.zig");
 const matmul_q8_mx = @import("matmul_q8_mx.zig");
 const matmul_q8_mx16 = @import("matmul_q8_mx16.zig");
@@ -41,7 +41,6 @@ const Ctx = context.Ctx;
 const Frame = @import("../frame.zig").Frame;
 const ExecuteProgramError = backend_mod.ExecuteProgramError;
 const KernelDesc = pipelines.KernelDesc;
-const Generated = codegen.Generated;
 
 const gemv_kernel: KernelDesc = .{ .name = "matmul_nt_gemv", .wgsl = @embedFile("../kernels/matmul_nt_gemv.wgsl") };
 const dequant_kernel: KernelDesc = .{ .name = "dequant", .wgsl = @embedFile("../kernels/dequant.wgsl") };
@@ -57,9 +56,8 @@ const LANES_W: u32 = 32;
 const LANES_WIDE_BELOW_GROUPS: u32 = 64;
 /// Up to this many rows of A, a product runs as one GEMV per row: B re-read per
 /// row still beats a GEMM whose tiles would be mostly empty rows. Measured on an
-/// RTX 4080 (N=1024, K=4096): a q8_0 GEMV row costs ~9 us against ~670 us for
-/// dequant-to-scratch + GEMM at any M <= 128; an f32 one ~14 us against
-/// ~330 us for the rows-B GEMM at M = 16. On matrix tiles a short block reads
+/// RTX 4080 (N=1024, K=4096): a GEMV row costs ~9 us against ~670 us for
+/// dequant-to-scratch + GEMM at any M <= 128. On matrix tiles a short block reads
 /// a `lanes32x16` weight once for all its rows, and wins from two (M5's 8x8 f32
 /// tiles, N=4096, K=1024: 0.063 ms against 0.084 for two GEMVs, 0.12 against
 /// 0.45 at M = 14; an RTX 4080 Laptop's 16x16 f16 ones, N=1024, K=4096: a tie
@@ -67,7 +65,6 @@ const LANES_WIDE_BELOW_GROUPS: u32 = 64;
 /// against 0.54 for dequant + GEMM at M = 48).
 fn gemvMaxM(form: BForm, limits: wgpu.Limits) u32 {
     return switch (form) {
-        .f32 => 16,
         .q8_lanes32x16 => if (limits.matrix_f32 or limits.matrix_f16) 1 else 32,
         .q8_pairs => 32,
     };
@@ -77,8 +74,8 @@ fn gemvMaxM(form: BForm, limits: wgpu.Limits) u32 {
 /// device reports so its weights are laid out for it.
 pub const block_order: types.QuantBlockOrder = .lanes32x16;
 
-/// How B's bytes are laid out, which picks the kernels that read it.
-const BForm = enum { q8_pairs, q8_lanes32x16, f32 };
+/// How a q8_0 B's blocks are laid out, which picks the kernels that read it.
+const BForm = enum { q8_pairs, q8_lanes32x16 };
 const DEQUANT_WG: u32 = 64;
 
 /// Field order matches `struct Params` in matmul_nt_gemv.wgsl.
@@ -99,11 +96,12 @@ pub const MatmulNt = struct {
         const a_meta = hs.meta(s.a) catch return error.ExecutionFailed;
         const b_meta = hs.meta(s.b) catch return error.ExecutionFailed;
 
-        if (c_meta.dtype != .f32 or a_meta.dtype != .f32) return error.Unsupported;
-        if (b_meta.dtype != .q8_0 and b_meta.dtype != .f32) return error.Unsupported;
+        const float: types.DType = if (b_meta.dtype == .f16) .f16 else .f32;
+        if (c_meta.dtype != float or a_meta.dtype != float) return error.Unsupported;
+        if (b_meta.dtype != .q8_0 and b_meta.dtype != float) return error.Unsupported;
         if (b_meta.rank != 2) return error.Unsupported;
 
-        const k = std.math.cast(u32, b_meta.shape[1]) orelse return error.Unsupported;
+        const k = std.math.cast(u32, b_meta.dtype.info().wholeBlocks(b_meta.shape[1])) orelse return error.Unsupported;
         const lanes = b_meta.block_order == block_order;
         if (b_meta.block_order != .row_major and !lanes) return error.Unsupported;
         // Row-major q8 rows are walked in word-aligned block pairs; `lanes32x16`
@@ -140,39 +138,39 @@ pub const MatmulNt = struct {
             const c_off = std.math.cast(u32, n0) orelse return error.Unsupported;
             n0 += n_count;
 
-            // B row size in u32 words (q8_0 rows are (K/32)*34 bytes; K%64==0
-            // makes that word-aligned. f32 rows are K words).
-            const b_row_bytes: u32 = if (b_meta.dtype == .q8_0) (k / Q8_BLOCK_ELEMS) * Q8_BLOCK_BYTES else k * 4;
-            const b_wpr = b_row_bytes / 4;
-            if (@as(u64, b_row_bytes) * n_count > db.len) return error.Unsupported;
-
-            if (lanes and n_count % LANES_W != 0) return error.Unsupported;
-            const form: BForm = if (b_meta.dtype != .q8_0) .f32 else if (lanes) .q8_lanes32x16 else .q8_pairs;
-            const mx16: matmul_q8_mx16.Params = .{ .m = m_total, .n = n_count, .k = k, .c_row = c_row, .c_off = c_off, .alpha = s.alpha, .beta = s.beta };
-            // The GEMV reads A as vec4s; an f32 B of any other K takes the GEMM,
-            // whose scalar config reads any.
-            if (m_total <= gemvMaxM(form, ctx.gpu.limits) and k % 4 == 0) {
-                var row: u32 = 0;
-                while (row < m_total) : (row += 1) {
-                    try self.recordGemv(ctx, frame, s, da, db, dc, k, n_count, b_wpr, row * (k / 4), row * c_row + c_off, form);
-                }
-            } else if (form == .f32) {
-                try mm.execBound(ctx, frame, .{
-                    .b_rows = true,
+            if (b_meta.dtype == float) {
+                try mm.run(ctx, frame, .{
                     .a = ctx.devmem.bufferFor(da.handle).?,
                     .a_len = da.len,
                     .b = ctx.devmem.bufferFor(db.handle).?,
                     .b_len = db.len,
                     .c = ctx.devmem.bufferFor(dc.handle).?,
                     .c_len = dc.len,
-                    .m = m_total,
-                    .n = n_count,
-                    .k = k,
+                    .g = .{ .m = m_total, .n = n_count, .k = k, .a_row = k },
                     .c_row = c_row,
                     .c_off = c_off,
                     .alpha = s.alpha,
                     .beta = s.beta,
+                    .b_rows = true,
+                    .half = float == .f16,
                 });
+                continue;
+            }
+
+            // B row size in u32 words ((K/32)*34 bytes; K%64==0 makes that
+            // word-aligned).
+            const b_row_bytes: u32 = (k / Q8_BLOCK_ELEMS) * Q8_BLOCK_BYTES;
+            const b_wpr = b_row_bytes / 4;
+            if (@as(u64, b_row_bytes) * n_count > db.len) return error.Unsupported;
+
+            if (lanes and n_count % LANES_W != 0) return error.Unsupported;
+            const form: BForm = if (lanes) .q8_lanes32x16 else .q8_pairs;
+            const mx16: matmul_q8_mx16.Params = .{ .m = m_total, .n = n_count, .k = k, .c_row = c_row, .c_off = c_off, .alpha = s.alpha, .beta = s.beta };
+            if (m_total <= gemvMaxM(form, ctx.gpu.limits)) {
+                var row: u32 = 0;
+                while (row < m_total) : (row += 1) {
+                    try self.recordGemv(ctx, frame, s, da, db, dc, k, n_count, b_wpr, row * (k / 4), row * c_row + c_off, form);
+                }
             } else if (form == .q8_lanes32x16 and ctx.gpu.limits.matrix_f16 and matmul_q8_mx16.fits(ctx.gpu.limits, mx16)) {
                 try matmul_q8_mx16.record(ctx, frame, .{
                     ctx.devmem.bufferFor(da.handle).?,
@@ -194,7 +192,7 @@ pub const MatmulNt = struct {
                     .beta = s.beta,
                 });
             } else {
-                try self.recordDequantGemm(ctx, frame, s, mm.generated, da, db, dc, m_total, c_row, c_off, k, n_count, b_wpr, form);
+                try self.recordDequantGemm(ctx, frame, s, mm, da, db, dc, m_total, c_row, c_off, k, n_count, b_wpr, form);
             }
         }
         if (n0 != n_total) return error.Unsupported; // chunks did not cover B
@@ -224,7 +222,6 @@ pub const MatmulNt = struct {
         const entry: [:0]const u8 = switch (form) {
             .q8_pairs => "gemv_q8",
             .q8_lanes32x16 => if (groups < LANES_WIDE_BELOW_GROUPS) "gemv_q8_lanes32x16_wide" else "gemv_q8_lanes32x16",
-            .f32 => "gemv_f32",
         };
         const built = try ctx.pipes.get(gemv_kernel, entry);
         const bufs = [_]c.WGPUBuffer{
@@ -242,7 +239,7 @@ pub const MatmulNt = struct {
         ctx: Ctx,
         frame: *Frame,
         s: executable.StepMatMulNT,
-        generated: []const Generated,
+        mm: *matmul_exec.Matmul,
         da: anytype,
         db: anytype,
         dc: anytype,
@@ -262,12 +259,10 @@ pub const MatmulNt = struct {
         const count: u32 = switch (form) {
             .q8_pairs => n_count * (k / 64),
             .q8_lanes32x16 => n_count * (k / Q8_BLOCK_ELEMS),
-            .f32 => unreachable, // `Matmul.execBound`
         };
         const dq_built = try ctx.pipes.get(dequant_kernel, switch (form) {
             .q8_pairs => "q8_nt_to_f32t",
             .q8_lanes32x16 => "q8_lanes32x16_to_f32t",
-            .f32 => unreachable,
         });
         const dq_bufs = [_]c.WGPUBuffer{ ctx.devmem.bufferFor(db.handle).?, scratch };
         const dq_sizes = [_]u64{ db.len, scratch_bytes };
@@ -276,82 +271,18 @@ pub const MatmulNt = struct {
         try frame.recordCompute(dq_built, &dq_bufs, &dq_sizes, std.mem.asBytes(&dq_params), .{ dq_groups, 1, 1 });
 
         // 2) Run the f32 GEMM over [M, K] @ scratch[K, n_count] -> C[:, c_off ..].
-        const idx = pickGemmConfig(generated, ctx.gpu.limits, m, n_count, k) orelse return error.Unsupported;
-        const g = generated[idx];
-        const built = try ctx.pipes.get(g.desc, g.entry);
-
-        const params: matmul_exec.MatMulParams = .{
-            .m = m,
-            .n = n_count,
-            .k = k,
-            .a_row = k,
-            .b_row = n_count,
+        try mm.runUntimed(ctx, frame, .{
+            .a = ctx.devmem.bufferFor(da.handle).?,
+            .a_len = da.len,
+            .b = scratch,
+            .b_len = scratch_bytes,
+            .c = ctx.devmem.bufferFor(dc.handle).?,
+            .c_len = dc.len,
+            .g = .{ .m = m, .n = n_count, .k = k, .a_row = k },
             .c_row = c_row,
+            .c_off = c_off,
             .alpha = s.alpha,
             .beta = s.beta,
-            .c_off = c_off,
-        };
-        const bufs = [_]c.WGPUBuffer{
-            ctx.devmem.bufferFor(da.handle).?,
-            scratch,
-            ctx.devmem.bufferFor(dc.handle).?,
-        };
-        const sizes = [_]u64{ da.len, scratch_bytes, dc.len };
-        try frame.recordCompute(
-            built,
-            &bufs,
-            &sizes,
-            std.mem.asBytes(&params),
-            .{ context.ceilDiv(n_count, g.cfg.bn), context.ceilDiv(m, g.cfg.bm), 1 },
-        );
+        });
     }
 };
-
-/// Pick a GEMM config for the scratch-B path, `[m, k] @ [k, n]`: bounds-checked
-/// (edge blocks are the norm here) and device-eligible. Matrix tiles win where the
-/// device has them; otherwise the shape autotune usually settles on (128x128,
-/// bk16, vec4, double-buffered). No per-shape tuning — the dequant pass makes
-/// re-timing every shape needlessly expensive; hook into the autotune cache later
-/// if profiles say it matters.
-fn pickGemmConfig(generated: []const Generated, limits: wgpu.Limits, m: u32, n: u32, k: u32) ?usize {
-    const a_row_bytes: isize = @intCast(@as(u64, k) * 4);
-    const b_row_bytes: isize = @intCast(@as(u64, n) * 4);
-    var tuned: ?usize = null;
-    var fallback: ?usize = null;
-    for (generated, 0..) |g, i| {
-        const cfg = g.cfg;
-        if (!cfg.bounds_check or !codegen.fits(cfg, m, n, k)) continue;
-        if (!matmul_exec.eligibleConfig(cfg, limits, a_row_bytes, b_row_bytes)) continue;
-        if (cfg.matrix) return i;
-        if (cfg.bm == 128 and cfg.bn == 128 and cfg.bk == 16 and cfg.vec4_load and cfg.double_buffer) tuned = tuned orelse i;
-        if (fallback == null) fallback = i;
-    }
-    return tuned orelse fallback;
-}
-
-test "pickGemmConfig prefers the tuned 128x128 shape and falls back to scalar" {
-    const cfgs = [_]Generated{
-        .{ .desc = .{ .name = "a", .wgsl = "" }, .entry = "a", .cfg = .{ .bm = 128, .bn = 128, .bk = 8, .tm = 8, .tn = 8, .vec4_load = false } },
-        .{ .desc = .{ .name = "b", .wgsl = "" }, .entry = "b", .cfg = .{ .bm = 128, .bn = 128, .bk = 16, .tm = 8, .tn = 8, .vec4_load = true, .double_buffer = true } },
-    };
-    const limits: wgpu.Limits = .{ .max_shared_bytes = 48 * 1024, .max_invocations = 256 };
-    // Aligned strides: the vec4 128x128 bk16 db config wins.
-    try std.testing.expectEqual(@as(?usize, 1), pickGemmConfig(&cfgs, limits, 40, 128, 128));
-    // Misaligned B stride: only the scalar config is eligible.
-    try std.testing.expectEqual(@as(?usize, 0), pickGemmConfig(&cfgs, limits, 40, 125, 128));
-}
-
-test "pickGemmConfig takes matrix tiles where the device and the shape allow" {
-    const cfgs = [_]Generated{
-        .{ .desc = .{ .name = "b", .wgsl = "" }, .entry = "b", .cfg = .{ .bm = 128, .bn = 128, .bk = 16, .tm = 8, .tn = 8, .vec4_load = true, .double_buffer = true } },
-        .{ .desc = .{ .name = "m", .wgsl = "" }, .entry = "m", .cfg = codegen.MatmulConfig.matrixTiles(32, 32, .{}) },
-    };
-    const plain: wgpu.Limits = .{ .max_shared_bytes = 48 * 1024, .max_invocations = 256 };
-    var units = plain;
-    units.matrix_f32 = true;
-    try std.testing.expectEqual(@as(?usize, 1), pickGemmConfig(&cfgs, units, 40, 128, 128));
-    // No matrix units; fewer rows than a block; a K that is no whole tile.
-    try std.testing.expectEqual(@as(?usize, 0), pickGemmConfig(&cfgs, plain, 40, 128, 128));
-    try std.testing.expectEqual(@as(?usize, 0), pickGemmConfig(&cfgs, units, 20, 128, 128));
-    try std.testing.expectEqual(@as(?usize, 0), pickGemmConfig(&cfgs, units, 40, 128, 132));
-}

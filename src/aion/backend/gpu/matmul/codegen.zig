@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //
-//! WGSL generator for register-blocked f32 GEMM kernels — the CubeCL-style
+//! WGSL generator for register-blocked GEMM kernels — the CubeCL-style
 //! "parameterized kernel" approach, emitted line-by-line through the `Wgsl` writer
 //! (../wgsl.zig). Each generator function reads like the shader it produces: a
 //! `w.line("acc_{d}_{d} += ...;", ...)` writes that WGSL with the config plugged in.
@@ -25,6 +25,9 @@
 //! With `b_rows`, B is stored as its rows instead, `[N, K]` (a `MatMulNT`'s), and
 //! the staging transposes it: the tile in shared memory, and everything after it,
 //! is the same.
+//!
+//! With `half`, A, B and C are f16 in memory; the arithmetic is f32 all the same, so
+//! an operand is widened as it is staged and C rounded once, as it is written.
 //!
 //! A `matrix` config is the same product on the device's matrix units (wgpu's
 //! cooperative matrices): whole 8x8 tiles are loaded straight from A and B and
@@ -96,6 +99,10 @@ pub const MatmulConfig = struct {
     /// A and B are read in place, so the load options do not apply.
     matrix: bool = false,
 
+    /// A, B and C are f16. A matrix config takes its A and B already widened to f32,
+    /// since a tile loads only its own element type.
+    half: bool = false,
+
     /// A matrix config computing `bm x bn` of C per workgroup; `of` says what of.
     pub fn matrixTiles(bm: u32, bn: u32, of: struct { kind: Kind = .gemm, b_rows: bool = false }) MatmulConfig {
         return .{ .kind = of.kind, .bm = bm, .bn = bn, .bk = TILE, .tm = TILE, .tn = TILE, .vec4_load = false, .b_rows = of.b_rows, .matrix = true };
@@ -133,6 +140,7 @@ pub const MatmulConfig = struct {
 
 fn validate(comptime cfg: MatmulConfig) void {
     if (cfg.b_rows and cfg.kind == .conv) @compileError("a conv's B is its weight, [K, N]");
+    if (cfg.half and cfg.kind == .conv) @compileError("a conv is f32");
     if (cfg.matrix) {
         if (cfg.bm % TILE != 0 or cfg.bn % TILE != 0) @compileError("a matrix block is whole tiles");
         if (cfg.tm != TILE or cfg.tn != TILE or cfg.bk != TILE) @compileError("a matrix config's tile is 8x8x8");
@@ -156,7 +164,7 @@ fn validate(comptime cfg: MatmulConfig) void {
 }
 
 pub fn entryName(comptime cfg: MatmulConfig) [:0]const u8 {
-    return std.fmt.comptimePrint("{s}_{d}x{d}x{d}_{d}x{d}_{s}{s}{s}{s}{s}", .{
+    return std.fmt.comptimePrint("{s}_{d}x{d}x{d}_{d}x{d}_{s}{s}{s}{s}{s}{s}", .{
         if (cfg.kind == .conv) "cv" else "mm",
         cfg.bm,
         cfg.bn,
@@ -167,6 +175,7 @@ pub fn entryName(comptime cfg: MatmulConfig) [:0]const u8 {
         if (cfg.double_buffer) "_db" else "",
         if (cfg.bounds_check) "" else "_nb",
         if (cfg.b_rows) "_bt" else "",
+        if (cfg.half) "_f16" else "",
         if (cfg.matrix) "_mx" else "",
     });
 }
@@ -174,54 +183,58 @@ pub fn entryName(comptime cfg: MatmulConfig) [:0]const u8 {
 const swiz = [4][]const u8{ "x", "y", "z", "w" };
 
 // ---- global-load expressions (the one place layout/dtype detail lives) ------
+//
+// Each converts what it reads to f32, which is a no-op for an f32 operand.
 
 /// WGSL for A's contiguous vec4 at (gr, gk). Fast path: 4 in-bounds elements.
 fn aVec4(cfg: MatmulConfig) []const u8 {
     if (cfg.kind == .conv) return "im2col_vec4(gr, gk)";
     return if (cfg.vec4_load)
-        "a[(a_base + gr * a_row + gk) / 4u]"
+        "vec4<f32>(a[(a_base + gr * a_row + gk) / 4u])"
     else
-        "vec4<f32>(a[a_base + gr * a_row + gk], a[a_base + gr * a_row + gk + 1u], a[a_base + gr * a_row + gk + 2u], a[a_base + gr * a_row + gk + 3u])";
+        "vec4<f32>(vec4(a[a_base + gr * a_row + gk], a[a_base + gr * a_row + gk + 1u], a[a_base + gr * a_row + gk + 2u], a[a_base + gr * a_row + gk + 3u]))";
 }
 fn bVec4(cfg: MatmulConfig) []const u8 {
     return if (cfg.vec4_load)
-        "b[(b_base + gk * b_row + gc) / 4u]"
+        "vec4<f32>(b[(b_base + gk * b_row + gc) / 4u])"
     else
-        "vec4<f32>(b[b_base + gk * b_row + gc], b[b_base + gk * b_row + gc + 1u], b[b_base + gk * b_row + gc + 2u], b[b_base + gk * b_row + gc + 3u])";
+        "vec4<f32>(vec4(b[b_base + gk * b_row + gc], b[b_base + gk * b_row + gc + 1u], b[b_base + gk * b_row + gc + 2u], b[b_base + gk * b_row + gc + 3u]))";
 }
 /// WGSL for the vec4 of `[N, K]` row `gc + l` at k `gk .. gk + 3` (`b_rows`).
 fn bRowVec4(w: *Wgsl, cfg: MatmulConfig, l: u32) []const u8 {
     return if (cfg.vec4_load)
-        w.fmt("b[(b_base + (gc + {d}u) * b_row + gk) / 4u]", .{l})
+        w.fmt("vec4<f32>(b[(b_base + (gc + {d}u) * b_row + gk) / 4u])", .{l})
     else
-        w.fmt("vec4<f32>(b[b_base + (gc + {d}u) * b_row + gk], b[b_base + (gc + {d}u) * b_row + gk + 1u], b[b_base + (gc + {d}u) * b_row + gk + 2u], b[b_base + (gc + {d}u) * b_row + gk + 3u])", .{ l, l, l, l });
+        w.fmt("vec4<f32>(vec4(b[b_base + (gc + {d}u) * b_row + gk], b[b_base + (gc + {d}u) * b_row + gk + 1u], b[b_base + (gc + {d}u) * b_row + gk + 2u], b[b_base + (gc + {d}u) * b_row + gk + 3u]))", .{ l, l, l, l });
 }
 fn bRowScalar(w: *Wgsl, cfg: MatmulConfig, l: u32, off: u32) []const u8 {
     return if (cfg.vec4_load)
-        w.fmt("b[(b_base + (gc + {d}u) * b_row + gk + {d}u) / 4u][(b_base + (gc + {d}u) * b_row + gk + {d}u) % 4u]", .{ l, off, l, off })
+        w.fmt("f32(b[(b_base + (gc + {d}u) * b_row + gk + {d}u) / 4u][(b_base + (gc + {d}u) * b_row + gk + {d}u) % 4u])", .{ l, off, l, off })
     else
-        w.fmt("b[b_base + (gc + {d}u) * b_row + gk + {d}u]", .{ l, off });
+        w.fmt("f32(b[b_base + (gc + {d}u) * b_row + gk + {d}u])", .{ l, off });
 }
 /// WGSL for a single A scalar at column offset `off` (per-lane edge fallback).
 fn aScalar(w: *Wgsl, cfg: MatmulConfig, off: u32) []const u8 {
     if (cfg.kind == .conv) return w.fmt("im2col_at(gr, gk + {d}u)", .{off});
     return if (cfg.vec4_load)
-        w.fmt("a[(a_base + gr * a_row + gk + {d}u) / 4u][(a_base + gr * a_row + gk + {d}u) % 4u]", .{ off, off })
+        w.fmt("f32(a[(a_base + gr * a_row + gk + {d}u) / 4u][(a_base + gr * a_row + gk + {d}u) % 4u])", .{ off, off })
     else
-        w.fmt("a[a_base + gr * a_row + gk + {d}u]", .{off});
+        w.fmt("f32(a[a_base + gr * a_row + gk + {d}u])", .{off});
 }
 fn bScalar(w: *Wgsl, cfg: MatmulConfig, off: u32) []const u8 {
     return if (cfg.vec4_load)
-        w.fmt("b[(b_base + gk * b_row + gc + {d}u) / 4u][(b_base + gk * b_row + gc + {d}u) % 4u]", .{ off, off })
+        w.fmt("f32(b[(b_base + gk * b_row + gc + {d}u) / 4u][(b_base + gk * b_row + gc + {d}u) % 4u])", .{ off, off })
     else
-        w.fmt("b[b_base + gk * b_row + gc + {d}u]", .{off});
+        w.fmt("f32(b[b_base + gk * b_row + gc + {d}u])", .{off});
 }
 
 // ---- module scaffolding ----------------------------------------------------
 
 fn header(w: *Wgsl, cfg: MatmulConfig) void {
+    if (cfg.half) w.lit("enable f16;");
     if (cfg.matrix) w.lit("enable wgpu_cooperative_matrix;");
-    const ab_ty = if (cfg.vec4_load) "array<vec4<f32>>" else "array<f32>";
+    const ab = if (cfg.half and !cfg.matrix) "f16" else "f32";
+    const ab_ty = if (cfg.vec4_load) w.fmt("array<vec4<{s}>>", .{ab}) else w.fmt("array<{s}>", .{ab});
     if (cfg.kind == .conv) {
         // Conv geometry rides in the same uniform, and bias takes a storage slot,
         // so the bindings match the direct kernel's (x, w, bias, out, params).
@@ -241,16 +254,16 @@ fn header(w: *Wgsl, cfg: MatmulConfig) void {
         w.lit("struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, periods: vec4<u32> };");
         w.line("@group(0) @binding(0) var<storage, read> a: {s};", .{ab_ty});
         w.line("@group(0) @binding(1) var<storage, read> b: {s};", .{ab_ty});
-        w.lit("@group(0) @binding(2) var<storage, read_write> cmat: array<f32>;");
+        w.line("@group(0) @binding(2) var<storage, read_write> cmat: array<{s}>;", .{storedAs(cfg)});
         w.lit("@group(0) @binding(3) var<uniform> p: Params;");
     }
     // Different invocations stage adjacent rows. Scalar storage gives each
     // writer a separate memory location; vector-component stores can lower to
     // a read/modify/write of the whole vector (notably on Metal).
     // Batch bases (workgroup z): A, B and C of batch `z` start at
-    // `(z % periods.x) * dims.w`, `(z % periods.y) * strides.w` and
-    // `c_off + z * M * c_row` (`c_off` rides in `ab.z` as bits), so an operand with
-    // fewer batches than C repeats them.
+    // `(z % periods.x) * dims.w`, `b_off + (z % periods.y) * strides.w` and
+    // `c_off + z * M * c_row` (`b_off` is `periods.z`, `c_off` rides in `ab.z` as
+    // bits), so an operand with fewer batches than C repeats them.
     w.lit("var<private> a_base: u32; var<private> b_base: u32; var<private> c_base: u32;");
     if (cfg.matrix) {
         w.line("var<workgroup> Cs: array<f32, {d}>;", .{cfg.bm * cfg.bn});
@@ -321,7 +334,7 @@ fn operands(w: *Wgsl, cfg: MatmulConfig) void {
         w.lit("let b_row = p.strides.y;");
     } else {
         w.lit("let a_row = p.strides.x; let b_row = p.strides.y;");
-        w.lit("a_base = (wid.z % p.periods.x) * p.dims.w; b_base = (wid.z % p.periods.y) * p.strides.w; c_base = bitcast<u32>(p.ab.z) + wid.z * M * p.strides.z;");
+        w.lit("a_base = (wid.z % p.periods.x) * p.dims.w; b_base = p.periods.z + (wid.z % p.periods.y) * p.strides.w; c_base = bitcast<u32>(p.ab.z) + wid.z * M * p.strides.z;");
     }
 }
 
@@ -643,6 +656,11 @@ fn epilogue(w: *Wgsl, cfg: MatmulConfig) void {
     }
 }
 
+/// The type of C's elements in memory.
+fn storedAs(cfg: MatmulConfig) []const u8 {
+    return if (cfg.half) "f16" else "f32";
+}
+
 /// The scaled store helper: `C = alpha*value` (beta==0) or `alpha*value + beta*C`.
 fn writeOneFn(w: *Wgsl, cfg: MatmulConfig) void {
     w.open("fn writeOne(r: u32, c: u32, value: f32)", .{});
@@ -659,9 +677,9 @@ fn writeOneFn(w: *Wgsl, cfg: MatmulConfig) void {
     }
     w.lit("let idx = c_base + r * p.strides.z + c;");
     w.open("if (p.ab.y == 0.0)", .{});
-    w.lit("cmat[idx] = p.ab.x * v;");
+    w.line("cmat[idx] = {s}(p.ab.x * v);", .{storedAs(cfg)});
     w.otherwise();
-    w.lit("cmat[idx] = p.ab.x * v + p.ab.y * cmat[idx];");
+    w.line("cmat[idx] = {s}(p.ab.x * v + p.ab.y * f32(cmat[idx]));", .{storedAs(cfg)});
     w.close();
     w.close();
 }

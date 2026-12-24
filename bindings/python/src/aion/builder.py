@@ -33,7 +33,7 @@ from ._ffi.authoring import (
     CastAttrs,
     Conv1DAttrs,
     Conv2DAttrs,
-    MaxPool2DAttrs,
+    Pool2DAttrs,
     ElemwiseAttrs,
     GatherAttrs,
     MatmulAttrs,
@@ -90,6 +90,7 @@ from .enums import (
     AionOp,
     AionPadMode,
     AionReduceOp,
+    AionPoolKind,
     AionUnaryOp,
 )
 from ._ffi.dlpack import host_view
@@ -178,6 +179,13 @@ class TensorRef:
 
     def cos(self) -> "TensorRef":
         return self._b.unary("cos", self)
+
+    def round(self) -> "TensorRef":
+        """To the nearest integer, halves to the even one, as NumPy rounds."""
+        return self._b.unary("round", self)
+
+    def floor(self) -> "TensorRef":
+        return self._b.unary("floor", self)
 
     def softmax(self, axis: int = -1) -> "TensorRef":
         return self._b.softmax(self, axis)
@@ -575,6 +583,8 @@ class Builder:
         "abs": AionUnaryOp.AION_UNARY_ABS,
         "sin": AionUnaryOp.AION_UNARY_SIN,
         "cos": AionUnaryOp.AION_UNARY_COS,
+        "round": AionUnaryOp.AION_UNARY_ROUND,
+        "floor": AionUnaryOp.AION_UNARY_FLOOR,
     }
 
     def unary(self, op: str, a: TensorRef) -> TensorRef:
@@ -616,6 +626,25 @@ class Builder:
         return self._emit(
             AionOp.AION_OP_GATHER,
             (data, indices),
+            GatherAttrs(axis, batch_dims),
+        )
+
+    def scatter(
+        self,
+        data: TensorRef,
+        indices: TensorRef,
+        updates: TensorRef,
+        *,
+        axis: int = 0,
+        batch_dims: int = 0,
+    ) -> TensorRef:
+        """`data` with `updates` written where `gather` with the same arguments reads.
+
+        `updates` has that gather's shape, and may leave out axes of length one. Which
+        of two updates to one place wins is unspecified."""
+        return self._emit(
+            AionOp.AION_OP_SCATTER,
+            (data, indices, updates),
             GatherAttrs(axis, batch_dims),
         )
 
@@ -771,8 +800,21 @@ class Builder:
                    pad_left: int = 0, pad_right: int = 0,
                    ceil_mode: bool = False) -> TensorRef:
         """NHWC max pooling. Padding is negative infinity; NaNs propagate."""
-        return self._emit(AionOp.AION_OP_MAXPOOL2D, (x,), MaxPool2DAttrs(
-            kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w,
+        return self._emit(AionOp.AION_OP_POOL2D, (x,), Pool2DAttrs(
+            AionPoolKind.AION_POOL_MAX, kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w,
+            pad_top, pad_bottom, pad_left, pad_right, ceil_mode))
+
+    def avg_pool2d(self, x: TensorRef, kernel_h: int, kernel_w: int, *,
+                   stride_h: int = 1, stride_w: int = 1,
+                   dilation_h: int = 1, dilation_w: int = 1,
+                   pad_top: int = 0, pad_bottom: int = 0,
+                   pad_left: int = 0, pad_right: int = 0,
+                   ceil_mode: bool = False, count_include_pad: bool = True) -> TensorRef:
+        """NHWC average pooling. Padding counts as zeros, or with
+        `count_include_pad=False` not at all, as in PyTorch."""
+        kind = AionPoolKind.AION_POOL_AVG if count_include_pad else AionPoolKind.AION_POOL_AVG_UNPADDED
+        return self._emit(AionOp.AION_OP_POOL2D, (x,), Pool2DAttrs(
+            kind, kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w,
             pad_top, pad_bottom, pad_left, pad_right, ceil_mode))
 
     def conv2d(self, x: TensorRef, weight: TensorRef, bias: Optional[TensorRef] = None, *,
@@ -884,9 +926,6 @@ class Builder:
     # --- recurrent / indexed / misc ---------------------------------------
     def sequence_append(self, cache: TensorRef, new_kv: TensorRef, end_index: TensorRef) -> TensorRef:
         return self._emit(AionOp.AION_OP_SEQUENCE_APPEND, (cache, new_kv, end_index))
-
-    def scatter_row(self, buf: TensorRef, index: TensorRef, src: TensorRef) -> TensorRef:
-        return self._emit(AionOp.AION_OP_SCATTER_ROW, (buf, index, src))
 
     def copy(self, a: TensorRef) -> TensorRef:
         return self._emit(AionOp.AION_OP_COPY, (a,))

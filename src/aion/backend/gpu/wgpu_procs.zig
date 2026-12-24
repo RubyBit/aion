@@ -23,6 +23,7 @@ pub const Procs = extern struct {
     wgpuAdapterRequestDevice: *const @TypeOf(c.wgpuAdapterRequestDevice),
     wgpuBindGroupLayoutRelease: *const @TypeOf(c.wgpuBindGroupLayoutRelease),
     wgpuBindGroupRelease: *const @TypeOf(c.wgpuBindGroupRelease),
+    wgpuBufferAddRef: *const @TypeOf(c.wgpuBufferAddRef),
     wgpuBufferGetConstMappedRange: *const @TypeOf(c.wgpuBufferGetConstMappedRange),
     wgpuBufferMapAsync: *const @TypeOf(c.wgpuBufferMapAsync),
     wgpuBufferRelease: *const @TypeOf(c.wgpuBufferRelease),

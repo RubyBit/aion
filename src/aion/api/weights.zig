@@ -23,6 +23,9 @@ pub const Params = params_mod.Params;
 /// - attach a task-specific head (classification/QA/etc) and compile
 ///
 /// Important: this does *not* use the package graph (nodes) at all.
+///
+/// It holds the weights it loaded until `deinit`. A builder or model using one holds
+/// it too; hold a tensor read from here yourself (`Tensor.hold`) to keep it longer.
 pub const Weights = struct {
     allocator: std.mem.Allocator,
     store: *StorageManager,
@@ -32,7 +35,7 @@ pub const Weights = struct {
     const Self = @This();
 
     pub fn deinit(self: *Self) void {
-        self.params.deinit(self.allocator);
+        self.params.deinit(self.allocator, self.store);
         self.package.deinit();
         self.* = undefined;
     }

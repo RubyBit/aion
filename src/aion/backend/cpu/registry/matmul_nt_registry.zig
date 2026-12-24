@@ -16,29 +16,30 @@ const cpu_target = @import("cpu_target.zig");
 /// NT-specific blocking/prefetch tuning without coupling this registry to packed GEMM.
 pub const Tuning = matmul_nt.Tuning;
 
-/// One column block of `C = alpha * A @ B^T + beta * C`, with A `[m, k]` f32 and B
-/// `[n, k]` f32 (row-major over K, i.e. already transposed w.r.t. a standard matmul).
+/// One column block of `C = alpha * A @ B^T + beta * C`, with A `[m, k]` and B
+/// `[n, k]`, all f32 or all f16 (row-major over K, i.e. already transposed w.r.t. a standard matmul).
 /// No pack step: B's rows are already in the access order the kernel wants.
 ///
 /// The slices are the block, not the whole matrix — the caller (`exec/matmul_nt.zig`)
 /// splits N into column chunks and hands each worker `b_bytes`/`c_bytes` for its own,
 /// so `params.n` is that chunk's column count and there is no column offset in the
 /// ABI. `params.ldc` is C's row stride (defaulting to `params.n`).
-pub const MatMulNtF32Fn = *const fn (
+pub const MatMulNtFn = *const fn (
     params: types.MatMulParams,
     c_bytes: []u8,
     a_bytes: []const u8,
     b_bytes: []const u8,
 ) types.BackendError!void;
 
-/// Same contract as `MatMulNtF32Fn`, with B a `[n, k]` q8_0 weight and A already
+/// Same contract as `MatMulNtFn`, with B a `[n, k]` q8_0 weight and A already
 /// quantized (`matmul_nt_q.prepareActivation`), shared read-only across N tiles.
 pub const MatMulNtQ8_0Fn = matmul_nt.MatMulNtQ8_0Fn;
 
 pub const Kernels = struct {
     tuning: Tuning,
 
-    matmul_f32: MatMulNtF32Fn,
+    matmul_f32: MatMulNtFn,
+    matmul_f16: MatMulNtFn,
     /// One kernel per block order, since the order is a property of the weight.
     matmul_q8_0: std.EnumArray(types.QuantBlockOrder, MatMulNtQ8_0Fn),
 };
@@ -51,11 +52,12 @@ pub const Candidate = struct {
 };
 
 fn kernelsFor(comptime t: Tuning) Kernels {
-    const F32 = matmul_nt.Kernel(t);
+    const Float = matmul_nt.Kernel(t);
     const Q8_0 = matmul_nt_q.Kernel(t);
     return .{
         .tuning = t,
-        .matmul_f32 = F32.matmulNtF32,
+        .matmul_f32 = Float.matmulNtF32,
+        .matmul_f16 = Float.matmulNtF16,
         .matmul_q8_0 = q8Kernels(Q8_0),
     };
 }

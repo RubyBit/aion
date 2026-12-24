@@ -55,6 +55,10 @@ pub const DType = enum(u8) {
 };
 
 /// Describes the memory layout of a dtype (scalar or block-quantized).
+///
+/// A quantized run whose length is not a multiple of `block_elems` still takes whole
+/// blocks: the last one is filled up with zeros. Shapes always say the real length;
+/// `blocks` and `wholeBlocks` say what it occupies.
 pub const DTypeInfo = struct {
     /// Number of logical elements per block (1 for scalar types).
     block_elems: usize,
@@ -62,6 +66,16 @@ pub const DTypeInfo = struct {
     block_bytes: usize,
     /// True for quantized (block-based) types.
     is_quantized: bool,
+
+    /// Blocks a run of `elems` elements takes.
+    pub fn blocks(self: DTypeInfo, elems: usize) usize {
+        return std.math.divCeil(usize, elems, self.block_elems) catch unreachable;
+    }
+
+    /// `elems` with the last block filled up: `elems` itself for a scalar type.
+    pub fn wholeBlocks(self: DTypeInfo, elems: usize) usize {
+        return self.blocks(elems) * self.block_elems;
+    }
 };
 
 pub const Layout = struct {
@@ -133,6 +147,9 @@ pub const UnaryOp = enum(u8) {
     abs = 8,
     sin = 9,
     cos = 10,
+    /// To the nearest integer, halves to the even one.
+    round = 11,
+    floor = 12,
 };
 
 /// A reduction. `mean` takes floats only; `max` and `min` of floats follow the

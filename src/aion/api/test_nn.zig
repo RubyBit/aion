@@ -1159,13 +1159,13 @@ test "api.nn: export then load rebuilds the same model from its weight names" {
 
 // --------------------------------------------------------------- pooling ----
 
-test "api.nn: MaxPool2D includes the partial final window in ceil mode" {
+test "api.nn: Pool2D includes the partial final window in ceil mode" {
     const allocator = std.testing.allocator;
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
     const values = [_]f32{ -1, -2, -3, -4, -5, -6, -7, -8, -9 };
     const x = try fx.bld.param(try fx.ctx.fromF32(&.{ 1, 3, 3, 1 }, &values));
-    const pool: nn.MaxPool2D = .{ .kernel_h = 2, .kernel_w = 2, .ceil_mode = true };
+    const pool: nn.Pool2D = .{ .kernel_h = 2, .kernel_w = 2, .ceil_mode = true };
     const y = try pool.forward(&fx.bld, x);
     var got: [4]f32 = undefined;
     try runOnce(fx, y, &got);
@@ -1178,7 +1178,7 @@ test "api.nn: pooling format roundtrip and strict u16 node headers" {
     const fx = try Fixture.init(allocator);
     defer fx.deinit(allocator);
     const x = try fx.bld.name(try fx.bld.input(.f32, &.{ 1, 5, 7, 2 }), "x");
-    const pool: nn.MaxPool2D = .{ .kernel_h = 2, .kernel_w = 3, .stride_h = 2, .stride_w = 2, .dilation_h = 2, .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .ceil_mode = true };
+    const pool: nn.Pool2D = .{ .kernel_h = 2, .kernel_w = 3, .stride_h = 2, .stride_w = 2, .dilation_h = 2, .pad_top = 1, .pad_bottom = 1, .pad_left = 1, .pad_right = 1, .ceil_mode = true };
     const y = try pool.forward(&fx.bld, x);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1200,7 +1200,7 @@ test "api.nn: pooling format roundtrip and strict u16 node headers" {
         .pad_left = 1,
         .pad_right = 1,
         .ceil_mode = true,
-    }, parsed.nodes[0].op.MaxPool2D);
+    }, parsed.nodes[0].op.Pool2D);
     try std.testing.expectEqual(package_file.current_version, std.mem.readInt(u32, bytes[4..8], .little));
     for ([_]u32{ package_file.current_version - 1, package_file.current_version + 1 }) |version| {
         std.mem.writeInt(u32, bytes[4..8], version, .little);

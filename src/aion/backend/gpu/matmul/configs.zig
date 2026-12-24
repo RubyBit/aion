@@ -101,25 +101,23 @@ pub const conv_configs = [_]MatmulConfig{
     matrix(64, 32, .{ .kind = .conv }),
 };
 
-/// Render every menu config's WGSL into `arena` (called once at backend init). The
-/// config set is comptime, so `codegen.gen` still specializes/validates per config;
-/// only the WGSL string is built at runtime. Returns an arena-owned slice.
-pub fn generate(arena: std.mem.Allocator) []const codegen.Generated {
-    var arr = arena.alloc(codegen.Generated, configs.len) catch @panic("codegen: OOM");
-    inline for (configs, 0..) |cfg, i| arr[i] = codegen.gen(arena, cfg);
-    return arr;
+/// `menu` over f16 operands: what tiles well does not depend on the element type.
+fn halves(comptime menu: []const MatmulConfig) [menu.len]MatmulConfig {
+    var out: [menu.len]MatmulConfig = undefined;
+    for (&out, menu) |*half, cfg| {
+        half.* = cfg;
+        half.half = true;
+    }
+    return out;
 }
+pub const half_configs = halves(&configs);
+pub const half_rows_configs = halves(&rows_configs);
 
-/// The rows-B menu's WGSL, rendered alongside the GEMM menu at backend init.
-pub fn generateRows(arena: std.mem.Allocator) []const codegen.Generated {
-    var arr = arena.alloc(codegen.Generated, rows_configs.len) catch @panic("codegen: OOM");
-    inline for (rows_configs, 0..) |cfg, i| arr[i] = codegen.gen(arena, cfg);
-    return arr;
-}
-
-/// The conv menu's WGSL, rendered alongside the GEMM menu at backend init.
-pub fn generateConv(arena: std.mem.Allocator) []const codegen.Generated {
-    var arr = arena.alloc(codegen.Generated, conv_configs.len) catch @panic("codegen: OOM");
-    inline for (conv_configs, 0..) |cfg, i| arr[i] = codegen.gen(arena, cfg);
+/// Render the WGSL of every config in `menu` into `arena` (called once at backend
+/// init). The menu is comptime, so `codegen.gen` still specializes/validates per
+/// config; only the WGSL string is built at runtime. Returns an arena-owned slice.
+pub fn generate(arena: std.mem.Allocator, comptime menu: []const MatmulConfig) []const codegen.Generated {
+    var arr = arena.alloc(codegen.Generated, menu.len) catch @panic("codegen: OOM");
+    inline for (menu, 0..) |cfg, i| arr[i] = codegen.gen(arena, cfg);
     return arr;
 }

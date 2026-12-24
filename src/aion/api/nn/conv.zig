@@ -95,8 +95,10 @@ pub const Conv2D = struct {
     }
 };
 
-/// NHWC max pooling. It holds no weights, so it adds no scope.
-pub const MaxPool2D = struct {
+/// NHWC pooling, by max unless `kind` says otherwise. It holds no weights, so it
+/// adds no scope.
+pub const Pool2D = struct {
+    kind: window.PoolKind = .max,
     kernel_h: usize,
     kernel_w: usize,
     /// Null strides by the kernel size.
@@ -110,8 +112,9 @@ pub const MaxPool2D = struct {
     pad_right: usize = 0,
     ceil_mode: bool = false,
 
-    pub fn forward(self: MaxPool2D, bld: *Builder, x: TensorRef) Error!TensorRef {
-        return bld.maxPool2D(x, window.Pool2D{
+    pub fn forward(self: Pool2D, bld: *Builder, x: TensorRef) Error!TensorRef {
+        return bld.pool2D(x, .{
+            .kind = self.kind,
             .kernel_h = self.kernel_h,
             .kernel_w = self.kernel_w,
             .stride_h = self.stride_h orelse self.kernel_h,

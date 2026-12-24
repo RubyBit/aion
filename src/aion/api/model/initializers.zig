@@ -22,13 +22,14 @@ pub fn importParams(
     mapping: *storage_mod.SharedBytes,
 ) api_errors.LoadError!params_mod.Params {
     var out = try params_mod.Params.init(allocator, package.values.len);
-    errdefer out.deinit(allocator);
+    errdefer out.deinit(allocator, store);
     for (package.values, 0..) |value, value_idx| {
         if (value.source != .initializer) continue;
         const init_idx: u32 = value.initializer_index orelse return error.InvalidArgument;
         if (init_idx >= package.initializers.len) return error.InvalidArgument;
         const init = package.initializers[init_idx];
         const tid = try createInitializerTensor(allocator, store, package, value, init, mapping);
+        store.trackHolders(tid);
         out.set(@intCast(value_idx), tid);
     }
     return out;

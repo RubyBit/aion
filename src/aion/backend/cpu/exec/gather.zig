@@ -106,21 +106,15 @@ pub fn execGatherRows(
     const table_is_quant: bool = table_meta.dtype == .q8_0;
     if (table_is_quant) {
         if (!(out_meta.dtype == .f16 or out_meta.dtype == .f32)) return BackendError.InvalidArgument;
-        if ((table_meta.shape[1] % Q8_0_BLOCK_ELEMS) != 0) return BackendError.InvalidArgument;
     } else {
         if (out_meta.dtype != table_meta.dtype) return BackendError.InvalidArgument;
-        if (!(table_meta.dtype == .f16 or table_meta.dtype == .f32)) return BackendError.InvalidArgument;
     }
 
-    const out_elem_bytes: usize = switch (out_meta.dtype) {
-        .f16 => 2,
-        .f32 => 4,
-        else => return BackendError.InvalidArgument,
-    };
+    const out_elem_bytes = try scalarBytes(out_meta.dtype);
     // Table-side row stride in bytes. For scalar tables it's D * elem_bytes; for q8_0
-    // it's (D/32) * 34 bytes (one contiguous run of blocks per row).
+    // it's 34 bytes a block (one contiguous run of blocks per row).
     const table_row_bytes: usize = if (table_is_quant)
-        (table_meta.shape[1] / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES
+        table_meta.dtype.info().blocks(table_meta.shape[1]) * Q8_0_BLOCK_BYTES
     else
         table_meta.shape[1] * out_elem_bytes;
 
@@ -213,28 +207,44 @@ pub fn execGather(s: executable.StepGather, store: tensor_store.TensorStore) Exe
     return execGatherND(.{ .out = s.out, .data = s.data, .indices = s.indices, .axis = s.axis, .batch_dims = s.batch_dims }, store);
 }
 
+/// Bytes per element of a dtype a gather copies.
+fn scalarBytes(dtype: DType) BackendError!usize {
+    return switch (dtype) {
+        .f32, .f16, .i32 => dtype.info().block_bytes,
+        else => BackendError.InvalidArgument,
+    };
+}
+
 /// General gather: any axis / batch_dims / rank.
+pub fn execGatherND(s: executable.StepGatherND, store: tensor_store.TensorStore) ExecuteProgramError!void {
+    return copyPicked(.gather, store, s.data, s.indices, s.out, s.axis, s.batch_dims);
+}
+
+/// General scatter. Updates are written in order, so of two to one place the last wins.
+pub fn execScatter(s: executable.StepScatter, store: tensor_store.TensorStore) ExecuteProgramError!void {
+    return copyPicked(.scatter, store, s.data, s.indices, s.updates, s.axis, s.batch_dims);
+}
+
+/// Copy the slices of `data` that `indices` pick to `picked_id`, or for a scatter, back.
 ///
 /// Flattening `data` around `axis` makes the whole family one loop: `lead` walks
 /// `data[:axis]`, `pick` walks the index tail, and each pair copies `inner`
 /// contiguous elements. Indices repeat across the axes between `batch_dims` and
 /// `axis`, which is what `lead / mid` recovers.
-pub fn execGatherND(
-    s: executable.StepGatherND,
+fn copyPicked(
+    comptime way: enum { gather, scatter },
     store: tensor_store.TensorStore,
+    data_id: tensor_store.TensorId,
+    indices_id: tensor_store.TensorId,
+    picked_id: tensor_store.TensorId,
+    axis: usize,
+    bd: usize,
 ) ExecuteProgramError!void {
-    const out_meta = try store.meta(s.out);
-    const data_meta = try store.meta(s.data);
-    const idx_meta = try store.meta(s.indices);
-    if (idx_meta.dtype != .i32 or out_meta.dtype != data_meta.dtype) return BackendError.InvalidArgument;
-    const elem: usize = switch (out_meta.dtype) {
-        .f16 => 2,
-        .f32 => 4,
-        else => return BackendError.InvalidArgument,
-    };
+    const data_meta = try store.meta(data_id);
+    const idx_meta = try store.meta(indices_id);
+    if (idx_meta.dtype != .i32 or (try store.meta(picked_id)).dtype != data_meta.dtype) return BackendError.InvalidArgument;
+    const elem = try scalarBytes(data_meta.dtype);
 
-    const axis: usize = s.axis;
-    const bd: usize = s.batch_dims;
     const dr: usize = data_meta.rank;
     const ir: usize = idx_meta.rank;
     if (axis >= dr or bd > axis or bd > ir) return BackendError.InvalidArgument;
@@ -251,22 +261,24 @@ pub fn execGatherND(
     if (batch == 0 or lead_total == 0 or axis_len == 0) return BackendError.InvalidArgument;
     const mid: usize = lead_total / batch;
 
-    const idx_v = try store.acquireConst(s.indices);
+    const idx_v = try store.acquireConst(indices_id);
     defer store.releaseConst(idx_v.token);
     const idx_bytes = idx_v.bufferView().bytes;
     const idx_ptr: [*]align(1) const i32 = @ptrCast(idx_bytes.ptr);
     const idx_vals = idx_ptr[0 .. idx_bytes.len / @sizeOf(i32)];
     if (idx_vals.len < batch * picked) return BackendError.InvalidArgument;
 
-    const data_view = try store.acquireConst(s.data);
-    defer store.releaseConst(data_view.token);
-    const src_bytes = data_view.bufferView().bytes;
-    const out_view = try store.acquireMut(s.out);
-    defer store.releaseMut(out_view.token);
-    const dst_bytes = out_view.bufferView().bytes;
+    const src_view = try store.acquireConst(if (way == .gather) data_id else picked_id);
+    defer store.releaseConst(src_view.token);
+    const src_bytes = src_view.bufferView().bytes;
+    const dst_view = try store.acquireMut(if (way == .gather) picked_id else data_id);
+    defer store.releaseMut(dst_view.token);
+    const dst_bytes = dst_view.bufferView().bytes;
 
     const run: usize = inner * elem;
-    if (src_bytes.len < lead_total * axis_len * run or dst_bytes.len < lead_total * picked * run) {
+    const data_len = (if (way == .gather) src_bytes else dst_bytes).len;
+    const picked_len = (if (way == .gather) dst_bytes else src_bytes).len;
+    if (data_len < lead_total * axis_len * run or picked_len < lead_total * picked * run) {
         return BackendError.InvalidArgument;
     }
 
@@ -274,8 +286,9 @@ pub fn execGatherND(
         const b = lead / mid;
         for (0..picked) |pick| {
             const row = resolveIndex(idx_vals[b * picked + pick], axis_len) orelse return BackendError.InvalidArgument;
-            const src = ((lead * axis_len) + row) * run;
-            const dst = ((lead * picked) + pick) * run;
+            const in_data = (lead * axis_len + row) * run;
+            const in_picked = (lead * picked + pick) * run;
+            const src, const dst = if (way == .gather) .{ in_data, in_picked } else .{ in_picked, in_data };
             @memcpy(dst_bytes[dst..][0..run], src_bytes[src..][0..run]);
         }
     }

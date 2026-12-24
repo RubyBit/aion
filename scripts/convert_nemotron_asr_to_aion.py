@@ -427,8 +427,7 @@ def _ingraph_decode(loader: _Loader, b: Builder, enc: TensorRef, t_out: int, max
     c0_in = b.input((1, H)).rename("c0_in")
     h1_in = b.input((1, H)).rename("h1_in")
     c1_in = b.input((1, H)).rename("c1_in")
-    # ScatterRow treats a rank-1 buffer as a sequence of scalar rows, which is
-    # exactly the token-buffer contract. Keep it rank-1 from input to output.
+    # A scatter into a rank-1 buffer writes single tokens. Keep it rank-1 from input to output.
     toks_in = b.input((max_out,), dtype=aion.int32).rename("toks_in")  # init zeros
 
     b.begin_region()
@@ -468,7 +467,7 @@ def _ingraph_decode(loader: _Loader, b: Builder, enc: TensorRef, t_out: int, max
     h1_next, c1_next = sel_row(h1_in, h1o), sel_row(c1_in, c1o)
     # Always write k at index `count`; only emit advances `count`, so blank
     # writes land at a slot the next emit overwrites and sit outside [:count].
-    toks_next = b.scatter_row(toks_in, count_in, k)                    # [max_out] i32
+    toks_next = b.scatter(toks_in, count_in, k)                        # [max_out] i32
 
     body = b.end_region([frame_next, sym_next, count_next, active_next, last_next,
                          h0_next, c0_next, h1_next, c1_next, toks_next])

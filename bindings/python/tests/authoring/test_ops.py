@@ -3,8 +3,8 @@
 
 Each test authors a tiny graph via the C-ABI Builder, compiles it, runs it, and
 checks against a numpy reference. Ops needing large real-model shapes/oracles
-(conv2d, stft/rfft, sequence_append,
-scatter_row) are covered by the converter parity harnesses in Stage 4.
+(conv2d, stft/rfft, sequence_append)
+are covered by the converter parity harnesses in Stage 4.
 """
 from __future__ import annotations
 
@@ -275,6 +275,7 @@ def test_reduce_rejects_an_unknown_op(ctx):
 
 @pytest.mark.parametrize("op,fn", [
     ("exp", np.exp), ("abs", np.abs), ("sin", np.sin), ("cos", np.cos),
+    ("round", np.round), ("floor", np.floor),
 ])
 def test_math_unary(ctx, op, fn):
     with Builder(ctx) as b:
@@ -282,7 +283,7 @@ def test_math_unary(ctx, op, fn):
         y = getattr(x, op)().rename("y")
         m = b.compile({"y": y})
         s = m.session()
-        xv = np.array([-3.0, -1.0, -0.25, 0.0, 0.5, 2.0, 9.0], np.float32)
+        xv = np.array([-3.0, -1.5, -0.25, 0.0, 0.5, 2.5, 9.0], np.float32)
         assert np.allclose(s.run({"x": xv})["y"], fn(xv), rtol=1e-6, atol=1e-7)
 
 
@@ -298,12 +299,7 @@ def test_cast_between_any_scalar_dtypes(ctx, src, dst):
         s = m.session()
         xv = np.array([2.5, -2.5, 1.25, -0.5, 7.0, 0.0]).astype(src)
         got = s.run({"x": xv})["y"]
-        if np.issubdtype(dst, np.integer) and not np.issubdtype(src, np.integer):
-            # Half away from zero.
-            want = (np.sign(xv) * np.floor(np.abs(xv) + 0.5)).astype(dst)
-        else:
-            want = xv.astype(dst)
-        assert got.dtype == dst and np.array_equal(got, want)
+        assert got.dtype == dst and np.array_equal(got, xv.astype(dst))
 
 
 def test_copy(ctx):
@@ -342,6 +338,175 @@ def test_max_pool2d_ceil_negative_values(ctx, dtype):
             np.testing.assert_array_equal(session.run({"x": values})["y"], values[:, ::2, ::2, :])
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize("include_pad,counts", [
+    # Windows of 2x2 by strides of 2, one element of padding on top and on the left.
+    (True, [[4, 4], [4, 4]]),
+    (False, [[1, 2], [2, 4]]),
+])
+def test_avg_pool2d_padding(ctx, dtype, include_pad, counts):
+    with Builder(ctx) as b:
+        x = b.input((1, 3, 3, 1), dtype=dtype).rename("x")
+        y = b.avg_pool2d(x, 2, 2, stride_h=2, stride_w=2, pad_top=1, pad_left=1, count_include_pad=include_pad)
+        with b.compile({"y": y}) as model:
+            values = np.arange(1, 10, dtype=dtype).reshape(1, 3, 3, 1)
+            sums = np.array([[1, 2 + 3], [4 + 7, 5 + 6 + 8 + 9]], np.float32)
+            want = (sums / counts).astype(dtype).reshape(1, 2, 2, 1)
+            np.testing.assert_array_equal(model.session().run({"x": values})["y"], want)
+
+
+def test_avg_pool2d_ceil_mode_counts_no_element_past_the_input(ctx):
+    with Builder(ctx) as b:
+        x = b.input((1, 3, 3, 1)).rename("x")
+        y = b.avg_pool2d(x, 2, 2, stride_h=2, stride_w=2, ceil_mode=True)
+        with b.compile({"y": y}) as model:
+            values = np.arange(1, 10, dtype=np.float32).reshape(1, 3, 3, 1)
+            want = np.array([[3, 4.5], [7.5, 9]], np.float32).reshape(1, 2, 2, 1)
+            np.testing.assert_array_equal(model.session().run({"x": values})["y"], want)
+
+
+def test_pool2d_window_that_misses_the_input(ctx):
+    # Taps at rows -4 and 4 of a two-row input.
+    window = dict(dilation_h=8, pad_top=4, pad_bottom=4)
+    with Builder(ctx) as b:
+        x = b.input((1, 2, 3, 1)).rename("x")
+        outputs = {"max": b.max_pool2d(x, 2, 1, **window), "avg": b.avg_pool2d(x, 2, 1, **window)}
+        with b.compile(outputs) as model:
+            got = model.session().run({"x": np.ones((1, 2, 3, 1), np.float32)})
+            assert (got["max"][0, 0] == -np.inf).all() and (got["avg"][0, 0] == 0).all()
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize("axis", [0, 1, 2, -1])
+def test_softmax_argmax_topk_over_any_axis(ctx, axis, dtype):
+    with Builder(ctx) as b:
+        x = b.input((3, 4, 5), dtype=dtype).rename("x")
+        values, indices = b.topk(x, 2, axis)
+        outputs = {"softmax": b.softmax(x, axis), "argmax": b.argmax(x, axis), "values": values, "indices": indices}
+        with b.compile(outputs) as model:
+            xv = (np.random.default_rng(0).permutation(60).reshape(3, 4, 5) / 8).astype(dtype)
+            got = model.session().run({"x": xv})
+            exp = np.exp(xv.astype(np.float64))
+            order = np.argsort(-xv, axis).take([0, 1], axis)
+            np.testing.assert_allclose(got["softmax"], exp / exp.sum(axis, keepdims=True), atol=1e-3)
+            np.testing.assert_array_equal(got["argmax"], xv.argmax(axis))
+            np.testing.assert_array_equal(got["indices"], order)
+            np.testing.assert_array_equal(got["values"], np.take_along_axis(xv, order, axis))
+
+
+@pytest.mark.parametrize("shape,axis", [((6, 5), 0), ((6, 5), 1), ((2, 6, 3), 1)])
+def test_gather_i32_keeps_every_bit(ctx, shape, axis):
+    with Builder(ctx) as b:
+        data = b.input(shape, dtype=np.int32).rename("data")
+        idx = b.input((2, 2), dtype=np.int32).rename("idx")
+        with b.compile({"y": b.gather(data, idx, axis=axis)}) as model:
+            # Past 2^24, where a trip through f32 would lose the low bits.
+            xv = (np.arange(np.prod(shape), dtype=np.int32) + 2**30 + 1).reshape(shape)
+            iv = np.array([[1, 4], [0, 1]], np.int32)
+            np.testing.assert_array_equal(model.session().run({"data": xv, "idx": iv})["y"], np.take(xv, iv, axis))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, np.int32])
+@pytest.mark.parametrize("shape,idx_shape,axis,batch_dims", [
+    ((9,), (4,), 0, 0),             # single elements
+    ((9, 5), (3,), 0, 0),           # rows
+    ((4, 9, 5), (2, 2), 1, 0),      # the same slices of an interior axis
+    ((4, 9), (4, 3), 1, 1),         # elements chosen per batch
+])
+def test_scatter_writes_where_gather_reads(ctx, shape, idx_shape, axis, batch_dims, dtype):
+    r = np.random.default_rng(3)
+    data = r.integers(-1000, 1000, shape).astype(dtype)
+    picks = [r.permutation(shape[axis])[:np.prod(idx_shape[batch_dims:])] for _ in range(int(np.prod(idx_shape[:batch_dims])))]
+    idx = np.array(picks, np.int32).reshape(idx_shape)
+    upd_shape = shape[:axis] + idx_shape[batch_dims:] + shape[axis + 1:]
+    upd = r.integers(-1000, 1000, upd_shape).astype(dtype)
+    with Builder(ctx) as b:
+        x = b.input(shape, dtype=dtype).rename("x")
+        i = b.input(idx_shape, dtype=np.int32).rename("i")
+        u = b.input(upd_shape, dtype=dtype).rename("u")
+        y = b.scatter(x, i, u, axis=axis, batch_dims=batch_dims)
+        with b.compile({"y": y, "back": b.gather(y, i, axis=axis, batch_dims=batch_dims)}) as model:
+            got = model.session().run({"x": data, "i": idx - shape[axis], "u": upd})  # negative counts from the end
+            want = data.copy()
+            for lead in np.ndindex(*shape[:axis]):
+                want[lead][idx[lead[:batch_dims]]] = upd[lead]
+            np.testing.assert_array_equal(got["y"], want)
+            np.testing.assert_array_equal(got["back"], upd)
+
+
+def test_scatter_leaves_data_that_is_read_again(ctx):
+    with Builder(ctx) as b:
+        x = b.input((3,)).rename("x")
+        i = b.input((1,), dtype=np.int32).rename("i")
+        u = b.input((1,)).rename("u")
+        t = x + x
+        w = b.param(np.array([5, 6, 7], np.float32), name="w")
+        with b.compile({"y": b.scatter(t, i, u), "t": t, "w": b.scatter(w, i, u)}) as model:
+            session = model.session()
+            for at in range(3):  # a weight is the same again on the next run
+                got = session.run({"x": np.array([1, 2, 3], np.float32), "i": np.array([at], np.int32), "u": np.array([99], np.float32)})
+                for name, data in (("y", [2, 4, 6]), ("w", [5, 6, 7])):
+                    want = np.array(data, np.float32)
+                    want[at] = 99
+                    np.testing.assert_array_equal(got[name], want)
+                np.testing.assert_array_equal(got["t"], [2, 4, 6])
+
+
+def test_scatter_in_a_loop_starts_from_the_same_outer_value_every_trip(ctx):
+    with Builder(ctx) as b:
+        k = b.input((1,), dtype=np.int32).rename("k")
+        total = b.input((3,)).rename("total")
+        one = b.input((1,), dtype=np.int32).rename("one")
+        x = b.input((3,)).rename("x")
+        outer = x + x
+        b.begin_region()
+        marked = b.scatter(outer, k, b.cast(k + one, np.float32))
+        body = b.end_region([k + one, total + marked])
+        _, out = b.loop([k, total], body, 3)
+        with b.compile({"out": out}) as model:
+            got = model.session().run({
+                "k": np.zeros(1, np.int32), "total": np.zeros(3, np.float32),
+                "one": np.ones(1, np.int32), "x": np.array([10, 20, 30], np.float32)})["out"]
+            # [1, 40, 60] + [20, 2, 60] + [20, 40, 3]
+            np.testing.assert_array_equal(got, [41, 82, 123])
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_export_after_a_run_writes_the_same_file(ctx, tmp_path, transposed):
+    r = np.random.default_rng(4)
+    with Builder(ctx) as b:
+        x = b.input((2, 64)).rename("x")
+        w = b.param(r.standard_normal((48, 64) if transposed else (64, 48)).astype(np.float32), name="w", dtype=aion.q8_0)
+        bias = b.param(r.standard_normal(48).astype(np.float32), name="bias")
+        outputs = {"y": x @ (w.T if transposed else w) + bias}
+        b.export(str(tmp_path / "before.aion"), outputs)
+        with b.compile(outputs) as model:
+            session = model.session()
+            xv = r.standard_normal((2, 64)).astype(np.float32)
+            first = session.run({"x": xv})["y"].copy()
+            b.export(str(tmp_path / "after.aion"), outputs)
+            # The model runs on as it was.
+            np.testing.assert_array_equal(session.run({"x": xv})["y"], first)
+    assert (tmp_path / "after.aion").read_bytes() == (tmp_path / "before.aion").read_bytes()
+
+
+# One row takes the matvec, and many the packed GEMM, over B's rows and its columns.
+@pytest.mark.parametrize("rows", [1, 3, 40])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_matmul_f16(ctx, rows, transposed):
+    r = np.random.default_rng(1)
+    av = r.standard_normal((rows, 70)).astype(np.float16)
+    wv = r.standard_normal((45, 70) if transposed else (70, 45)).astype(np.float16)
+    with Builder(ctx) as b:
+        a = b.input(av.shape, dtype=np.float16).rename("a")
+        w = b.input(wv.shape, dtype=np.float16).rename("w")
+        with b.compile({"y": b.matmul(a, w.transpose(0, 1) if transposed else w)}) as model:
+            got = model.session().run({"a": av, "w": wv})["y"]
+            want = av.astype(np.float32) @ (wv.T if transposed else wv).astype(np.float32)
+            assert got.dtype == np.float16
+            np.testing.assert_allclose(got, want, atol=0.03)
+
+
 def test_validation_diagnostic_survives_builder_destruction(ctx):
     from aion.errors import AionError
 
@@ -352,7 +517,7 @@ def test_validation_diagnostic_survives_builder_destruction(ctx):
     error = raised.value
     assert error.diagnostic is not None
     assert error.diagnostic.phase == "validation"
-    assert error.diagnostic.operation == "MaxPool2D"
+    assert error.diagnostic.operation == "Pool2D"
     assert error.diagnostic.code == "RankMismatch"
     assert "input[0]" in error.message
     # Op attributes are reflected off the op union rather than hand-written per

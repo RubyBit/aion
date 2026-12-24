@@ -233,17 +233,17 @@ pub fn Kernel(comptime t: Tuning) type {
             packB(s.pb, k, n, b, ld);
         }
 
-        /// `packBTileF32` for a B stored as rows, `[N, K]`: the tile's `n` rows are
+        /// `packBTileF32` for a B of `T` (f32 or f16) stored as rows, `[N, K]`: the tile's `n` rows are
         /// `ldb` elements apart and each holds its `k` reduction values in a run.
-        pub fn packBTileF32Rows(scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) BackendError!void {
+        pub fn packBTileRows(comptime T: type, scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) BackendError!void {
             if (k > KC or n > NC) return BackendError.InvalidArgument;
-            const b: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, b_bytes);
+            const b: []align(1) const T = simd.bytesAsSliceConstUnaligned(T, b_bytes);
             if (n > 0 and b.len < (n - 1) * ldb + k) return BackendError.InvalidArgument;
             const s = try splitScratch(scratch_bytes);
             for (0..(n + NR - 1) / NR) |panel| {
                 const nj = panel * NR;
                 const nr = @min(NR, n - nj);
-                simd.transposeRowsIntoPanel(NR, s.pb[panel * (KC * NR) ..][0 .. KC * NR], k, nr, b, ldb, nj);
+                simd.transposeRowsIntoPanel(T, NR, s.pb[panel * (KC * NR) ..][0 .. KC * NR], k, nr, b, ldb, nj);
             }
         }
 
@@ -277,13 +277,13 @@ pub fn Kernel(comptime t: Tuning) type {
         }
 
         pub fn packATileF32(k: usize, m: usize, a_bytes: []const u8, packed_a_out: []align(32) f32) BackendError!void {
-            return packAStrided(k, m, k, a_bytes, packed_a_out);
+            return packAStrided(f32, k, m, k, a_bytes, packed_a_out);
         }
 
         /// `packATileF32` for rows `lda` elements apart.
-        fn packAStrided(k: usize, m: usize, lda: usize, a_bytes: []const u8, packed_a_out: []align(32) f32) BackendError!void {
+        fn packAStrided(comptime A: type, k: usize, m: usize, lda: usize, a_bytes: []const u8, packed_a_out: []align(32) f32) BackendError!void {
             if (k > KC) return BackendError.InvalidArgument;
-            const a: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, a_bytes);
+            const a: []align(1) const A = simd.bytesAsSliceConstUnaligned(A, a_bytes);
             if (m > 0 and a.len < (m - 1) * lda + k) return BackendError.InvalidArgument;
             if (packed_a_out.len < ((m + MR - 1) / MR) * MR * KC) return BackendError.InvalidArgument;
             for (0..(m + MR - 1) / MR) |panel| {
@@ -292,21 +292,6 @@ pub fn Kernel(comptime t: Tuning) type {
                 const dst = packed_a_out[panel * (MR * KC) ..];
                 for (0..k) |kk| {
                     for (0..mr) |r| dst[kk * MR + r] = a[(mi + r) * lda + kk];
-                }
-            }
-        }
-
-        pub fn packATileF16ToPackedF32(packed_a_out: []align(32) f32, m: usize, k: usize, a_bytes: []const u8) BackendError!void {
-            if (k > KC) return BackendError.InvalidArgument;
-            const a: []align(1) const f16 = simd.bytesAsSliceConstUnaligned(f16, a_bytes);
-            if (a.len < m * k) return BackendError.InvalidArgument;
-            if (packed_a_out.len < ((m + MR - 1) / MR) * MR * KC) return BackendError.InvalidArgument;
-            for (0..(m + MR - 1) / MR) |panel| {
-                const mi = panel * MR;
-                const mr = @min(MR, m - mi);
-                const dst = packed_a_out[panel * (MR * KC) ..];
-                for (0..k) |kk| {
-                    for (0..mr) |r| dst[kk * MR + r] = @floatCast(a[(mi + r) * k + kk]);
                 }
             }
         }
@@ -425,7 +410,8 @@ pub fn Kernel(comptime t: Tuning) type {
 
         /// A block of `MC` rows at a time: the scratch holds one A block, so a taller
         /// A would not fit it.
-        pub fn matmulF32PackedB(scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: MatMulParams, c_bytes: []u8, a_bytes: []const u8) BackendError!void {
+        /// The GEMM over an A of `A` (f32 or f16), packed as f32 here, and a B already packed.
+        pub fn matmulPackedB(comptime A: type, scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: MatMulParams, c_bytes: []u8, a_bytes: []const u8) BackendError!void {
             const s = try splitScratch(scratch_bytes);
             const lda: usize = if (params.lda != 0) params.lda else params.k;
             const ldc: usize = if (params.ldc != 0) params.ldc else params.n;
@@ -434,7 +420,7 @@ pub fn Kernel(comptime t: Tuning) type {
                 var block = params;
                 block.m = @min(MC, params.m - ic);
                 block.ldc = ldc;
-                try packAStrided(params.k, block.m, lda, a_bytes[ic * lda * @sizeOf(f32) ..], s.pa);
+                try packAStrided(A, params.k, block.m, lda, a_bytes[ic * lda * @sizeOf(A) ..], s.pa);
                 try matmulF32PackedAB(@alignCast(s.pa), packed_b_view, block, c_bytes[ic * ldc * @sizeOf(f32) ..]);
             }
         }
@@ -466,7 +452,7 @@ fn packRowsMatchesColumns(comptime K: type) !void {
         @memset(want, 0xAA);
         @memset(got, 0xAA);
         try K.packBTileF32(want, k, n, 0, std.mem.sliceAsBytes(cols));
-        try K.packBTileF32Rows(got, k, n, ldb, std.mem.sliceAsBytes(rows));
+        try K.packBTileRows(f32, got, k, n, ldb, std.mem.sliceAsBytes(rows));
         const pb_bytes = K.KC * K.NC * @sizeOf(f32);
         try std.testing.expectEqualSlices(u8, want[0..pb_bytes], got[0..pb_bytes]);
     }
@@ -545,7 +531,7 @@ fn gemmCases(comptime K: type) !void {
     }
 }
 
-// `matmulF32PackedB` packs A itself, one `MC`-row block at a time: an A taller
+// `matmulPackedB` packs A itself, one `MC`-row block at a time: an A taller
 // than one block (a 512-token prefill at MC=288) must run, not overflow the scratch.
 test "sme packed-B gemm takes an A taller than one block" {
     if (comptime !compiledFor()) return error.SkipZigTest;
@@ -584,7 +570,7 @@ test "sme packed-B gemm takes an A taller than one block" {
         want[i * ldc + j] = 1.5 * acc + 0.25 * c_buf[i * ldc + j];
     };
 
-    try K.matmulF32PackedB(scratch, pb, .{ .m = m, .n = n, .k = k, .lda = lda, .ldc = ldc, .alpha = 1.5, .beta = 0.25 }, std.mem.sliceAsBytes(c_buf), std.mem.sliceAsBytes(a));
+    try K.matmulPackedB(f32, scratch, pb, .{ .m = m, .n = n, .k = k, .lda = lda, .ldc = ldc, .alpha = 1.5, .beta = 0.25 }, std.mem.sliceAsBytes(c_buf), std.mem.sliceAsBytes(a));
     for (c_buf, want) |got, w| try std.testing.expect(@abs(got - w) <= 1e-3 * @max(@as(f32, 1.0), @abs(w)));
 }
 

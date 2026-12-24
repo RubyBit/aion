@@ -259,7 +259,7 @@ pub const Context = struct {
     ) api_errors.LoadError!void {
         var pkg = try api_package_export.buildPackage(self.allocator, &self.store, bld, outputs, opts);
         defer pkg.deinit();
-        return package_file.writeFile(file, &pkg);
+        return package_file.writeFile(self.allocator, file, &pkg);
     }
 
     pub fn exportModelPath(
@@ -318,7 +318,7 @@ pub const Context = struct {
         var mapped = try package_file.MappedPackage.open(self.allocator, file);
         errdefer mapped.package.deinit();
         var params = try self.importMapped(&mapped);
-        errdefer params.deinit(self.allocator);
+        errdefer params.deinit(self.allocator, &self.store);
         return api_model.Model.init(self.allocator, dev.backend, &self.store, dev.target(opts.passes), .{ .package = mapped.package }, params, opts);
     }
 
@@ -330,7 +330,7 @@ pub const Context = struct {
         var mapped = try package_file.MappedPackage.open(self.allocator, file);
         errdefer mapped.package.deinit();
         var params = try self.importMapped(&mapped);
-        errdefer params.deinit(self.allocator);
+        errdefer params.deinit(self.allocator, &self.store);
         return api_weights.Weights.initLoaded(self.allocator, &self.store, mapped.package, params);
     }
 
@@ -455,18 +455,22 @@ pub const Context = struct {
         const t = try self.quantTensor(dtype, shape, quant_axis);
         errdefer t.release();
 
-        // A chunk is whole rows and whole blocks: any rows when blocks run along a row,
-        // else 32 steps of the quant axis over everything inside it.
+        // A chunk is whole rows and whole blocks. Blocks along a row leave it any rows.
+        // Else it is steps of the quant axis, each over the `inner` rows inside it: 32
+        // steps at least, and never past the axis's end, where a block may end early.
         const di = dtype.info();
-        const row_len = shape[shape.len - 1];
-        var group: usize = 1;
-        if (quant_axis != shape.len - 1) {
-            group = di.block_elems;
-            for (shape[quant_axis + 1 .. shape.len - 1]) |d| group *= d;
-        }
+        const last = shape.len - 1;
+        const row_len = shape[last];
         const rows = total / row_len;
+        const along_row = quant_axis == last;
+        var inner: usize = 1;
+        if (!along_row) for (shape[quant_axis + 1 .. last]) |d| {
+            inner *= d;
+        };
+        const axis_rows = if (along_row) rows else shape[quant_axis] * inner;
+        const group = if (along_row) 1 else di.block_elems * inner;
         const chunk_rows = @max(group, (quant_chunk_elems / row_len) / group * group);
-        const chunk_elems = @min(chunk_rows, rows) * row_len;
+        const chunk_elems = @min(chunk_rows, axis_rows) * row_len;
 
         const staged: []f32 = self.allocator.alloc(f32, chunk_elems) catch return api_errors.ApiError.OutOfMemory;
         defer self.allocator.free(staged);
@@ -475,20 +479,24 @@ pub const Context = struct {
         const dst: []u8 = (try self.store.getMut(t.id)).data;
 
         var row0: usize = 0;
-        while (row0 < rows) : (row0 += chunk_rows) {
-            const n = @min(chunk_rows, rows - row0) * row_len;
+        var block0: usize = 0;
+        while (row0 < rows) {
+            const count = @min(chunk_rows, axis_rows - row0 % axis_rows);
+            const blocks = if (along_row) count * di.blocks(row_len) else di.blocks(count / inner) * inner * row_len;
             const first = row0 * row_len;
-            const values: []f32 = staged[0..n];
+            const values: []f32 = staged[0 .. count * row_len];
             switch (source) {
                 .tensor => |src| src.store.readScalarRange(src.id, first, std.mem.sliceAsBytes(values)) catch return api_errors.ApiError.InvalidArgument,
                 .view => |v| v.readF32(first, values) catch return api_errors.ApiError.InvalidArgument,
             }
-            const out = dst[first / di.block_elems * di.block_bytes ..][0 .. n / di.block_elems * di.block_bytes];
-            quantize_mod.quantizeBlocks(dtype, shape, quant_axis, values, first, first / di.block_elems, out) catch |e| return switch (e) {
+            const out = dst[block0 * di.block_bytes ..][0 .. blocks * di.block_bytes];
+            quantize_mod.quantizeBlocks(dtype, shape, quant_axis, values, first, block0, out) catch |e| return switch (e) {
                 error.OutOfMemory => api_errors.ApiError.OutOfMemory,
                 error.Unsupported => api_errors.ApiError.UnsupportedFeature,
                 error.InvalidArgument => api_errors.ApiError.InvalidArgument,
             };
+            row0 += count;
+            block0 += blocks;
         }
         return t;
     }
@@ -729,13 +737,15 @@ pub const Context = struct {
             };
         }
 
+        var params = try paramsFromTemplate(self.allocator, &self.store, parts);
+        errdefer params.deinit(self.allocator, &self.store);
         return api_model.Model.init(
             self.allocator,
             dev.backend,
             &self.store,
             dev.target(opts.passes),
             .{ .parts = parts },
-            try paramsFromTemplate(self.allocator, parts),
+            params,
             .{},
         );
     }
@@ -744,12 +754,14 @@ pub const Context = struct {
 /// A parameter map keyed by graph value, from the template's snapshot of the bindings.
 fn paramsFromTemplate(
     allocator: std.mem.Allocator,
+    store: *manager_mod.StorageManager,
     parts: api_package_export.Parts,
 ) api_errors.ApiError!api_model.Params {
     var out = try api_model.Params.init(allocator, parts.params.len);
-    errdefer out.deinit(allocator);
+    errdefer out.deinit(allocator, store);
     for (parts.params, 0..) |tid, idx| {
         if (tid == api_model.no_param) continue;
+        store.holdTensor(tid);
         out.set(@intCast(idx), tid);
     }
     return out;

@@ -67,6 +67,7 @@ def load_model(
     growable: bool = False,
     initial_cache_capacity: int = 8,
     auto_positions: bool = True,
+    plan_cache_budget_bytes: int | None = None,
 ) -> Model:
     """Convenience helper for loading models (open sessions on the result).
 
@@ -86,6 +87,8 @@ def load_model(
       configure role-declared state (see `Model.load`): the runtime
       allocates/zeros KV-style caches itself and auto-feeds cache index /
       position inputs, so a stateful model needs only its real inputs bound.
+    - `plan_cache_budget_bytes` limits the memory kept for input shapes seen
+      before (see `Model.load`).
     """
 
     def _load(ctx: Context, dev: DeviceLike = None) -> Model:
@@ -97,6 +100,7 @@ def load_model(
             growable=growable,
             initial_cache_capacity=initial_cache_capacity,
             auto_positions=auto_positions,
+            plan_cache_budget_bytes=plan_cache_budget_bytes,
         )
 
     is_gpu, dev_idx = _gpu_adapter_from_device(device)

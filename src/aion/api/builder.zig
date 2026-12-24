@@ -976,6 +976,13 @@ pub const Builder = struct {
         return .{ .value = out };
     }
 
+    /// NHWC pooling: the max of each window unless `opts.kind` says otherwise.
+    pub fn pool2D(self: *Self, x: TensorRef, opts: @import("../graph/window.zig").Pool2D) Error!TensorRef {
+        const out = try self.graph.addPool2D(x.value, opts);
+        try self.autoNameIfUnnamed(out, if (opts.kind == .max) "max_pool2d" else "avg_pool2d");
+        return .{ .value = out };
+    }
+
     /// Gather rows from a 2D table using i32 indices.
     ///
     /// Shapes:
@@ -986,12 +993,6 @@ pub const Builder = struct {
     /// `data` and `indices`. This subsumes embedding lookup
     /// (`axis=0,batch_dims=0`) and per-batch row selection
     /// (`axis=1,batch_dims=1`).
-    pub fn maxPool2D(self: *Self, x: TensorRef, opts: @import("../graph/window.zig").Pool2D) Error!TensorRef {
-        const out = try self.graph.addMaxPool2D(x.value, opts);
-        try self.autoNameIfUnnamed(out, "max_pool2d");
-        return .{ .value = out };
-    }
-
     pub fn gather(self: *Self, data: TensorRef, indices: TensorRef, axis: i32, batch_dims: usize) Error!TensorRef {
         const out: ValueId = try self.graph.addGather(data.value, indices.value, axis, batch_dims);
         try self.autoNameIfUnnamed(out, "gather");
@@ -1328,10 +1329,12 @@ pub const Builder = struct {
         return .{ .values = .{ .value = outs[0] }, .indices = .{ .value = outs[1] } };
     }
 
-    /// In-place row scatter: `buf[idx] = src`. Output aliases `buf`.
-    pub fn scatterRow(self: *Self, buf: TensorRef, idx: TensorRef, src: TensorRef) Error!TensorRef {
-        const out: ValueId = try self.graph.addScatterRow(buf.value, idx.value, src.value);
-        try self.autoNameIfUnnamed(out, "scatter_row");
+    /// `data` with `updates` written where `gather(data, indices, axis, batch_dims)`
+    /// reads; `updates` has that gather's shape, less any axes of length one. Which of
+    /// two updates to one place wins is unspecified.
+    pub fn scatter(self: *Self, data: TensorRef, indices: TensorRef, updates: TensorRef, axis: i32, batch_dims: usize) Error!TensorRef {
+        const out: ValueId = try self.graph.addScatter(data.value, indices.value, updates.value, axis, batch_dims);
+        try self.autoNameIfUnnamed(out, "scatter");
         return .{ .value = out };
     }
 

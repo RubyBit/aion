@@ -20,6 +20,7 @@ const TensorId = manager_mod.TensorId;
 
 pub const invalid: TensorId = std.math.maxInt(TensorId);
 
+/// Holds each weight it names, so their bytes live as long as it does.
 pub const Params = struct {
     /// The tensor backing graph value `i`, or `invalid` when value `i` is not a
     /// parameter. Indexed by value so both sources fill it the same way.
@@ -31,11 +32,14 @@ pub const Params = struct {
         return .{ .by_value = by_value };
     }
 
-    pub fn deinit(self: *Params, allocator: std.mem.Allocator) void {
+    /// Let go of every weight: one nothing else holds or reads is freed.
+    pub fn deinit(self: *Params, allocator: std.mem.Allocator, store: *manager_mod.StorageManager) void {
+        for (self.by_value) |tid| if (tid != invalid) store.releaseHold(tid);
         allocator.free(self.by_value);
         self.* = undefined;
     }
 
+    /// Name `tid` as the weight for `value`, taking over a hold the caller has on it.
     pub fn set(self: *Params, value: u32, tid: TensorId) void {
         self.by_value[@intCast(value)] = tid;
     }

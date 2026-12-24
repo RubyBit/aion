@@ -81,7 +81,8 @@ pub const StepMap = struct {
         return self.in[0..self.op.arity()];
     }
 };
-pub const StepSoftmax = struct { out: TensorId, a: TensorId, axis: i32 };
+/// Softmax over the last axis; lowering moves any other axis there.
+pub const StepSoftmax = struct { out: TensorId, a: TensorId };
 pub const StepConv1D = struct {
     out: TensorId,
     x: TensorId,
@@ -94,7 +95,7 @@ pub const StepConv1D = struct {
     pad_mode: types.PadMode,
     groups: usize,
 };
-pub const StepMaxPool2D = struct { out: TensorId, x: TensorId, opts: @import("../graph/window.zig").Pool2D };
+pub const StepPool2D = struct { out: TensorId, x: TensorId, opts: @import("../graph/window.zig").Pool2D };
 
 pub const StepConv2D = struct {
     out: TensorId,
@@ -161,13 +162,15 @@ pub const StepReduce = struct {
     len: u32,
     inner: u32,
 };
-/// ArgMax over the last axis (v1): out (i32) = index of max of a along axis.
-pub const StepArgMax = struct { out: TensorId, a: TensorId, axis: usize };
+/// ArgMax over the last axis: out (i32) = index of max of a along it.
+pub const StepArgMax = struct { out: TensorId, a: TensorId };
 /// The `k` best values along the last axis and the index each came from, both
 /// sorted best-first with ties going to the lowest index.
-pub const StepTopK = struct { values: TensorId, indices: TensorId, a: TensorId, k: usize, axis: usize, largest: bool };
-/// In-place row scatter: buf[idx] = src. Output aliases buf (set in lowering).
-pub const StepScatterRow = struct { buf: TensorId, idx: TensorId, src: TensorId };
+pub const StepTopK = struct { values: TensorId, indices: TensorId, a: TensorId, k: usize, largest: bool };
+/// Write `updates` into `data` where a `StepGatherND` of the same axis, batch_dims
+/// and indices would read. `data` is the output as well: lowering copies it first
+/// when something else still needs what it held.
+pub const StepScatter = struct { data: TensorId, indices: TensorId, updates: TensorId, axis: u8, batch_dims: u8 };
 pub const StepConcatScalar = struct { out: TensorId, axis: usize, input_count: u8, inputs: [MAX_CONCAT_INPUTS]TensorId };
 pub const StepCopy = struct { dst: TensorId, src: TensorId };
 
@@ -233,8 +236,9 @@ pub const StepSequenceAppend = struct {
 /// Matmul with B conceptually transposed: C[m,n] = sum_k A[m,k] * B[n,k].
 ///
 /// Shapes:
-/// - a: f32 with trailing axis `K` (any leading rank; C's leading axes match A's).
-/// - b: q8_0 `[N, K]` with `quant_axis == 1` (per-row blocks).
+/// - a: f32 with trailing axis `K` (any leading rank; C's leading axes match A's),
+///   filled up to whole blocks when B is quantized.
+/// - b: f32 `[N, K]`, or q8_0 with `quant_axis == 1` (per-row blocks).
 /// - c: f32 `[..., N]`.
 pub const StepMatMulNT = struct {
     c: TensorId,
@@ -387,13 +391,13 @@ pub const Step = union(enum) {
     Softmax: StepSoftmax,
     Conv1D: StepConv1D,
     Conv2D: StepConv2D,
-    MaxPool2D: StepMaxPool2D,
+    Pool2D: StepPool2D,
     LayerNorm: StepLayerNorm,
     RMSNorm: StepRMSNorm,
     Attention: StepAttention,
     ArgMax: StepArgMax,
     TopK: StepTopK,
-    ScatterRow: StepScatterRow,
+    Scatter: StepScatter,
     Reduce: StepReduce,
     ConcatScalar: StepConcatScalar,
     Copy: StepCopy,
@@ -496,7 +500,7 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.w, .read);
             out.addOptional(&s.bias, .read);
         },
-        .MaxPool2D => |*s| {
+        .Pool2D => |*s| {
             out.add(&s.out, .write);
             out.add(&s.x, .read);
         },
@@ -540,10 +544,10 @@ pub fn tensorUses(step: *Step) TensorUses {
             out.add(&s.indices, .write);
             out.add(&s.a, .read);
         },
-        .ScatterRow => |*s| {
-            out.add(&s.buf, .read_write);
-            out.add(&s.idx, .read);
-            out.add(&s.src, .read);
+        .Scatter => |*s| {
+            out.add(&s.data, .read_write);
+            out.add(&s.indices, .read);
+            out.add(&s.updates, .read);
         },
         .Reduce => |*s| {
             out.add(&s.out, .write);

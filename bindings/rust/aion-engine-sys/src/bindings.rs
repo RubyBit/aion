@@ -762,10 +762,20 @@ impl AionUnaryOp {
     pub const AION_UNARY_ABS: AionUnaryOp = AionUnaryOp(8);
     pub const AION_UNARY_SIN: AionUnaryOp = AionUnaryOp(9);
     pub const AION_UNARY_COS: AionUnaryOp = AionUnaryOp(10);
+    pub const AION_UNARY_ROUND: AionUnaryOp = AionUnaryOp(11);
+    pub const AION_UNARY_FLOOR: AionUnaryOp = AionUnaryOp(12);
 }
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct AionUnaryOp(pub ::core::ffi::c_uint);
+impl AionPoolKind {
+    pub const AION_POOL_MAX: AionPoolKind = AionPoolKind(0);
+    pub const AION_POOL_AVG: AionPoolKind = AionPoolKind(1);
+    pub const AION_POOL_AVG_UNPADDED: AionPoolKind = AionPoolKind(2);
+}
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct AionPoolKind(pub ::core::ffi::c_uint);
 impl AionBinaryOp {
     pub const AION_BINARY_ADD: AionBinaryOp = AionBinaryOp(0);
     pub const AION_BINARY_SUB: AionBinaryOp = AionBinaryOp(1);
@@ -835,11 +845,11 @@ impl AionOp {
     pub const AION_OP_STFT: AionOp = AionOp(21);
     pub const AION_OP_CAST: AionOp = AionOp(22);
     pub const AION_OP_ARGMAX: AionOp = AionOp(23);
-    pub const AION_OP_SCATTER_ROW: AionOp = AionOp(24);
+    pub const AION_OP_SCATTER: AionOp = AionOp(24);
     pub const AION_OP_GATHER: AionOp = AionOp(25);
     pub const AION_OP_DIM: AionOp = AionOp(26);
     pub const AION_OP_IOTA: AionOp = AionOp(27);
-    pub const AION_OP_MAXPOOL2D: AionOp = AionOp(28);
+    pub const AION_OP_POOL2D: AionOp = AionOp(28);
     pub const AION_OP_WHERE: AionOp = AionOp(29);
 }
 #[repr(transparent)]
@@ -873,7 +883,7 @@ const _: () = {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union AionOpAttr {
-    pub maxpool2d: AionOpAttr__bindgen_ty_1,
+    pub pool2d: AionOpAttr__bindgen_ty_1,
     pub matmul: AionOpAttr__bindgen_ty_2,
     pub elemwise: AionOpAttr__bindgen_ty_3,
     pub unary: AionOpAttr__bindgen_ty_4,
@@ -899,6 +909,7 @@ pub union AionOpAttr {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_1 {
+    pub kind: AionPoolKind,
     pub kernel_h: usize,
     pub kernel_w: usize,
     pub stride_h: usize,
@@ -915,43 +926,46 @@ pub struct AionOpAttr__bindgen_ty_1 {
 const _: () = {
     [
         "Size of AionOpAttr__bindgen_ty_1",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_1>() - 88usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_1>() - 96usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_1",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_1>() - 8usize];
     [
+        "Offset of field: AionOpAttr__bindgen_ty_1::kind",
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, kind) - 0usize];
+    [
         "Offset of field: AionOpAttr__bindgen_ty_1::kernel_h",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, kernel_h) - 0usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, kernel_h) - 8usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::kernel_w",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, kernel_w) - 8usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, kernel_w) - 16usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::stride_h",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, stride_h) - 16usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, stride_h) - 24usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::stride_w",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, stride_w) - 24usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, stride_w) - 32usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::dilation_h",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, dilation_h) - 32usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, dilation_h) - 40usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::dilation_w",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, dilation_w) - 40usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, dilation_w) - 48usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::pad_top",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_top) - 48usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_top) - 56usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::pad_bottom",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_bottom) - 56usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_bottom) - 64usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::pad_left",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_left) - 64usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_left) - 72usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::pad_right",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_right) - 72usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, pad_right) - 80usize];
     [
         "Offset of field: AionOpAttr__bindgen_ty_1::ceil_mode",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, ceil_mode) - 80usize];
+    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_1, ceil_mode) - 88usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1472,11 +1486,11 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of AionOpAttr"][::core::mem::size_of::<AionOpAttr>() - 88usize];
+    ["Size of AionOpAttr"][::core::mem::size_of::<AionOpAttr>() - 96usize];
     ["Alignment of AionOpAttr"][::core::mem::align_of::<AionOpAttr>() - 8usize];
     [
-        "Offset of field: AionOpAttr::maxpool2d",
-    ][::core::mem::offset_of!(AionOpAttr, maxpool2d) - 0usize];
+        "Offset of field: AionOpAttr::pool2d",
+    ][::core::mem::offset_of!(AionOpAttr, pool2d) - 0usize];
     [
         "Offset of field: AionOpAttr::matmul",
     ][::core::mem::offset_of!(AionOpAttr, matmul) - 0usize];
@@ -1551,7 +1565,7 @@ pub struct AionOpSpec {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of AionOpSpec"][::core::mem::size_of::<AionOpSpec>() - 112usize];
+    ["Size of AionOpSpec"][::core::mem::size_of::<AionOpSpec>() - 120usize];
     ["Alignment of AionOpSpec"][::core::mem::align_of::<AionOpSpec>() - 8usize];
     [
         "Offset of field: AionOpSpec::op",

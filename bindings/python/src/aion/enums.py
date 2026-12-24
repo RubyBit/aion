@@ -62,6 +62,14 @@ class AionUnaryOp(IntEnum):
     AION_UNARY_ABS = 8
     AION_UNARY_SIN = 9
     AION_UNARY_COS = 10
+    AION_UNARY_ROUND = 11
+    AION_UNARY_FLOOR = 12
+
+
+class AionPoolKind(IntEnum):
+    AION_POOL_MAX = 0
+    AION_POOL_AVG = 1
+    AION_POOL_AVG_UNPADDED = 2
 
 
 class AionBinaryOp(IntEnum):
@@ -125,9 +133,9 @@ class AionOp(IntEnum):
     AION_OP_STFT = 21
     AION_OP_CAST = 22
     AION_OP_ARGMAX = 23
-    AION_OP_SCATTER_ROW = 24
+    AION_OP_SCATTER = 24
     AION_OP_GATHER = 25
     AION_OP_DIM = 26
     AION_OP_IOTA = 27
-    AION_OP_MAXPOOL2D = 28
+    AION_OP_POOL2D = 28
     AION_OP_WHERE = 29

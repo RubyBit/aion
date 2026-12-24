@@ -39,6 +39,12 @@ pub inline fn loadAligned(comptime V: type, ptr: anytype, comptime alignment: co
     return elems.*;
 }
 
+/// f32 lanes from `T` elements at `ptr`: f16 ones are widened.
+pub inline fn loadF32(comptime V: type, comptime T: type, ptr: [*]align(1) const T) V {
+    if (T == f32) return load(V, ptr);
+    return @floatCast(load(@Vector(@typeInfo(V).vector.len, T), ptr));
+}
+
 /// Store `value`'s elements at `ptr`, which may have any alignment.
 pub inline fn store(comptime V: type, ptr: anytype, value: V) void {
     storeAligned(V, ptr, 1, value);
@@ -55,8 +61,9 @@ pub inline fn storeAligned(comptime V: type, ptr: anytype, comptime alignment: c
 /// B panel `width` columns wide, as its first `kc` panel rows: element `(k, j)` lands
 /// at `panel[k * width + j]`. The transpose goes a 4x4 block at a time through
 /// registers, so each row is read, and each panel row written, a whole vector at a
-/// time. Columns `nr .. width` are zeroed, as the column packers leave them.
-pub fn transposeRowsIntoPanel(comptime width: usize, panel: []f32, kc: usize, nr: usize, rows: []align(1) const f32, ldb: usize, first: usize) void {
+/// time. Columns `nr .. width` are zeroed, as the column packers leave them. The
+/// panel is f32 whatever `T` the rows are.
+pub fn transposeRowsIntoPanel(comptime T: type, comptime width: usize, panel: []f32, kc: usize, nr: usize, rows: []align(1) const T, ldb: usize, first: usize) void {
     const V = @Vector(4, f32);
     var j: usize = 0;
     while (j + 4 <= nr) : (j += 4) {
@@ -64,10 +71,10 @@ pub fn transposeRowsIntoPanel(comptime width: usize, panel: []f32, kc: usize, nr
         var k: usize = 0;
         while (k + 4 <= kc) : (k += 4) {
             const cols = transpose4(.{
-                load(V, rows[base + k ..].ptr),
-                load(V, rows[base + ldb + k ..].ptr),
-                load(V, rows[base + 2 * ldb + k ..].ptr),
-                load(V, rows[base + 3 * ldb + k ..].ptr),
+                loadF32(V, T, rows[base + k ..].ptr),
+                loadF32(V, T, rows[base + ldb + k ..].ptr),
+                loadF32(V, T, rows[base + 2 * ldb + k ..].ptr),
+                loadF32(V, T, rows[base + 3 * ldb + k ..].ptr),
             });
             inline for (cols, 0..) |col, q| store(V, panel[(k + q) * width + j ..].ptr, col);
         }

@@ -174,7 +174,7 @@ pub const KOp = enum {
     rope,
     kv_append,
     argmax,
-    scatter_row,
+    scatter,
     attention,
     mha_cached,
     mha_window,
@@ -278,7 +278,7 @@ pub fn kInfo(op: KOp) KInfo {
         .rope => .{ .label = "rope", .out_elems = KA.RO_T * KA.RO_H * KA.RO_D, .bytes = @as(f64, KA.RO_T * KA.RO_H * KA.RO_D * 2) * 4.0 },
         .kv_append => .{ .label = "kv_append", .out_elems = KA.KV_H * KA.KV_T * KA.KV_D, .bytes = @as(f64, KA.KV_H * KA.KV_D * 2) * 4.0 },
         .argmax => .{ .label = "argmax", .out_elems = KA.AM_ROWS, .bytes = @as(f64, KA.AM_ROWS * KA.AM_COLS) * 4.0, .out_i32 = true },
-        .scatter_row => .{ .label = "scatter_row", .out_elems = KA.SC_ROWS * KA.SC_D, .bytes = @as(f64, KA.SC_D * 2) * 4.0 },
+        .scatter => .{ .label = "scatter", .out_elems = KA.SC_ROWS * KA.SC_D, .bytes = @as(f64, KA.SC_D * 2) * 4.0 },
         .attention => .{
             .label = "attn_seq",
             .out_elems = KA.AT_B * KA.AT_H * KA.AT_T * KA.AT_D,
@@ -420,11 +420,11 @@ pub fn buildK(alloc: std.mem.Allocator, mgr: *StorageManager, op: KOp, target: a
             const x = try inputF32(alloc, &g, mgr, &.{ KA.AM_ROWS, KA.AM_COLS }, 18);
             break :blk try g.addArgMax(x, -1);
         },
-        .scatter_row => blk: {
+        .scatter => blk: {
             const buf = try inputF32(alloc, &g, mgr, &.{ KA.SC_ROWS, KA.SC_D }, 19);
             const idx = try inputI32(&g, mgr, &.{1}, &.{1234});
             const src = try inputF32(alloc, &g, mgr, &.{KA.SC_D}, 20);
-            break :blk try g.addScatterRow(buf, idx, src);
+            break :blk try g.addScatter(buf, idx, src, 0, 0);
         },
         .attention => blk: {
             // Plain sequence, causal, no query-position/KV-length controls.

@@ -697,6 +697,47 @@ test "api: a tied q8 table looks up the same rows on gpu and cpu" {
     for (prod[0], prod[1]) |c, g| try std.testing.expectApproxEqAbs(c, g, 3e-2);
 }
 
+// A q8 axis that ends inside a block: a matmul pads its activation and a lookup cuts
+// its rows, so no kernel sees the partial block on either device.
+test "api: a q8 weight whose axis ends inside a block matches between gpu and cpu" {
+    const alloc = std.testing.allocator;
+    var ctx = try gpuContext(alloc);
+    defer ctx.deinit();
+
+    const k = 48;
+    const n = 32;
+    var w_v: [n * k]f32 = undefined;
+    for (&w_v, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7) % 29)) - 14)) * 0.02;
+    // One row takes the GEMV kernels, several the GEMM.
+    for ([_]usize{ 1, 6 }) |m| {
+        var x_v: [6 * k]f32 = undefined;
+        for (&x_v, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 11) % 31)) - 15)) * 0.03;
+        var got: [2][3][6 * k]f32 = @splat(@splat(@splat(0)));
+        for ([_]api.DeviceSelector{ .cpu, .{ .gpu = 0 } }, &got) |dev, *out| {
+            var bld = api.Builder.init(&ctx);
+            defer bld.deinit();
+            const x = try bld.param(try ctx.fromF32(&.{ m, k }, x_v[0 .. m * k]));
+            const by_k = try bld.paramNamed(try ctx.fromF32(&.{ k, n }, &w_v), "by_k", .{ .quantize = .q8_0 });
+            const by_row = try bld.paramNamed(try ctx.fromF32(&.{ n, k }, &w_v), "by_row", .{ .quantize = .q8_0 });
+            const ids = try bld.param(try ctx.fromArray([1][4]i32{.{ 0, 31, 7, 16 }}));
+            var model = try ctx.compileOn(dev, &bld, &.{
+                try bld.matmul(x, by_k, 1.0),
+                try bld.matmul(x, try bld.permute(by_row, &.{ 1, 0 }), 1.0),
+                try bld.gather(by_row, ids, 0, 0),
+            }, .{});
+            defer model.deinit();
+            var session = try model.createSession();
+            defer session.deinit();
+            try session.run(&.{});
+            for (out, [_]usize{ m * n, m * n, 4 * k }, 0..) |*o, len, i| try (try session.outputTensorAt(i)).read(o[0..len]);
+        }
+        // The cpu rounds x to int8 for a q8 matmul and the gpu keeps it f32.
+        for (0..2) |i| for (got[0][i], got[1][i]) |c, g| try std.testing.expectApproxEqAbs(c, g, 3e-2);
+        try std.testing.expectEqualSlices(f32, &got[0][2], &got[1][2]);
+        for (got[0][2][k..][0..k], w_v[31 * k ..][0..k]) |g, want| try std.testing.expectApproxEqAbs(want, g, 0.01);
+    }
+}
+
 // A table that is only looked up, by indices the caller supplies, never reaches the
 // device: the lookup runs on the host and its rows are uploaded. The same ids also
 // index a table the device contracts, so both sides read them.
@@ -936,4 +977,87 @@ test "api: every elementwise op and broadcast pattern matches between gpu and cp
             return error.TestExpectedApproxEqAbs;
         }
     }
+}
+
+// Changing an input's shape gives it a new device buffer, which may get the address of
+// one just freed. A program's cached bind groups must not take it for the old buffer.
+test "api: a gpu program run again after other shapes reads its new inputs" {
+    const alloc = std.testing.allocator;
+    var ctx = try gpuContext(alloc);
+    defer ctx.deinit();
+
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const names = [_][]const u8{ "a", "b", "c", "d" };
+    var in: [names.len]api.TensorRef = undefined;
+    for (names, &in) |name, *r| {
+        r.* = try bld.name(try bld.input(.f32, &.{ 1, 64 }), name);
+        try bld.symbolicDim(r.*, 0, "rows");
+    }
+    const y = try bld.mul(try bld.add(try bld.mul(in[0], in[1]), in[2]), in[3]);
+    var model = try ctx.compileOn(.{ .gpu = 0 }, &bld, &.{y}, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+
+    var bufs: [names.len][3 * 64]f32 = undefined;
+    var got: [3 * 64]f32 = undefined;
+    // Which freed address comes back depends on the order of the shapes: mix them.
+    var prng = std.Random.DefaultPrng.init(0);
+    for (0..60) |run| {
+        const rows = prng.random().intRangeAtMost(usize, 1, 3);
+        var given: [names.len]api.Input = undefined;
+        for (names, &bufs, &given, 0..) |name, *buf, *g, i| {
+            // Distinct per input and run, so reading any other buffer shows.
+            @memset(buf, @floatFromInt(run * names.len + i + 1));
+            g.* = .{ .name = name, .value = .{ .view = api.HostView.contiguous(.f32, &.{ rows, 64 }, std.mem.sliceAsBytes(buf[0 .. rows * 64])) } };
+        }
+        try session.run(&given);
+        try (try session.outputTensorAt(0)).read(got[0 .. rows * 64]);
+        const want = (bufs[0][0] * bufs[1][0] + bufs[2][0]) * bufs[3][0];
+        for (got[0 .. rows * 64]) |v| try std.testing.expectEqual(want, v);
+    }
+    try std.testing.expectEqual(@as(u64, 3), model.planCacheStats().builds);
+}
+
+// A run leaves the weights on the device, the quantized one only in its kernel's
+// order; the file is the one written before it, all the same.
+test "api: a model exported after a gpu run is the one exported before it" {
+    const alloc = std.testing.allocator;
+    var ctx = try gpuContext(alloc);
+    defer ctx.deinit();
+
+    var vals: [64 * 64]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.07;
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const x = try bld.name(try bld.input(.f32, &.{ 2, 64 }), "x");
+    const w = try bld.paramNamed(try ctx.fromF32(&.{ 64, 64 }, &vals), "w", .{ .quantize = .q8_0 });
+    const bias = try bld.paramNamed(try ctx.fromF32(&.{ 1, 64 }, vals[0..64]), "bias", .{});
+    const y = try bld.add(try bld.matmul(x, try bld.permute(w, &.{ 1, 0 }), 1.0), bias);
+    const outputs = [_]api.NamedTensorRef{.{ .name = "y", .tensor = y }};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const before = try tmp.dir.createFile(io, "before.aion", .{ .read = true });
+    defer before.close(io);
+    try ctx.exportModel(before, &bld, &outputs, .{});
+
+    var model = try ctx.compileOn(.{ .gpu = 0 }, &bld, &.{y}, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+    const given = try ctx.fromF32(&.{ 2, 64 }, vals[0..128]);
+    try session.run(&.{.{ .name = "x", .value = .{ .tensor = given } }});
+
+    const after = try tmp.dir.createFile(io, "after.aion", .{ .read = true });
+    defer after.close(io);
+    try ctx.exportModel(after, &bld, &outputs, .{});
+
+    const want = try tmp.dir.readFileAlloc(io, "before.aion", alloc, .unlimited);
+    defer alloc.free(want);
+    const got = try tmp.dir.readFileAlloc(io, "after.aion", alloc, .unlimited);
+    defer alloc.free(got);
+    try std.testing.expectEqualSlices(u8, want, got);
 }

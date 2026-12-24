@@ -26,7 +26,6 @@ const exec_conv = @import("exec/conv.zig");
 const exec_layernorm = @import("exec/layernorm.zig");
 const exec_attention = @import("exec/attention.zig");
 const exec_argmax = @import("exec/argmax.zig");
-const exec_scatter = @import("exec/scatter.zig");
 const exec_topk = @import("exec/topk.zig");
 const exec_rfft = @import("exec/rfft.zig");
 const exec_stft = @import("exec/stft.zig");
@@ -488,8 +487,7 @@ pub const CpuBackend = struct {
                 try exec_conv.execConv1D(&conv_ctx, s, store);
             },
 
-            .MaxPool2D => |s| try @import("exec/pool.zig").exec(
-                self.allocator,
+            .Pool2D => |s| try @import("exec/pool.zig").exec(
                 lane.poolPtr(),
                 lane.thread_count,
                 s,
@@ -535,8 +533,8 @@ pub const CpuBackend = struct {
                 try exec_topk.execTopK(self.allocator, pool_ptr, lane.thread_count, s, store);
             },
 
-            .ScatterRow => |s| {
-                try exec_scatter.execScatterRow(s, store);
+            .Scatter => |s| {
+                try exec_gather.execScatter(s, store);
             },
 
             .Copy => |s| {

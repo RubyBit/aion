@@ -4,6 +4,7 @@ const std = @import("std");
 const api = @import("api/api.zig");
 const graph_mod = @import("graph/graph.zig");
 const types = @import("backend/types.zig");
+const window = @import("graph/window.zig");
 const pkg_types = @import("storage/aion_file/types.zig");
 
 /// Every allocation behind the C ABI. `page_allocator` syscalls on each alloc
@@ -1271,6 +1272,14 @@ pub const AionUnaryOp = enum(c_int) {
     AION_UNARY_ABS = 8,
     AION_UNARY_SIN = 9,
     AION_UNARY_COS = 10,
+    AION_UNARY_ROUND = 11,
+    AION_UNARY_FLOOR = 12,
+};
+
+pub const AionPoolKind = enum(c_int) {
+    AION_POOL_MAX = 0,
+    AION_POOL_AVG = 1,
+    AION_POOL_AVG_UNPADDED = 2,
 };
 
 pub const AionBinaryOp = enum(c_int) {
@@ -1339,11 +1348,11 @@ pub const AionOp = enum(c_int) {
     AION_OP_STFT = 21,
     AION_OP_CAST = 22,
     AION_OP_ARGMAX = 23,
-    AION_OP_SCATTER_ROW = 24,
+    AION_OP_SCATTER = 24,
     AION_OP_GATHER = 25,
     AION_OP_DIM = 26,
     AION_OP_IOTA = 27,
-    AION_OP_MAXPOOL2D = 28,
+    AION_OP_POOL2D = 28,
     AION_OP_WHERE = 29,
     // Whatever a caller passes, read as an op rather than trusted to be one.
     _,
@@ -1388,7 +1397,7 @@ pub const AionOpAttr = extern union {
         groups: usize,
         pad_mode: AionPadMode,
     },
-    maxpool2d: extern struct { kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, dilation_h: usize, dilation_w: usize, pad_top: usize, pad_bottom: usize, pad_left: usize, pad_right: usize, ceil_mode: u32 },
+    pool2d: extern struct { kind: AionPoolKind, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, dilation_h: usize, dilation_w: usize, pad_top: usize, pad_bottom: usize, pad_left: usize, pad_right: usize, ceil_mode: u32 },
     conv2d: extern struct {
         stride_h: usize,
         stride_w: usize,
@@ -1462,6 +1471,16 @@ fn unaryFromC(op: AionUnaryOp) types.UnaryOp {
         .AION_UNARY_ABS => .abs,
         .AION_UNARY_SIN => .sin,
         .AION_UNARY_COS => .cos,
+        .AION_UNARY_ROUND => .round,
+        .AION_UNARY_FLOOR => .floor,
+    };
+}
+
+fn poolKindFromC(kind: AionPoolKind) window.PoolKind {
+    return switch (kind) {
+        .AION_POOL_MAX => .max,
+        .AION_POOL_AVG => .avg,
+        .AION_POOL_AVG_UNPADDED => .avg_unpadded,
     };
 }
 
@@ -2155,11 +2174,11 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
                 spec.attr.conv1d.groups,
             );
         },
-        .AION_OP_MAXPOOL2D => blk: {
+        .AION_OP_POOL2D => blk: {
             try need(n, 1, spec.inputs);
-            const p = spec.attr.maxpool2d;
+            const p = spec.attr.pool2d;
             if (p.ceil_mode > 1) return error.InvalidArgument;
-            break :blk try bld.maxPool2D(in(spec, 0), .{ .kernel_h = p.kernel_h, .kernel_w = p.kernel_w, .stride_h = p.stride_h, .stride_w = p.stride_w, .dilation_h = p.dilation_h, .dilation_w = p.dilation_w, .pad_top = p.pad_top, .pad_bottom = p.pad_bottom, .pad_left = p.pad_left, .pad_right = p.pad_right, .ceil_mode = p.ceil_mode != 0 });
+            break :blk try bld.pool2D(in(spec, 0), .{ .kind = poolKindFromC(p.kind), .kernel_h = p.kernel_h, .kernel_w = p.kernel_w, .stride_h = p.stride_h, .stride_w = p.stride_w, .dilation_h = p.dilation_h, .dilation_w = p.dilation_w, .pad_top = p.pad_top, .pad_bottom = p.pad_bottom, .pad_left = p.pad_left, .pad_right = p.pad_right, .ceil_mode = p.ceil_mode != 0 });
         },
         .AION_OP_CONV2D => blk: {
             try need(n, 2, spec.inputs);
@@ -2274,9 +2293,9 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
             try need(n, 1, spec.inputs);
             break :blk try bld.argmax(in(spec, 0), spec.attr.argmax.axis);
         },
-        .AION_OP_SCATTER_ROW => blk: {
+        .AION_OP_SCATTER => blk: {
             try need(n, 3, spec.inputs);
-            break :blk try bld.scatterRow(in(spec, 0), in(spec, 1), in(spec, 2));
+            break :blk try bld.scatter(in(spec, 0), in(spec, 1), in(spec, 2), spec.attr.gather.axis, spec.attr.gather.batch_dims);
         },
         .AION_OP_GATHER => blk: {
             try need(n, 2, spec.inputs);

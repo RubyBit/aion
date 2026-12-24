@@ -38,6 +38,28 @@ pub const Tuning = struct {
     nc: usize,
 };
 
+const PackBRows = *const fn (scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) types.BackendError!void;
+
+/// `K.packBTileRows` for a B of `T`.
+fn packBRows(comptime K: type, comptime T: type) PackBRows {
+    return struct {
+        fn pack(scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) types.BackendError!void {
+            return K.packBTileRows(T, scratch_bytes, k, n, ldb, b_bytes);
+        }
+    }.pack;
+}
+
+const PackedB = *const fn (scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: types.MatMulParams, c_bytes: []u8, a_bytes: []const u8) types.BackendError!void;
+
+/// `K.matmulPackedB` for an A of `A`.
+fn packedB(comptime K: type, comptime A: type) PackedB {
+    return struct {
+        fn matmul(scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: types.MatMulParams, c_bytes: []u8, a_bytes: []const u8) types.BackendError!void {
+            return K.matmulPackedB(A, scratch_bytes, packed_b_view, params, c_bytes, a_bytes);
+        }
+    }.matmul;
+}
+
 pub const F32Kernels = struct {
     tuning: Tuning,
 
@@ -47,11 +69,13 @@ pub const F32Kernels = struct {
     pack_b_tile: *const fn (scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) types.BackendError!void,
     /// `pack_b_tile` for a B stored as rows (`[N, K]`, rows `ldb` apart): the same
     /// packed tile, so a matmul against Bᵀ runs the same kernel.
-    pack_b_tile_rows: *const fn (scratch_bytes: []u8, k: usize, n: usize, ldb: usize, b_bytes: []const u8) types.BackendError!void,
+    pack_b_tile_rows: PackBRows,
+    pack_b_tile_rows_f16: PackBRows,
     pack_a_tile: *const fn (k: usize, m: usize, a_bytes: []const u8, packed_a_out: []align(32) f32) types.BackendError!void,
     pack_b_tile_f16_to_packed_f32: *const fn (packed_b: []align(32) f32, k: usize, n: usize, ldb: usize, b_bytes: []const u8) types.BackendError!void,
-    pack_a_tile_f16_to_packed_f32: *const fn (packed_a_out: []align(32) f32, m: usize, k: usize, a_bytes: []const u8) types.BackendError!void,
-    matmul_packed_b: *const fn (scratch_bytes: []u8, packed_b_view: []align(32) const f32, params: types.MatMulParams, c_bytes: []u8, a_bytes: []const u8) types.BackendError!void,
+    matmul_packed_b: PackedB,
+    /// `matmul_packed_b` over an f16 A; C is f32 in both.
+    matmul_packed_b_f16: PackedB,
     matmul_packed_ab: *const fn (packed_a: []align(32) const f32, packed_b_view: []align(32) const f32, params: types.MatMulParams, c_bytes: []u8) types.BackendError!void,
 
     /// A GEMM whose A operand is described by pointers rather than packed into a
@@ -77,11 +101,12 @@ pub fn smeKernels(comptime kc: usize, comptime mc: usize, comptime nc: usize, co
         .scratch_bytes = K.scratchBytes(),
         .scratch_alignment = K.ScratchAlignment,
         .pack_b_tile = K.packBTileF32,
-        .pack_b_tile_rows = K.packBTileF32Rows,
+        .pack_b_tile_rows = packBRows(K, f32),
+        .pack_b_tile_rows_f16 = packBRows(K, f16),
         .pack_a_tile = K.packATileF32,
         .pack_b_tile_f16_to_packed_f32 = K.packBTileF16ToPackedF32,
-        .pack_a_tile_f16_to_packed_f32 = K.packATileF16ToPackedF32,
-        .matmul_packed_b = K.matmulF32PackedB,
+        .matmul_packed_b = packedB(K, f32),
+        .matmul_packed_b_f16 = packedB(K, f16),
         .matmul_packed_ab = K.matmulF32PackedAB,
         .matmul_indirect = K.matmulF32Indirect,
     };
@@ -115,11 +140,12 @@ fn kernelsFor(comptime t: Tuning) F32Kernels {
         .scratch_bytes = K.scratchBytes(),
         .scratch_alignment = K.ScratchAlignment,
         .pack_b_tile = K.packBTileF32,
-        .pack_b_tile_rows = K.packBTileF32Rows,
+        .pack_b_tile_rows = packBRows(K, f32),
+        .pack_b_tile_rows_f16 = packBRows(K, f16),
         .pack_a_tile = K.packATileF32,
         .pack_b_tile_f16_to_packed_f32 = K.packBTileF16ToPackedF32,
-        .pack_a_tile_f16_to_packed_f32 = K.packATileF16ToPackedF32,
-        .matmul_packed_b = K.matmulF32PackedB,
+        .matmul_packed_b = packedB(K, f32),
+        .matmul_packed_b_f16 = packedB(K, f16),
         .matmul_packed_ab = K.matmulF32PackedAB,
     };
 }

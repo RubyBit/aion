@@ -651,12 +651,6 @@ pub const StorageManager = struct {
         return t.writeFromPackedQuant(packed_bytes);
     }
 
-    /// Read a range of `id`'s packed quant blocks (see `Tensor.readQuantBlocks`).
-    pub fn readQuantBlocks(self: *const Self, id: TensorId, first_block: usize, out: []u8) StorageError!void {
-        const t: *const Tensor = try self.getConst(id);
-        return t.readQuantBlocks(first_block, out);
-    }
-
     /// Write a range of `id`'s row-major elements (see `Tensor.writeScalarRange`).
     pub fn writeScalarRange(self: *Self, id: TensorId, first_elem: usize, packed_bytes: []const u8) StorageError!void {
         if (!(try self.tensorHasBacking(id))) try self.reserveHostBacking(id, try self.tensorLogicalBackingBytes(id));
@@ -703,10 +697,9 @@ pub const StorageManager = struct {
         return writeBytesAtPlacement(t, 0, packed_bytes[0..len]);
     }
 
-    /// Read packed quant blocks `[first_block, ..)` of `id` into `out`, wherever it lives.
-    pub fn readQuantBlocksAtPlacement(self: *Self, id: TensorId, first_block: usize, out: []u8) StorageError!void {
-        const t: *const Tensor = try self.getConst(id);
-        return self.readBytesAtPlacement(t, first_block * t.dtype.info().block_bytes, out);
+    /// Read `out.len` bytes at byte `offset` of `id`'s packed layout, wherever it lives.
+    pub fn readAtPlacement(self: *Self, id: TensorId, offset: usize, out: []u8) StorageError!void {
+        return self.readBytesAtPlacement(try self.getConst(id), offset, out);
     }
 
     /// Write `bytes` at byte `offset` of `id`'s packed layout, wherever it lives: a

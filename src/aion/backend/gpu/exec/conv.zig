@@ -147,7 +147,7 @@ fn chooseConvConfig(mm: *const matmul_exec.Matmul, ctx: Ctx, frame: *Frame, gp: 
             const in_grid = context.ceilDiv(t.gp.n, cfg.bn) <= context.MAX_GROUPS_PER_DIM and
                 context.ceilDiv(t.gp.m, cfg.bm) <= context.MAX_GROUPS_PER_DIM;
             return in_grid and codegen.fits(cfg, t.gp.m, t.gp.n, t.gp.k) and (!cfg.matrix or tilesFit(t.gp)) and
-                matmul_exec.eligibleConfig(cfg, t.ctx.gpu.limits, 16, @intCast(t.gp.n * @sizeOf(f32)));
+                matmul_exec.eligibleConfig(cfg, t.ctx.gpu.limits, &.{t.gp.n});
         }
 
         pub fn record(t: @This(), idx: usize, f: *Frame) ExecuteProgramError!void {

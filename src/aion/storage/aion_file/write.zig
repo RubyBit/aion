@@ -33,10 +33,10 @@ const NodeOp = types.NodeOp;
 const GraphMeta = types.GraphMeta;
 const Package = types.Package;
 
-pub fn writeFile(file: std.Io.File, pkg: *const Package) PackageError!void {
+pub fn writeFile(allocator: std.mem.Allocator, file: std.Io.File, pkg: *const Package) PackageError!void {
     try pkg.validate();
 
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
 
@@ -80,7 +80,7 @@ pub fn writeFile(file: std.Io.File, pkg: *const Package) PackageError!void {
     var at: usize = dir_offset + dir_size;
     for (sections.items, offsets) |section, off| {
         try writer.writeZeros(off - at);
-        try section.body.write(&writer);
+        try section.body.write(allocator, &writer);
         at = off + section.body.len();
     }
 
@@ -115,7 +115,7 @@ const EncodedSection = struct {
         const stream_chunk: usize = 64 << 20;
 
         /// Payloads read from a source stream through one bounded buffer.
-        fn write(self: Body, writer: *WriteCursor) PackageError!void {
+        fn write(self: Body, allocator: std.mem.Allocator, writer: *WriteCursor) PackageError!void {
             const t = switch (self) {
                 .bytes => |b| return writer.writeAll(b),
                 .tensors => |t| t,
@@ -124,8 +124,8 @@ const EncodedSection = struct {
             for (t.inits) |init| if (init.data == .source) {
                 widest = @max(widest, @min(init.data.len(), stream_chunk));
             };
-            const buf = std.heap.page_allocator.alloc(u8, widest) catch return PackageError.OutOfMemory;
-            defer std.heap.page_allocator.free(buf);
+            const buf = allocator.alloc(u8, widest) catch return PackageError.OutOfMemory;
+            defer allocator.free(buf);
 
             var count: [@sizeOf(u32)]u8 = undefined;
             std.mem.writeInt(u32, &count, @intCast(t.inits.len), .little);
@@ -316,7 +316,7 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendInt(out, allocator, u8, @backingInt(cv.pad_mode));
             try appendSize(out, allocator, cv.groups);
         },
-        .MaxPool2D => |opts| {
+        .Pool2D => |opts| {
             try appendInt(out, allocator, u64, @intCast(opts.kernel_h));
             try appendInt(out, allocator, u64, @intCast(opts.kernel_w));
             try appendInt(out, allocator, u64, @intCast(opts.stride_h));
@@ -328,6 +328,7 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendInt(out, allocator, u64, @intCast(opts.pad_left));
             try appendInt(out, allocator, u64, @intCast(opts.pad_right));
             try appendInt(out, allocator, u8, @intFromBool(opts.ceil_mode));
+            try appendInt(out, allocator, u8, @backingInt(opts.kind));
         },
         .Conv2D => |cv| {
             try appendSize(out, allocator, cv.stride_h);
@@ -378,8 +379,7 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
         .ArgMax => |am| {
             try appendInt(out, allocator, i32, am.axis);
         },
-        .ScatterRow => {},
-        .Gather => |gg| {
+        inline .Gather, .Scatter => |gg| {
             try appendInt(out, allocator, i32, gg.axis);
             try appendSize(out, allocator, gg.batch_dims);
         },

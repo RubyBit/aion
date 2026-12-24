@@ -61,7 +61,9 @@ fn comparisons_select_and_the_math_ops_run_on_floats() {
     b.output("select", less.select(a, c));
     b.output("less", less.cast(DType::F32));
     b.output("math", a.abs().exp().sin() + a.cos());
-    b.output("rounded", a.cast(DType::I32).cast(DType::F32));
+    b.output("truncated", a.cast(DType::I32).cast(DType::F32));
+    b.output("rounded", a.round());
+    b.output("floored", a.floor());
     let model = b.compile(Device::Cpu).unwrap();
 
     let av = [[-1.5f32, 2.0, 3.0], [4.0, -5.0, 0.5]];
@@ -77,8 +79,9 @@ fn comparisons_select_and_the_math_ops_run_on_floats() {
     assert_eq!(read("select"), each(&|x, y| if x < y { x } else { y }));
     assert_eq!(read("less"), each(&|x, y| if x < y { 1.0 } else { 0.0 }));
     close(&read("math"), &flat.iter().map(|x| x.abs().exp().sin() + x.cos()).collect::<Vec<_>>(), 1e-5);
-    // Half away from zero.
-    assert_eq!(read("rounded"), flat.iter().map(|x| x.round()).collect::<Vec<_>>());
+    assert_eq!(read("truncated"), flat.iter().map(|x| x.trunc()).collect::<Vec<_>>());
+    assert_eq!(read("rounded"), flat.iter().map(|x| x.round_ties_even()).collect::<Vec<_>>());
+    assert_eq!(read("floored"), flat.iter().map(|x| x.floor()).collect::<Vec<_>>());
 }
 
 #[test]
@@ -112,6 +115,26 @@ fn permute_and_pad_move_elements_as_numpy_does() {
         3.0, 2.0, 1.0, 2.0, 3.0, 2.0,
     ];
     assert_eq!(read("reflect"), (vec![3, 6], reflect));
+}
+
+#[test]
+fn scatter_writes_where_gather_reads() {
+    let ctx = ctx();
+    let b = Builder::new(&ctx).unwrap();
+    let x = b.input("x", DType::F32, &[2, 3]);
+    let i = b.input("i", DType::I32, &[2, 1]);
+    let u = b.input("u", DType::F32, &[2, 1]);
+    let y = x.scatter(i, u, 1, 1);
+    b.output("y", y);
+    b.output("back", y.gather(i, 1, 1));
+    let model = b.compile(Device::Cpu).unwrap();
+
+    let mut s = model.session().unwrap();
+    let (xs, is, us) = ([[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]], [[2i32], [0]], [[30.0f32], [40.0]]);
+    s.run(&[("x", Input::array(&xs)), ("i", Input::array(&is)), ("u", Input::array(&us))]).unwrap();
+    let read = |name: &str| s.output(name).unwrap().to_vec::<f32>().unwrap();
+    assert_eq!(read("y"), [1.0, 2.0, 30.0, 40.0, 5.0, 6.0]);
+    assert_eq!(read("back"), [30.0, 40.0]);
 }
 
 #[test]

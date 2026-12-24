@@ -124,8 +124,8 @@ pub const OpTag = enum(u16) {
     /// Index of the maximum value along an axis (v1: last axis). Output dtype i32.
     ArgMax = 25,
 
-    /// In-place scatter of one row: buf[idx] = src. Output aliases buf.
-    ScatterRow = 26,
+    /// General scatter: `Gather` the other way round.
+    Scatter = 26,
     /// General gather with TensorFlow-style `axis` / `batch_dims` semantics.
     Gather = 27,
     /// One input extent reified as an i32 one-element tensor.
@@ -136,7 +136,7 @@ pub const OpTag = enum(u16) {
     /// The `k` largest (or smallest) values along an axis, and where they came
     /// from. Two outputs: values, then i32 indices.
     TopK = 30,
-    MaxPool2D = 31,
+    Pool2D = 31,
     /// `a` where `cond` is nonzero, else `b`; all three broadcast together.
     Where = 32,
 };
@@ -464,9 +464,11 @@ pub const Op = union(OpTag) {
     /// shape = input shape with `axis` removed (rank R-1; rank-1 input -> [1]).
     ArgMax: struct { axis: i32 },
 
-    /// In-place row scatter: buf[idx] = src. Inputs (buf, idx[1] i32, src). The
-    /// "row" is buf[1:] flattened (scalar for rank-1 buf). Output aliases buf.
-    ScatterRow: void,
+    /// `data` with `updates` written where `Gather` with the same indices, axis and
+    /// batch_dims would read. Inputs (data, indices i32, updates); `updates` has that
+    /// gather's shape, and may leave out axes of length one. Which of two updates to
+    /// one place wins is unspecified.
+    Scatter: struct { axis: i32, batch_dims: usize },
     Gather: struct { axis: i32, batch_dims: usize },
     Dim: struct { axis: i32 },
     Iota: struct { axis: i32 },
@@ -481,7 +483,7 @@ pub const Op = union(OpTag) {
     /// but lowering implements the LAST axis (transpose to reach another) — the
     /// same restriction `ArgMax` carries.
     TopK: struct { k: usize, axis: i32, largest: bool = true },
-    MaxPool2D: @import("window.zig").Pool2D,
+    Pool2D: @import("window.zig").Pool2D,
     /// Inputs: cond (i32), a, b (one dtype).
     Where: void,
 
@@ -543,9 +545,9 @@ pub fn opInputArity(op: Op) InputArity {
         .STFT => .{ .exact = 2 },
         // q, k, v, pos_emb, pos_bias_u, pos_bias_v, [mask]
         .ArgMax => .{ .exact = 1 },
-        .ScatterRow => .{ .exact = 3 },
+        .Scatter => .{ .exact = 3 },
         .Gather => .{ .exact = 2 },
-        .MaxPool2D => .{ .exact = 1 },
+        .Pool2D => .{ .exact = 1 },
         .Where => .{ .exact = 3 },
         .Dim => .{ .exact = 1 },
         .Iota => .{ .exact = 1 },
@@ -1105,9 +1107,9 @@ pub const Graph = struct {
         return self.addNodeMulti(.{ .TopK = .{ .k = k, .axis = axis, .largest = largest } }, &[_]ValueId{x}, 2);
     }
 
-    /// In-place row scatter: buf[idx] = src. Output aliases buf.
-    pub fn addScatterRow(self: *Self, buf: ValueId, idx: ValueId, src: ValueId) GraphError!ValueId {
-        return self.addNodeInternal(.{ .ScatterRow = {} }, &[_]ValueId{ buf, idx, src });
+    /// `data` with `updates` written at `indices`; see `Op.Scatter`.
+    pub fn addScatter(self: *Self, data: ValueId, indices: ValueId, updates: ValueId, axis: i32, batch_dims: usize) GraphError!ValueId {
+        return self.addNodeInternal(.{ .Scatter = .{ .axis = axis, .batch_dims = batch_dims } }, &[_]ValueId{ data, indices, updates });
     }
 
     /// Grouped-query attention; see `Op.Attention`. The optional inputs are
@@ -1163,8 +1165,8 @@ pub const Graph = struct {
         return self.addNodeInternal(.Copy, &[_]ValueId{a});
     }
 
-    pub fn addMaxPool2D(self: *Self, x: ValueId, opts: @import("window.zig").Pool2D) GraphError!ValueId {
-        return self.addNodeInternal(.{ .MaxPool2D = opts }, &.{x});
+    pub fn addPool2D(self: *Self, x: ValueId, opts: @import("window.zig").Pool2D) GraphError!ValueId {
+        return self.addNodeInternal(.{ .Pool2D = opts }, &.{x});
     }
 
     pub fn addGather(self: *Self, data: ValueId, indices: ValueId, axis: i32, batch_dims: usize) GraphError!ValueId {

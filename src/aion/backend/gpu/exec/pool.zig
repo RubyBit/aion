@@ -5,28 +5,32 @@ const context = @import("../context.zig");
 const Frame = @import("../frame.zig").Frame;
 const exe = @import("../../../runtime/executable.zig");
 const Error = @import("../../backend.zig").ExecuteProgramError;
-const kernel: @import("../pipelines.zig").KernelDesc = .{ .name = "max_pool2d", .wgsl = @embedFile("../kernels/pool.wgsl") };
+const kernels: @import("../pipelines.zig").FloatKernel = .init("pool2d", @embedFile("../kernels/pool.wgsl"));
 /// Field order matches `struct Params` in pool.wgsl.
 const Params = extern struct {
     src_shape: [4]u32,
     dst_shape: [4]u32,
-    window: [4]u32,
-    geometry: [4]u32,
-    control: [4]u32,
+    kernel: [2]u32,
+    stride: [2]u32,
+    dilation: [2]u32,
+    before: [2]u32,
+    after: [2]u32,
+    n: u32,
+    kind: u32,
 };
 fn cast(n: usize) Error!u32 {
     return std.math.cast(u32, n) orelse error.Unsupported;
 }
 
-pub fn exec(ctx: context.Ctx, frame: *Frame, s: exe.StepMaxPool2D) Error!void {
+pub fn exec(ctx: context.Ctx, frame: *Frame, s: exe.StepPool2D) Error!void {
     const input = try ctx.store.meta(s.x);
     const output = try ctx.store.meta(s.out);
     const shape = s.opts.output(input.shape) catch return error.InvalidArgument;
     if (!std.mem.eql(usize, &shape, output.shape) or input.dtype != output.dtype) return error.ExecutionFailed;
     if (input.chunks != 1 or output.chunks != 1) return error.Unsupported;
-    const f32_data = switch (input.dtype) {
-        .f32 => true,
-        .f16 => false,
+    const kernel = switch (input.dtype) {
+        .f32 => kernels.f32,
+        .f16 => kernels.f16,
         else => return error.Unsupported,
     };
     var n: usize = 1;
@@ -45,11 +49,15 @@ pub fn exec(ctx: context.Ctx, frame: *Frame, s: exe.StepMaxPool2D) Error!void {
         p.dst_shape[d] = try cast(output.shape[d]);
     }
     const o = s.opts;
-    p.window = .{ try cast(o.kernel_h), try cast(o.kernel_w), try cast(o.stride_h), try cast(o.stride_w) };
-    p.geometry = .{ try cast(o.dilation_h), try cast(o.dilation_w), try cast(o.pad_top), try cast(o.pad_left) };
-    p.control = .{ try cast(n), 0, 0, 0 };
-    const built = try ctx.pipes.get(kernel, if (f32_data) "pool_f32" else "pool_f16");
+    p.kernel = .{ try cast(o.kernel_h), try cast(o.kernel_w) };
+    p.stride = .{ try cast(o.stride_h), try cast(o.stride_w) };
+    p.dilation = .{ try cast(o.dilation_h), try cast(o.dilation_w) };
+    p.before = .{ try cast(o.pad_top), try cast(o.pad_left) };
+    p.after = .{ try cast(o.pad_bottom), try cast(o.pad_right) };
+    p.n = try cast(n);
+    p.kind = @backingInt(o.kind);
+    const built = try ctx.pipes.get(kernel, "pool");
     const bufs = [_]wgpu.c.WGPUBuffer{ ctx.devmem.bufferFor(src.handle).?, ctx.devmem.bufferFor(dst.handle).? };
     const sizes = [_]u64{ src.len, dst.len };
-    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&p), .{ @max(1, @min(context.ceilDiv(p.control[0], 64), context.MAX_GROUPS_1D)), 1, 1 });
+    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&p), .{ @max(1, @min(context.ceilDiv(p.n, 64), context.MAX_GROUPS_1D)), 1, 1 });
 }

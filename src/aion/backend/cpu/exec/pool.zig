@@ -4,17 +4,15 @@ const ts = @import("../../../runtime/tensor_store.zig");
 const exe = @import("../../../runtime/executable.zig");
 const thread_pool = @import("../../../runtime/thread_pool.zig");
 const Error = @import("../../backend.zig").ExecuteProgramError;
-const simd = @import("../kernels/simd.zig");
+const window = @import("../../../graph/window.zig");
 const exec_utils = @import("utils.zig");
 
 pub fn exec(
-    allocator: std.mem.Allocator,
     pool: ?*thread_pool.ThreadPool,
     thread_count: usize,
-    s: exe.StepMaxPool2D,
+    s: exe.StepPool2D,
     store: ts.TensorStore,
 ) Error!void {
-    _ = allocator;
     const meta = try store.meta(s.x);
     const out = try store.meta(s.out);
     const shape = s.opts.output(meta.shape) catch return error.InvalidArgument;
@@ -26,29 +24,11 @@ pub fn exec(
     }
 }
 
-/// `dst = max(dst, src)` over `n` channels. A NaN sample must survive, and
-/// `src > dst` is false for NaN, so it is tested for on its own.
-inline fn maxInto(comptime T: type, dst: []align(1) T, src: []align(1) const T) void {
-    const lanes = std.simd.suggestVectorLength(T) orelse 1;
-    const V = @Vector(lanes, T);
-    var i: usize = 0;
-    while (i + lanes <= dst.len) : (i += lanes) {
-        const d: *align(1) V = @ptrCast(dst.ptr + i);
-        const b: V = simd.load(V, src.ptr + i);
-        const a: V = d.*;
-        d.* = @select(T, (b != b) | (b > a), b, a);
-    }
-    while (i < dst.len) : (i += 1) {
-        const b = src[i];
-        if (b != b or b > dst[i]) dst[i] = b;
-    }
-}
-
-/// NHWC max pooling: an output row `(b, h)` is independent of every other, and each
-/// pixel folds its in-bounds taps as contiguous runs of channels.
+/// NHWC pooling: an output row `(b, h)` is independent of every other. A pixel takes
+/// its channels some vectors at a time, and folds every tap of those in registers.
 fn Rows(comptime T: type) type {
     return struct {
-        s: exe.StepMaxPool2D,
+        opts: window.Pool2D,
         in_shape: [4]usize,
         out_shape: [4]usize,
         x: []align(1) const T,
@@ -57,25 +37,41 @@ fn Rows(comptime T: type) type {
         const Self = @This();
 
         fn call(self: *Self, start: usize, end: usize, _: usize) Error!void {
-            for (start..end) |row| self.runRow(row / self.out_shape[1], row % self.out_shape[1]);
+            for (start..end) |row| switch (self.opts.kind) {
+                .max => self.runRow(true, row),
+                .avg, .avg_unpadded => self.runRow(false, row),
+            };
         }
 
-        fn runRow(self: *Self, b: usize, h: usize) void {
-            const p = self.s.opts;
+        fn runRow(self: *Self, comptime max: bool, row: usize) void {
+            // A max is one of the elements; a sum of f16s needs more than f16 holds.
+            const Acc = if (max) T else f32;
+            const lanes = std.simd.suggestVectorLength(Acc) orelse 1;
+            const p = self.opts;
+            const h_out = self.out_shape[1];
+            const w_out = self.out_shape[2];
             const c = self.out_shape[3];
-            const h_in = self.in_shape[1];
             const w_in = self.in_shape[2];
-            for (0..self.out_shape[2]) |w| {
-                const dst = self.y[((b * self.out_shape[1] + h) * self.out_shape[2] + w) * c ..][0..c];
-                @memset(dst, -std.math.inf(T));
-                for (0..p.kernel_h) |kh| {
-                    const ih = @as(isize, @intCast(h * p.stride_h + kh * p.dilation_h)) - @as(isize, @intCast(p.pad_top));
-                    if (ih < 0 or ih >= h_in) continue;
-                    for (0..p.kernel_w) |kw| {
-                        const iw = @as(isize, @intCast(w * p.stride_w + kw * p.dilation_w)) - @as(isize, @intCast(p.pad_left));
-                        if (iw < 0 or iw >= w_in) continue;
-                        const at = ((b * h_in + @as(usize, @intCast(ih))) * w_in + @as(usize, @intCast(iw))) * c;
-                        maxInto(T, dst, self.x[at..][0..c]);
+            const image = self.x[row / h_out * self.in_shape[1] * w_in * c ..];
+            const th: window.Taps = .at(row % h_out, self.in_shape[1], p.kernel_h, p.stride_h, p.dilation_h, p.pad_top, p.pad_bottom);
+            for (0..w_out) |w| {
+                const tw: window.Taps = .at(w, w_in, p.kernel_w, p.stride_w, p.dilation_w, p.pad_left, p.pad_right);
+                const count = if (p.kind == .avg) th.padded * tw.padded else th.len * tw.len;
+                const dst = self.y[(row * w_out + w) * c ..][0..c];
+                // A window that misses the input averages to zero.
+                const scale = 1.0 / @as(f32, @floatFromInt(@max(count, 1)));
+                var c0: usize = 0;
+                inline for (.{ 4 * lanes, lanes, 1 }) |n| {
+                    while (c0 + n <= c) : (c0 += n) {
+                        var acc: @Vector(n, Acc) = @splat(if (max) -std.math.inf(Acc) else 0.0);
+                        for (0..th.len) |kh| for (0..tw.len) |kw| {
+                            const at = ((th.first + kh * p.dilation_h) * w_in + tw.first + kw * p.dilation_w) * c + c0;
+                            const v: @Vector(n, Acc) = @as(@Vector(n, T), image[at..][0..n].*);
+                            // `v > acc` is false for a NaN, which must win.
+                            acc = if (max) @select(Acc, (v != v) | (v > acc), v, acc) else acc + v;
+                        };
+                        if (!max) acc *= @splat(scale);
+                        dst[c0..][0..n].* = @as(@Vector(n, T), @floatCast(acc));
                     }
                 }
             }
@@ -87,7 +83,7 @@ fn run(
     comptime T: type,
     pool: ?*thread_pool.ThreadPool,
     thread_count: usize,
-    s: exe.StepMaxPool2D,
+    s: exe.StepPool2D,
     store: ts.TensorStore,
     meta: ts.TensorMeta,
     out: ts.TensorMeta,
@@ -98,7 +94,7 @@ fn run(
     defer store.releaseMut(y.token);
 
     var rows: Rows(T) = .{
-        .s = s,
+        .opts = s.opts,
         .in_shape = meta.shape[0..4].*,
         .out_shape = out.shape[0..4].*,
         .x = std.mem.bytesAsSlice(T, x.bytes),

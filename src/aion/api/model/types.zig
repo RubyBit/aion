@@ -81,10 +81,13 @@ pub const LoadModelOptions = struct {
     /// A role input a run is given always overrides its auto value.
     auto_positions: bool = true,
 
-    /// Maximum physical bytes retained by exact-shape compiled
-    /// specializations. Eviction is LRU and an individual specialization may
-    /// exceed the budget (in which case it is retained alone).
-    plan_cache_budget_bytes: usize = 256 * 1024 * 1024,
+    /// The most workspace kept by programs compiled for input shapes seen before; the
+    /// least recently used go first. One program may exceed it, and is then kept alone.
+    ///
+    /// Small, because compiling a shape again costs a few percent of running it, while
+    /// a language model sees a new prompt length almost every time. It should still fit
+    /// a typical prompt's program beside the one-token program every decode step reuses.
+    plan_cache_budget_bytes: usize = 64 * 1024 * 1024,
 
     /// Which optional rewrite passes to run. Null takes `opt.defaults` for the target,
     /// which is what production wants; set it to bisect a pass on a real model.

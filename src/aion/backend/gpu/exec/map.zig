@@ -200,9 +200,8 @@ const Kernel = struct {
             .unary => |u| unary(w, u, "v0"),
             .gate => |act| w.fmt("{s} * v1", .{unary(w, act, "v0")}),
             .where => "select(v2, v1, v0 != 0)",
-            // WGSL's float-to-int conversion clamps; its round() is half-to-even,
-            // so half away from zero is written out, as the CPU rounds.
-            .cast => if (self.out == .i32 and self.in[0] != .i32) "sign(v0) * floor(abs(v0) + 0.5)" else "v0",
+            // WGSL's float-to-int conversion truncates and clamps, as the CPU's does.
+            .cast => "v0",
             .binary => |b| switch (b) {
                 .add => "v0 + v1",
                 .sub => "v0 - v1",
@@ -229,7 +228,7 @@ fn unary(w: *Wgsl, op: types.UnaryOp, v: []const u8) []const u8 {
         .silu => w.fmt("{s} * sigmoidApprox({s})", .{ v, v }),
         .sigmoid => w.fmt("sigmoidApprox({s})", .{v}),
         .tanh => w.fmt("tanhApprox({s})", .{v}),
-        inline .sqrt, .log, .exp, .abs, .sin, .cos => |f| w.fmt(@tagName(f) ++ "({s})", .{v}),
+        inline .sqrt, .log, .exp, .abs, .sin, .cos, .round, .floor => |f| w.fmt(@tagName(f) ++ "({s})", .{v}),
     };
 }
 

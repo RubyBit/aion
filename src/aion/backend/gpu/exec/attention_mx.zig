@@ -39,6 +39,7 @@ const wgpu = @import("../wgpu.zig");
 const pipelines = @import("../pipelines.zig");
 const template = @import("../wgsl_template.zig");
 const context = @import("../context.zig");
+const widen = @import("widen.zig");
 const backend_mod = @import("../../backend.zig");
 
 const c = wgpu.c;
@@ -90,23 +91,11 @@ pub fn record(ctx: Ctx, frame: *Frame, params: []const u8, bufs: [8]c.WGPUBuffer
     var n = sizes;
     if (shape.kv_f16) {
         // Both caches into scratch as f32, K then V; the kernel reads both from it.
-        const k_words = sizes[1] / 4;
-        const v_words = sizes[2] / 4;
-        const wide_bytes = (k_words + v_words) * 2 * @sizeOf(f32);
-        const wide = ctx.scratch.ensure(ctx.gpu, wide_bytes) catch return error.ExecutionFailed;
-        const groups = std.math.divCeil(u64, k_words + v_words, WIDEN_WG) catch unreachable;
-        const gx = @min(groups, context.MAX_GROUPS_PER_DIM);
-        const wp: WidenParams = .{ .a_words = @intCast(k_words), .b_words = @intCast(v_words) };
-        const widen = try ctx.pipes.get(widen_kernel, "widen");
-        try frame.recordCompute(widen, &.{ bufs[1], bufs[2], wide }, &.{ sizes[1], sizes[2], wide_bytes }, std.mem.asBytes(&wp), .{
-            @intCast(gx),
-            @intCast(std.math.divCeil(u64, groups, gx) catch unreachable),
-            1,
-        });
-        b[1] = wide;
-        b[2] = wide;
-        n[1] = wide_bytes;
-        n[2] = wide_bytes;
+        const wide = try widen.record(ctx, frame, bufs[1], bufs[2], sizes[1..3].*);
+        b[1] = wide.buffer;
+        b[2] = wide.buffer;
+        n[1] = wide.bytes;
+        n[2] = wide.bytes;
     }
     const built = try ctx.pipes.get(kernels[shape.dv / DV_STEP - 1], "attn_mx");
     try frame.recordCompute(built, &b, &n, params, .{
@@ -115,14 +104,6 @@ pub fn record(ctx: Ctx, frame: *Frame, params: []const u8, bufs: [8]c.WGPUBuffer
         @intCast(shape.batch),
     });
 }
-
-/// Widens two f16 buffers into one f32 buffer (kernels/widen_f16.wgsl): bindings
-/// a, b, out, then `WidenParams`. Entry point `widen`.
-const widen_kernel: KernelDesc = .{ .name = "widen_f16", .wgsl = @embedFile("../kernels/widen_f16.wgsl") };
-/// Invocations per `widen` workgroup (`WG` in the shader).
-const WIDEN_WG: u64 = 256;
-/// Field order matches `struct Params` in widen_f16.wgsl.
-const WidenParams = extern struct { a_words: u32, b_words: u32, _p0: u32 = 0, _p1: u32 = 0 };
 
 const kernels = blk: {
     @setEvalBranchQuota(10_000_000);

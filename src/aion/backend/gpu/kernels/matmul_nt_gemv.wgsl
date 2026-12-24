@@ -2,9 +2,10 @@
 //
 // Matvec for MatMulNT (M == 1, the decode hot path; small M runs one per row):
 //   C[n] = alpha * sum_k A[k] * B[n, k]  +  beta * C[n]
-// with B either q8_0 [N, K] (blocks of an f16 scale + 32 i8, 34 bytes) or f32.
+// with B q8_0 [N, K] (blocks of an f16 scale + 32 i8, 34 bytes). A float B runs
+// matmul_float_gemv.wgsl.
 //
-// Layout trick for q8_0: a single 34-byte block is only 2-byte aligned, so the
+// Layout trick: a single 34-byte block is only 2-byte aligned, so the
 // kernel walks BLOCK PAIRS (68 bytes = 17 u32 words, always word-aligned when
 // rows hold an even number of blocks — the backend requires K % 64 == 0):
 //   w0        = d0 | qs0[0..1]<<16
@@ -15,7 +16,7 @@
 // are read directly.
 //
 // Work shape: 256-thread workgroups = 8 output rows x 32 lanes. Lanes stride
-// the row's block pairs (f32: vec4 chunks), then a shared-memory tree reduce
+// the row's block pairs, then a shared-memory tree reduce
 // folds the 32 lane partials per row. Bandwidth-bound: B is read exactly once.
 
 @group(0) @binding(0) var<storage, read>       a: array<vec4<f32>>;
@@ -97,33 +98,6 @@ fn gemv_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
                 s1 += dot(i8x4f(b[base + 9u + j]), a[a0 + 8u + j]);
             }
             acc += d0 * s0 + d1 * s1;
-        }
-    }
-
-    let total = reduceRow(lidx, lane, acc);
-    if (in_bounds && lane == 0u) { store(n, total); }
-}
-
-@compute @workgroup_size(256)
-fn gemv_f32(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lidx: u32) {
-    let grp = lidx / TPR;
-    let lane = lidx % TPR;
-    let n = wid.x * RPW + grp;
-    let in_bounds = n < p.n;
-
-    var acc = 0.0;
-    if (in_bounds) {
-        let row_base = n * p.b_wpr;
-        let chunks = p.k / 4u;
-        for (var wj = lane; wj < chunks; wj += TPR) {
-            let o = row_base + wj * 4u;
-            let bv = vec4<f32>(
-                bitcast<f32>(b[o]),
-                bitcast<f32>(b[o + 1u]),
-                bitcast<f32>(b[o + 2u]),
-                bitcast<f32>(b[o + 3u]),
-            );
-            acc += dot(bv, a[p.a_off + wj]);
         }
     }
 

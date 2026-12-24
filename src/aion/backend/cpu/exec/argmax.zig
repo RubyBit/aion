@@ -26,9 +26,6 @@ pub fn execArgMax(
     if (out_meta.dtype != .i32) return BackendError.InvalidArgument;
 
     const in_rank: usize = @as(usize, in_meta.rank);
-    // v1: reduce the last axis only.
-    if (s.axis != in_rank - 1) return BackendError.InvalidArgument;
-
     const n: usize = in_meta.shape[in_rank - 1];
     if (n == 0) return BackendError.InvalidArgument;
     var outer: usize = 1;

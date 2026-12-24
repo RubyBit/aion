@@ -84,8 +84,7 @@ fn requireScalarFloat(dtype: types.DType) ExecuteProgramError!void {
     }
 }
 
-/// Softmax over the last axis. Negative axes were normalized by the graph API;
-/// the step still carries i32, so normalize again here.
+/// Softmax over the last axis.
 pub fn execSoftmax(ctx: Ctx, frame: *Frame, s: executable.StepSoftmax) ExecuteProgramError!void {
     const hs = ctx.store;
     const meta = hs.meta(s.out) catch return error.ExecutionFailed;
@@ -94,10 +93,6 @@ pub fn execSoftmax(ctx: Ctx, frame: *Frame, s: executable.StepSoftmax) ExecutePr
     if (a_meta.dtype != meta.dtype) return error.Unsupported;
     try requireWhole(.{ meta, a_meta });
 
-    const rank: usize = @as(usize, meta.rank);
-    var axis: i32 = s.axis;
-    if (axis < 0) axis += @intCast(rank);
-    if (axis < 0 or axis != @as(i32, @intCast(rank - 1))) return error.Unsupported; // last axis only
     const rv = try rowsOf(meta);
     if (rv.rows == 0) return;
 
@@ -233,8 +228,6 @@ pub fn execArgMax(ctx: Ctx, frame: *Frame, s: executable.StepArgMax) ExecuteProg
     const out_meta = hs.meta(s.out) catch return error.ExecutionFailed;
     if (out_meta.dtype != .i32) return error.Unsupported;
 
-    const rank: usize = @as(usize, meta.rank);
-    if (rank == 0 or s.axis != rank - 1) return error.Unsupported; // last axis only
     try requireWhole(.{ meta, out_meta });
     const xv = try rowsOf(meta);
     var out_n: usize = 1;
@@ -297,7 +290,7 @@ pub fn execTopK(ctx: Ctx, frame: *Frame, s: executable.StepTopK) ExecuteProgramE
     if (val_meta.dtype != meta.dtype or idx_meta.dtype != .i32) return error.Unsupported;
 
     const rank: usize = @as(usize, meta.rank);
-    if (rank == 0 or s.axis != rank - 1) return error.Unsupported; // last axis only
+    if (rank == 0) return error.Unsupported;
     if (s.k == 0 or s.k > meta.shape[rank - 1]) return error.Unsupported;
     try requireWhole(.{ meta, val_meta, idx_meta });
     const xv = try rowsOf(meta);

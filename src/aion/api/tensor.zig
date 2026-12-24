@@ -2,7 +2,6 @@
 const std = @import("std");
 
 const types = @import("../backend/types.zig");
-const backend_utils = @import("../backend/utils.zig");
 const manager_mod = @import("../storage/manager.zig");
 const device_mod = @import("device.zig");
 const host_view = @import("host_view.zig");
@@ -112,8 +111,7 @@ pub const Tensor = struct {
     }
 
     pub fn packedByteLen(self: Self) StorageError!usize {
-        const elems = try self.elemCount();
-        return backend_utils.requiredBytesForElems(self.dtype, elems) catch StorageError.InvalidArgument;
+        return (try self.store.getConst(self.id)).byteLen();
     }
 
     /// Copy a host view of the same shape in, converting its elements to this

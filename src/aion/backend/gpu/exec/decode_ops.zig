@@ -58,7 +58,7 @@ const GatherParams = extern struct {
     v: u32,
     wpr: u32 = 0,
     total: u32,
-    /// gather/scatter: the bound chunk's row range. sequence append: ring
+    /// gather: the bound chunk's row range. sequence append: ring
     /// window and total words.
     p0: u32 = 0,
     p1: u32 = 0,
@@ -79,7 +79,7 @@ fn groups1D(n: u32) u32 {
 pub fn gatherRowsOnDevice(out_meta: TensorMeta, table_meta: TensorMeta, idx_meta: TensorMeta) bool {
     if (out_meta.rank != 3 or table_meta.rank != 2 or idx_meta.rank != 2) return false;
     if (idx_meta.dtype != .i32 or idx_meta.chunks != 1 or out_meta.chunks != 1) return false;
-    const d_total = table_meta.shape[1];
+    const d_total = table_meta.dtype.info().wholeBlocks(table_meta.shape[1]);
     if (out_meta.shape[2] != d_total) return false;
 
     // The q8_0 gather dequantizes, so it interprets bits and emits f32. Every
@@ -124,20 +124,6 @@ fn needsF16Elems(dtype: types.DType, elems: usize) bool {
     return dtype == .f16 and rowWords(dtype, elems) == null;
 }
 
-/// Whether the row scatter lowers to the device dispatch that reads its index
-/// on-device. See `gatherRowsOnDevice`.
-pub fn scatterRowOnDevice(buf_meta: TensorMeta, idx_meta: TensorMeta, src_meta: TensorMeta) bool {
-    if (buf_meta.rank == 0 or idx_meta.dtype != .i32) return false;
-    if (src_meta.dtype != buf_meta.dtype) return false;
-    // A pure word copy: any dtype whose row is a whole number of 4-byte words.
-    var row_elems: usize = 1;
-    for (buf_meta.shape[1..]) |d| row_elems *= d;
-    if (!rowAddressable(buf_meta.dtype, row_elems)) return false;
-    // `buf` may be chunked (along rows, so a row is wholly inside one chunk).
-    // `src` is that row and `idx` a scalar.
-    return idx_meta.chunks == 1 and src_meta.chunks == 1;
-}
-
 /// out[b, l, :] = table[indices[b, l], :], resolved entirely on the device.
 pub fn execGatherRows(ctx: Ctx, frame: *Frame, s: executable.StepGatherRows) ExecuteProgramError!void {
     const hs = ctx.store;
@@ -150,7 +136,7 @@ pub fn execGatherRows(ctx: Ctx, frame: *Frame, s: executable.StepGatherRows) Exe
 
     const table_is_quant = table_meta.dtype == .q8_0;
     const grouped = table_is_quant and table_meta.block_order == matmul_nt.block_order;
-    const d_total = table_meta.shape[1];
+    const d_total = out_meta.shape[2];
     const out_elem_bytes = out_meta.dtype.info().block_bytes;
 
     const b_total = idx_meta.shape[0];
@@ -272,7 +258,7 @@ pub fn execGather(ctx: Ctx, frame: *Frame, s: executable.StepGather) ExecuteProg
     if (out_meta.dtype != data_meta.dtype) return error.Unsupported;
 
     const elem_bytes: usize = switch (out_meta.dtype) {
-        .f32 => 4,
+        .f32, .i32 => 4,
         .f16 => 2,
         else => return error.Unsupported,
     };
@@ -480,84 +466,50 @@ pub fn execSequenceAppend(ctx: Ctx, frame: *Frame, s: executable.StepSequenceApp
     return error.Unsupported;
 }
 
-// ---- ScatterRow ----------------------------------------------------------------
+// ---- general gather and scatter ------------------------------------------------
 
-/// In-place row write buf[idx] = src (decode token emission), reading the
-/// destination index ON DEVICE so a GPU-computed emit index forces no host round
-/// trip. `buf` may be chunked along rows: one dispatch per chunk.
-pub fn execScatterRow(ctx: Ctx, frame: *Frame, s: executable.StepScatterRow) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const buf_meta = hs.meta(s.buf) catch return error.ExecutionFailed;
-    const idx_meta = hs.meta(s.idx) catch return error.ExecutionFailed;
-    const src_meta = hs.meta(s.src) catch return error.ExecutionFailed;
+/// `gather.wgsl`'s `NdParams`: `data` seen as `[lead, axis_len, inner]`.
+const NdParams = extern struct {
+    lead: u32,
+    picked: u32,
+    inner: u32,
+    axis_len: u32,
+    mid: u32,
+    /// Elements picked, one work item each.
+    total: u32,
+    /// Scatter: the elements of `data` that the bound chunk holds.
+    p0: u32 = 0,
+    p1: u32 = 0,
 
-    if (buf_meta.rank == 0 or idx_meta.dtype != .i32) return error.Unsupported;
-    if (src_meta.dtype != buf_meta.dtype) return error.Unsupported;
-    const elem_bytes: usize = switch (buf_meta.dtype) {
-        .f32, .i32 => 4,
-        .f16 => 2,
-        .i8 => 1,
-        else => return error.Unsupported,
-    };
-    const m = buf_meta.shape[0];
-    var row_size: usize = 1;
-    var d: usize = 1;
-    while (d < @as(usize, buf_meta.rank)) : (d += 1) row_size *= buf_meta.shape[d];
-    const row_bytes = row_size * elem_bytes;
-    // An odd f16 row takes the element-addressed twin; every other dtype still
-    // needs whole 4-byte words (device copy granularity).
-    const f16_elems = needsF16Elems(buf_meta.dtype, row_size);
-    if (!f16_elems and row_bytes % 4 != 0) return error.Unsupported;
-
-    const dsrc = ctx.store.acquireConst(s.src) catch return error.ExecutionFailed;
-    defer hs.releaseConst(dsrc.token);
-
-    if (dsrc.len < row_bytes) return error.ExecutionFailed;
-
-    // Device path: a dispatch per buf chunk, each covering a row range and
-    // skipping an index outside it. A buf that fits one binding is the
-    // single-dispatch case; the index is read on-device either way.
-    if (!scatterRowOnDevice(buf_meta, idx_meta, src_meta)) return error.Unsupported;
-    {
-        const di = ctx.store.acquireConst(s.idx) catch return error.ExecutionFailed;
-        defer hs.releaseConst(di.token);
-        if (!context.storageBindingFits(ctx, dsrc.len)) return error.Unsupported;
-        const row_units = std.math.cast(u32, if (f16_elems) row_size else row_bytes / 4) orelse return error.Unsupported;
-        const built = try ctx.pipes.get(gather_kernel, if (f16_elems) "scatter_row_f16" else "scatter_row_u32");
-        const src_buf = ctx.devmem.bufferFor(dsrc.handle).?;
-
-        var row_begin: usize = 0;
-        var b_i: usize = 0;
-        const buf_chunks = buf_meta.chunks;
-        while (b_i < buf_chunks) : (b_i += 1) {
-            const dchunk = ctx.store.acquireChunkMut(s.buf, b_i) catch return error.ExecutionFailed;
-            defer hs.releaseMut(dchunk.token);
-            if (!context.storageBindingFits(ctx, dchunk.len)) return error.Unsupported;
-            const chunk_rows = dchunk.rows;
-            if (chunk_rows * row_bytes > dchunk.len) return error.Unsupported;
-
-            const params: GatherParams = .{
-                .rows = 1,
-                .d = row_units,
-                .v = @intCast(m),
-                .total = row_units,
-                .p0 = @intCast(row_begin),
-                .p1 = @intCast(row_begin + chunk_rows),
-            };
-            const bufs = [_]c.WGPUBuffer{ src_buf, ctx.devmem.bufferFor(di.handle).?, ctx.devmem.bufferFor(dchunk.handle).? };
-            const sizes = [_]u64{ dsrc.len, di.len, dchunk.len };
-            try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ groups1D(row_units), 1, 1 });
-            row_begin += chunk_rows;
-        }
-        if (row_begin != m) return error.Unsupported; // chunks did not cover the buffer
-        return;
+    fn init(data: TensorMeta, idx: TensorMeta, axis: usize, bd: usize) ExecuteProgramError!NdParams {
+        const dr: usize = data.rank;
+        const ir: usize = idx.rank;
+        if (idx.dtype != .i32 or axis >= dr or bd > axis or bd > ir) return error.Unsupported;
+        const batch = product(data.shape[0..bd]);
+        const lead = product(data.shape[0..axis]);
+        const picked = product(idx.shape[bd..ir]);
+        const inner = product(data.shape[axis + 1 .. dr]);
+        if (lead == 0 or data.shape[axis] == 0) return error.Unsupported;
+        return .{
+            .lead = try cast(lead),
+            .picked = try cast(picked),
+            .inner = try cast(inner),
+            .axis_len = try cast(data.shape[axis]),
+            .mid = try cast(lead / batch),
+            .total = try cast(lead * picked * inner),
+        };
     }
 
-    // No host-index fallback: a layout without a device kernel is a real gap in
-    // GPU coverage and must surface as one, not hide behind a CPU path that
-    // silently costs a synchronization per step.
-    return error.Unsupported;
-}
+    fn product(dims: []const usize) usize {
+        var n: usize = 1;
+        for (dims) |d| n *= d;
+        return n;
+    }
+
+    fn cast(n: usize) ExecuteProgramError!u32 {
+        return std.math.cast(u32, n) orelse error.Unsupported;
+    }
+};
 
 /// General gather over whole buffers — the axis/batch_dims/rank combinations
 /// the specialized row and batched-row paths decline.
@@ -570,38 +522,14 @@ pub fn execGatherND(ctx: Ctx, frame: *Frame, s: executable.StepGatherND) Execute
     const out_meta = hs.meta(s.out) catch return error.ExecutionFailed;
     const data_meta = hs.meta(s.data) catch return error.ExecutionFailed;
     const idx_meta = hs.meta(s.indices) catch return error.ExecutionFailed;
-    if (idx_meta.dtype != .i32 or out_meta.dtype != data_meta.dtype) return error.Unsupported;
+    if (out_meta.dtype != data_meta.dtype) return error.Unsupported;
     if (out_meta.chunks != 1 or data_meta.chunks != 1 or idx_meta.chunks != 1) return error.Unsupported;
-
-    const axis: usize = s.axis;
-    const bd: usize = s.batch_dims;
-    const dr: usize = data_meta.rank;
-    const ir: usize = idx_meta.rank;
-    if (axis >= dr or bd > axis or bd > ir) return error.Unsupported;
-
-    var batch: usize = 1;
-    for (data_meta.shape[0..bd]) |d| batch *= d;
-    var lead: usize = 1;
-    for (data_meta.shape[0..axis]) |d| lead *= d;
-    var inner: usize = 1;
-    for (data_meta.shape[axis + 1 .. dr]) |d| inner *= d;
-    var picked: usize = 1;
-    for (idx_meta.shape[bd..ir]) |d| picked *= d;
-    const axis_len: usize = data_meta.shape[axis];
-    if (batch == 0 or lead == 0 or axis_len == 0) return error.Unsupported;
-
-    const f16_mode = out_meta.dtype == .f16;
-    if (!f16_mode and out_meta.dtype != .f32) return error.Unsupported;
-
-    const total: usize = lead * picked * inner;
-    var p: extern struct { lead: u32, picked: u32, inner: u32, axis_len: u32, mid: u32, total: u32, pad0: u32 = 0, pad1: u32 = 0 } = .{
-        .lead = std.math.cast(u32, lead) orelse return error.Unsupported,
-        .picked = std.math.cast(u32, picked) orelse return error.Unsupported,
-        .inner = std.math.cast(u32, inner) orelse return error.Unsupported,
-        .axis_len = std.math.cast(u32, axis_len) orelse return error.Unsupported,
-        .mid = std.math.cast(u32, lead / batch) orelse return error.Unsupported,
-        .total = std.math.cast(u32, total) orelse return error.Unsupported,
-    };
+    const p: NdParams = try .init(data_meta, idx_meta, s.axis, s.batch_dims);
+    const built = try ctx.pipes.get(gather_kernel, switch (out_meta.dtype) {
+        .f16 => "gather_nd_f16",
+        .f32, .i32 => "gather_nd_words",
+        else => return error.Unsupported,
+    });
 
     const ds = ctx.store.acquireConst(s.data) catch return error.ExecutionFailed;
     defer hs.releaseConst(ds.token);
@@ -610,14 +538,51 @@ pub fn execGatherND(ctx: Ctx, frame: *Frame, s: executable.StepGatherND) Execute
     const dout = ctx.store.acquireMut(s.out) catch return error.ExecutionFailed;
     defer hs.releaseMut(dout.token);
 
-    const built = try ctx.pipes.get(gather_kernel, if (f16_mode) "gather_nd_f16" else "gather_nd_words");
     const bufs = [_]c.WGPUBuffer{
         ctx.devmem.bufferFor(ds.handle).?,
         ctx.devmem.bufferFor(di.handle).?,
         ctx.devmem.bufferFor(dout.handle).?,
     };
     const sizes = [_]u64{ ds.len, di.len, dout.len };
-    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&p), .{
-        @max(1, @min(context.ceilDiv(p.total, 64), context.MAX_GROUPS_1D)), 1, 1,
+    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&p), .{ groups1D(p.total), 1, 1 });
+}
+
+/// General scatter: `execGatherND`'s walk, writing `updates` where that reads. The
+/// indices are read on the device, so one the GPU just computed forces no host round
+/// trip. `data` may be chunked along its rows: one dispatch per chunk, each skipping
+/// what lands outside it. An index out of range clamps, as a gather's does.
+pub fn execScatter(ctx: Ctx, frame: *Frame, s: executable.StepScatter) ExecuteProgramError!void {
+    const hs = ctx.store;
+    const data_meta = hs.meta(s.data) catch return error.ExecutionFailed;
+    const idx_meta = hs.meta(s.indices) catch return error.ExecutionFailed;
+    const upd_meta = hs.meta(s.updates) catch return error.ExecutionFailed;
+    if (upd_meta.dtype != data_meta.dtype) return error.Unsupported;
+    if (upd_meta.chunks != 1 or idx_meta.chunks != 1) return error.Unsupported;
+    var p: NdParams = try .init(data_meta, idx_meta, s.axis, s.batch_dims);
+    const built = try ctx.pipes.get(gather_kernel, switch (data_meta.dtype) {
+        .f16 => "scatter_nd_f16",
+        .f32, .i32 => "scatter_nd_words",
+        else => return error.Unsupported,
     });
+
+    const du = ctx.store.acquireConst(s.updates) catch return error.ExecutionFailed;
+    defer hs.releaseConst(du.token);
+    const di = ctx.store.acquireConst(s.indices) catch return error.ExecutionFailed;
+    defer hs.releaseConst(di.token);
+
+    const row = NdParams.product(data_meta.shape[1..data_meta.rank]);
+    for (0..data_meta.chunks) |i| {
+        const chunk = ctx.store.acquireChunkMut(s.data, i) catch return error.ExecutionFailed;
+        defer hs.releaseMut(chunk.token);
+        if (!context.storageBindingFits(ctx, chunk.len)) return error.Unsupported;
+        p.p0 = p.p1;
+        p.p1 += try NdParams.cast(chunk.rows * row);
+        const bufs = [_]c.WGPUBuffer{
+            ctx.devmem.bufferFor(du.handle).?,
+            ctx.devmem.bufferFor(di.handle).?,
+            ctx.devmem.bufferFor(chunk.handle).?,
+        };
+        const sizes = [_]u64{ du.len, di.len, chunk.len };
+        try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&p), .{ groups1D(p.total), 1, 1 });
+    }
 }

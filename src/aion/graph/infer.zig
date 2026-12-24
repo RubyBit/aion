@@ -264,6 +264,40 @@ fn normalizeAxis(axis: i32, rank: usize) InferError!usize {
     return @intCast(ax);
 }
 
+/// The shape of `Gather(data, indices)`, for `node`'s first two inputs:
+/// data[:axis] ++ indices[batch_dims:] ++ data[axis + 1 ..].
+fn gathered(graph: *Graph, node: Node, axis_raw: i32, batch_dims: usize) InferError!struct { axis: usize, shape: []usize } {
+    const data = try getValue(graph, node.inputs[0]);
+    const indices = try getValue(graph, node.inputs[1]);
+    try require(indices.dtype != null);
+    try require(data.shape.len != 0 and indices.shape.len != 0);
+    if (indices.dtype.? != .i32) return InferError.DTypeMismatch;
+
+    const axis = try normalizeAxis(axis_raw, data.shape.len);
+    // Batch dims are a shared prefix of both operands, and they bound `axis` from
+    // below: gathering along a batched axis has no meaning.
+    if (batch_dims > axis or batch_dims > indices.shape.len) return InferError.Unsupported;
+    if (!std.mem.eql(usize, data.shape[0..batch_dims], indices.shape[0..batch_dims])) return InferError.ShapeMismatch;
+
+    const rank = data.shape.len - 1 + indices.shape.len - batch_dims;
+    if (rank == 0 or rank > graph_mod.Graph.MAX_RANK) return InferError.Unsupported;
+    const shape = std.mem.concat(graph.arenaAlloc(), usize, &.{ data.shape[0..axis], indices.shape[batch_dims..], data.shape[axis + 1 ..] }) catch return InferError.InvalidGraph;
+    return .{ .axis = axis, .shape = shape };
+}
+
+/// Whether two shapes are the same once their axes of length one are left out.
+fn sameBarUnitAxes(a: []const usize, b: []const usize) bool {
+    var j: usize = 0;
+    for (a) |d| {
+        if (d == 1) continue;
+        while (j < b.len and b[j] == 1) j += 1;
+        if (j == b.len or b[j] != d) return false;
+        j += 1;
+    }
+    for (b[j..]) |d| if (d != 1) return false;
+    return true;
+}
+
 fn convOutDim(in_len: usize, kernel: usize, stride: usize, dilation: usize, pad_before: usize, pad_after: usize) InferError!usize {
     if (kernel == 0 or stride == 0 or dilation == 0) return InferError.InvalidGraph;
     const eff_kernel_sub1: usize = std.math.mul(usize, dilation, kernel - 1) catch return InferError.InvalidGraph;
@@ -489,7 +523,7 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             });
         },
 
-        .MaxPool2D => |opts| {
+        .Pool2D => |opts| {
             const x = try getValue(graph, node.inputs[0]);
             if (x.dtype == null or !isScalarFloat(x.dtype.?)) return InferError.DTypeMismatch;
             const shape = try opts.output(x.shape);
@@ -976,47 +1010,29 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
 
         .Gather => |gg| {
             const data = try getValue(graph, node.inputs[0]);
-            const indices = try getValue(graph, node.inputs[1]);
-            try require(data.dtype != null and indices.dtype != null);
-            try require(data.shape.len != 0 and indices.shape.len != 0);
-            if (indices.dtype.? != .i32) return InferError.DTypeMismatch;
-
-            const axis = try normalizeAxis(gg.axis, data.shape.len);
-            // Batch dims are a shared prefix of both operands, and they bound
-            // `axis` from below: gathering along a batched axis has no meaning.
-            if (gg.batch_dims > axis or gg.batch_dims > indices.shape.len) return InferError.Unsupported;
-            for (0..gg.batch_dims) |d| {
-                if (data.shape[d] != indices.shape[d]) return InferError.ShapeMismatch;
-            }
-
+            try require(data.dtype != null);
+            const picked = try gathered(graph, node, gg.axis, gg.batch_dims);
             const out_dtype: DType = switch (data.dtype.?) {
-                .f16, .f32 => data.dtype.?,
+                .f16, .f32, .i32 => data.dtype.?,
                 .q8_0 => blk: {
                     // Only the specialized embedding step reads a quantized table.
-                    if (axis != 0 or data.shape.len != 2 or indices.shape.len != 2 or (data.shape[1] % 32) != 0) return InferError.Unsupported;
+                    const indices = try getValue(graph, node.inputs[1]);
+                    if (picked.axis != 0 or data.shape.len != 2 or indices.shape.len != 2) return InferError.Unsupported;
                     break :blk .f32;
                 },
                 else => return InferError.Unsupported,
             };
 
-            // out = data[:axis] ++ indices[batch_dims:] ++ data[axis + 1 ..]
-            const picked = indices.shape.len - gg.batch_dims;
-            const trailing = data.shape.len - axis - 1;
-            const out_rank = axis + picked + trailing;
-            if (out_rank == 0 or out_rank > graph_mod.Graph.MAX_RANK) return InferError.Unsupported;
-            const out_shape = graph.arenaAlloc().alloc(usize, out_rank) catch return InferError.InvalidGraph;
-            @memcpy(out_shape[0..axis], data.shape[0..axis]);
-            @memcpy(out_shape[axis..][0..picked], indices.shape[gg.batch_dims..]);
-            @memcpy(out_shape[axis + picked ..], data.shape[axis + 1 ..]);
-
             // Symbols follow the same splice: the leading and trailing runs keep
             // `data`'s axes, the picked run keeps `indices`'.
+            const out_rank = picked.shape.len;
+            const trailing = data.shape.len - picked.axis - 1;
             var data_map: [graph_mod.Graph.MAX_RANK]?usize = @splat(null);
             var idx_map: [graph_mod.Graph.MAX_RANK]?usize = @splat(null);
-            for (0..axis) |d| data_map[d] = d;
-            for (0..trailing) |d| data_map[axis + picked + d] = axis + 1 + d;
-            for (0..picked) |d| idx_map[axis + d] = gg.batch_dims + d;
-            try setInferred(graph, node.output, out_dtype, out_shape, .{ .spliced = .{
+            for (0..picked.axis) |d| data_map[d] = d;
+            for (0..trailing) |d| data_map[out_rank - trailing + d] = picked.axis + 1 + d;
+            for (picked.axis..out_rank - trailing) |d| idx_map[d] = gg.batch_dims + d - picked.axis;
+            try setInferred(graph, node.output, out_dtype, picked.shape, .{ .spliced = .{
                 .a = node.inputs[0],
                 .a_map = data_map[0..out_rank],
                 .b = node.inputs[1],
@@ -1193,26 +1209,18 @@ fn inferNodeImpl(graph: *Graph, node: Node) InferError!void {
             }
         },
 
-        .ScatterRow => {
-            const buf = try getValue(graph, node.inputs[0]);
-            const idx = try getValue(graph, node.inputs[1]);
-            const src = try getValue(graph, node.inputs[2]);
-            try require(buf.dtype != null and idx.dtype != null and src.dtype != null);
-            try require(buf.shape.len >= 1);
-            if (buf.dtype.?.info().is_quantized) return InferError.Unsupported;
-            if (idx.dtype.? != .i32) return InferError.DTypeMismatch;
-            if (idx.shape.len != 1 or idx.shape[0] != 1) return InferError.ShapeMismatch;
-            if (src.dtype.? != buf.dtype.?) return InferError.DTypeMismatch;
-
-            var row_size: usize = 1;
-            var d: usize = 1;
-            while (d < buf.shape.len) : (d += 1) row_size *= buf.shape[d];
-            var src_elems: usize = 1;
-            for (src.shape) |sd| src_elems *= sd;
-            if (src_elems != row_size) return InferError.ShapeMismatch;
-
-            // In-place: output aliases buf shape/dtype.
-            try setInferred(graph, node.output, buf.dtype.?, buf.shape, .{ .like = node.inputs[0] });
+        .Scatter => |sc| {
+            const data = try getValue(graph, node.inputs[0]);
+            const updates = try getValue(graph, node.inputs[2]);
+            try require(data.dtype != null and updates.dtype != null);
+            switch (data.dtype.?) {
+                .f16, .f32, .i32 => {},
+                else => return InferError.Unsupported,
+            }
+            if (updates.dtype.? != data.dtype.?) return InferError.DTypeMismatch;
+            const picked = try gathered(graph, node, sc.axis, sc.batch_dims);
+            if (!sameBarUnitAxes(updates.shape, picked.shape)) return InferError.ShapeMismatch;
+            try setInferred(graph, node.output, data.dtype.?, data.shape, .{ .like = node.inputs[0] });
         },
     }
 }

@@ -82,7 +82,9 @@ pub const UniformPool = struct {
 /// step. Entries are keyed positionally by a per-run cursor (the backend `reset`s
 /// it each run); every reuse VALIDATES pipeline + buffer handles + sizes + uniform
 /// bytes, so a changed program / migrated buffer / changed param safely rebuilds
-/// that entry (self-correcting, never stale). Bounded: steady-state decode reuses
+/// that entry. An entry holds a reference to each buffer it names: a handle is an
+/// address, and a released one can come back as a different buffer, which would match
+/// while the bind group still points at the old one. Bounded: steady-state decode reuses
 /// the same ~N entries forever.
 pub const BindGroupCache = struct {
     gpu: *wgpu.Gpu,
@@ -101,6 +103,12 @@ pub const BindGroupCache = struct {
         ubytes: [UniformPool.SLOT_BYTES]u8,
         ulen: usize,
         ub_size: u64,
+
+        fn release(self: *const Entry) void {
+            fns.wgpuBindGroupRelease(self.bind_group);
+            fns.wgpuBufferRelease(self.uniform_buf);
+            for (self.bufs[0..self.n]) |b| fns.wgpuBufferRelease(b);
+        }
     };
 
     pub fn reset(self: *BindGroupCache) void {
@@ -108,10 +116,7 @@ pub const BindGroupCache = struct {
     }
 
     pub fn clear(self: *BindGroupCache) void {
-        for (self.entries.items) |e| {
-            fns.wgpuBindGroupRelease(e.bind_group);
-            fns.wgpuBufferRelease(e.uniform_buf);
-        }
+        for (self.entries.items) |*e| e.release();
         self.entries.clearRetainingCapacity();
         self.cursor = 0;
     }
@@ -171,6 +176,7 @@ pub const BindGroupCache = struct {
             .ub_size = ub_size,
         };
         for (buffers, 0..) |b, i| {
+            fns.wgpuBufferAddRef(b);
             e.bufs[i] = b;
             e.sizes[i] = sizes[i];
         }
@@ -190,16 +196,14 @@ pub const BindGroupCache = struct {
             }
             // Mismatch: rebuild this slot in place.
             const ne = try self.buildEntry(built, buffers, sizes, ubytes, ub_size);
-            fns.wgpuBindGroupRelease(e.bind_group);
-            fns.wgpuBufferRelease(e.uniform_buf);
+            e.release();
             e.* = ne;
             self.cursor += 1;
             return ne.bind_group;
         }
         const ne = try self.buildEntry(built, buffers, sizes, ubytes, ub_size);
         self.entries.append(self.allocator, ne) catch {
-            fns.wgpuBindGroupRelease(ne.bind_group);
-            fns.wgpuBufferRelease(ne.uniform_buf);
+            ne.release();
             return error.ExecutionFailed;
         };
         self.cursor += 1;

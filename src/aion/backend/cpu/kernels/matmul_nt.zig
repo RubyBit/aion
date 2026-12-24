@@ -28,16 +28,17 @@ pub const MatMulNtQ8_0Fn = *const fn (
     b_bytes: []const u8,
 ) BackendError!void;
 
-/// Compute `C = alpha * A @ B^T + beta * C` for one N tile, where A is `[m, k]` f32
-/// (row-major over K) and B is `[n, k]` f32 (row-major over K, i.e. already transposed
-/// w.r.t. a standard matmul). Directly streams B rows — no pack step, since B's natural
+/// Compute `C = alpha * A @ B^T + beta * C` for one N tile, where A is `[m, k]`
+/// (row-major over K) and B is `[n, k]` (row-major over K, i.e. already transposed
+/// w.r.t. a standard matmul), all three of `T`: f32, or f16 summed in f32. Directly streams B rows — no pack step, since B's natural
 /// layout is the one we want.
 ///
-/// See `matmul_nt_registry.MatMulNtF32Fn` for the parameter contract. Parallelism is the
+/// See `matmul_nt_registry.MatMulNtFn` for the parameter contract. Parallelism is the
 /// caller's business (it splits N into tiles and hands each one its own slices). Inside
 /// we SIMD-unroll over K with four independent FMA accumulators and prefetch the next B
 /// row for latency hiding in the `m == 1` decode fast path.
-fn matmulNtF32Impl(
+fn matmulNtImpl(
+    comptime T: type,
     comptime LANES: comptime_int,
     params: MatMulParams,
     c_bytes: []u8,
@@ -51,9 +52,9 @@ fn matmulNtF32Impl(
     if (ldc < n) return BackendError.InvalidArgument;
     if (m == 0 or n == 0) return;
 
-    const c_all: []align(1) f32 = simd.bytesAsSliceMutUnaligned(f32, c_bytes);
-    const a_all: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, a_bytes);
-    const b_all: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, b_bytes);
+    const c_all: []align(1) T = simd.bytesAsSliceMutUnaligned(T, c_bytes);
+    const a_all: []align(1) const T = simd.bytesAsSliceConstUnaligned(T, a_bytes);
+    const b_all: []align(1) const T = simd.bytesAsSliceConstUnaligned(T, b_bytes);
 
     if (a_all.len < m * k) return BackendError.InvalidArgument;
     if (b_all.len < n * k) return BackendError.InvalidArgument;
@@ -66,7 +67,7 @@ fn matmulNtF32Impl(
     const vec_k: usize = k - (k % (4 * LANES));
 
     const rowDot = struct {
-        fn run(a_row: [*]align(1) const f32, b_row: [*]align(1) const f32, k_total: usize, k_vec: usize) f32 {
+        fn run(a_row: [*]align(1) const T, b_row: [*]align(1) const T, k_total: usize, k_vec: usize) f32 {
             var vacc0: VF = @splat(0.0);
             var vacc1: VF = @splat(0.0);
             var vacc2: VF = @splat(0.0);
@@ -74,15 +75,15 @@ fn matmulNtF32Impl(
 
             var kk: usize = 0;
             while (kk < k_vec) : (kk += 4 * LANES) {
-                const a0: VF = simd.load(VF, a_row + kk + 0 * LANES);
-                const a1: VF = simd.load(VF, a_row + kk + 1 * LANES);
-                const a2: VF = simd.load(VF, a_row + kk + 2 * LANES);
-                const a3: VF = simd.load(VF, a_row + kk + 3 * LANES);
+                const a0: VF = simd.loadF32(VF, T, a_row + kk + 0 * LANES);
+                const a1: VF = simd.loadF32(VF, T, a_row + kk + 1 * LANES);
+                const a2: VF = simd.loadF32(VF, T, a_row + kk + 2 * LANES);
+                const a3: VF = simd.loadF32(VF, T, a_row + kk + 3 * LANES);
 
-                const b0: VF = simd.load(VF, b_row + kk + 0 * LANES);
-                const b1: VF = simd.load(VF, b_row + kk + 1 * LANES);
-                const b2: VF = simd.load(VF, b_row + kk + 2 * LANES);
-                const b3: VF = simd.load(VF, b_row + kk + 3 * LANES);
+                const b0: VF = simd.loadF32(VF, T, b_row + kk + 0 * LANES);
+                const b1: VF = simd.loadF32(VF, T, b_row + kk + 1 * LANES);
+                const b2: VF = simd.loadF32(VF, T, b_row + kk + 2 * LANES);
+                const b3: VF = simd.loadF32(VF, T, b_row + kk + 3 * LANES);
 
                 vacc0 = @mulAdd(VF, a0, b0, vacc0);
                 vacc1 = @mulAdd(VF, a1, b1, vacc1);
@@ -91,7 +92,7 @@ fn matmulNtF32Impl(
             }
             var acc: f32 = @reduce(.Add, vacc0) + @reduce(.Add, vacc1) + @reduce(.Add, vacc2) + @reduce(.Add, vacc3);
             while (kk < k_total) : (kk += 1) {
-                acc += a_row[kk] * b_row[kk];
+                acc += @as(f32, a_row[kk]) * b_row[kk];
             }
             return acc;
         }
@@ -105,33 +106,32 @@ fn matmulNtF32Impl(
             }
 
             const acc = rowDot(a_all.ptr, b_all.ptr + j * k, k, vec_k);
-            c_all[j] = if (beta == 0.0) alpha * acc else alpha * acc + beta * c_all[j];
+            c_all[j] = @floatCast(if (beta == 0.0) alpha * acc else alpha * acc + beta * c_all[j]);
         }
         return;
     }
 
     var j: usize = 0;
     while (j < n) : (j += 1) {
-        const b_row: [*]align(1) const f32 = b_all.ptr + j * k;
+        const b_row: [*]align(1) const T = b_all.ptr + j * k;
 
         var i: usize = 0;
         while (i < m) : (i += 1) {
             const acc = rowDot(a_all.ptr + i * k, b_row, k, vec_k);
             const c_idx: usize = i * ldc + j;
-            c_all[c_idx] = if (beta == 0.0) alpha * acc else alpha * acc + beta * c_all[c_idx];
+            c_all[c_idx] = @floatCast(if (beta == 0.0) alpha * acc else alpha * acc + beta * c_all[c_idx]);
         }
     }
 }
 
 pub fn Kernel(comptime t: Tuning) type {
     return struct {
-        pub fn matmulNtF32(
-            params: MatMulParams,
-            c_bytes: []u8,
-            a_bytes: []const u8,
-            b_bytes: []const u8,
-        ) BackendError!void {
-            return matmulNtF32Impl(t.lanes, params, c_bytes, a_bytes, b_bytes);
+        pub fn matmulNtF32(params: MatMulParams, c_bytes: []u8, a_bytes: []const u8, b_bytes: []const u8) BackendError!void {
+            return matmulNtImpl(f32, t.lanes, params, c_bytes, a_bytes, b_bytes);
+        }
+
+        pub fn matmulNtF16(params: MatMulParams, c_bytes: []u8, a_bytes: []const u8, b_bytes: []const u8) BackendError!void {
+            return matmulNtImpl(f16, t.lanes, params, c_bytes, a_bytes, b_bytes);
         }
     };
 }

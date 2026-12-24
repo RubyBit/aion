@@ -141,6 +141,7 @@ class Model:
         growable: bool = False,
         initial_cache_capacity: int = 8,
         auto_positions: bool = True,
+        plan_cache_budget_bytes: int | None = None,
     ) -> "Model":
         """Load a model onto `device` (default CPU).
 
@@ -160,6 +161,10 @@ class Model:
           `cache_visible_end` / `positions` inputs from the session's tracked
           position (advanced per run by the tokens input's sequence length).
           Binding one of those inputs manually always overrides its auto value.
+
+        `plan_cache_budget_bytes`: the most memory kept by programs compiled for
+        input shapes seen before, least recently used dropped first (default 64 MiB).
+        A dropped shape is compiled again when it comes back.
         """
 
         if not isinstance(path, str):
@@ -181,6 +186,7 @@ class Model:
             growable=growable,
             initial_cache_capacity=initial_cache_capacity,
             auto_positions=auto_positions,
+            plan_cache_budget_bytes=plan_cache_budget_bytes,
         )
         return cls(ctx, handle)
 

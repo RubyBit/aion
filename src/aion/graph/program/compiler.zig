@@ -11,7 +11,7 @@ const graph_mod = @import("../graph.zig");
 const infer_mod = @import("../infer.zig");
 const opt_mod = @import("../opt.zig");
 const matmul_folds = @import("matmul_folds.zig");
-const loop_carries = @import("loop_carries.zig");
+const in_place = @import("in_place.zig");
 const placement = @import("placement.zig");
 const workspace = @import("workspace.zig");
 const allocation = @import("allocation.zig");
@@ -206,7 +206,7 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
                 // A strided view of `a`: K is `a`'s last axis, and every row the
                 // step reads ends inside `a`.
                 const k: usize = a.shape[rank - 1];
-                try compileRequire(k == b.shape[b_rank - 2] and st.row >= k);
+                try compileRequire(st.row >= k);
                 var batches: usize = 1;
                 for (c.shape[0 .. rank - 2]) |cd| batches *= cd;
                 try compileRequire(batches == 1 or st.batch > 0);
@@ -242,11 +242,12 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
                 }
             }
 
-            // Shapes (batched): [..., m, k] @ [..., k, n] -> [..., m, n].
-            try compileRequire(a.shape[rank - 1] == b.shape[b_rank - 2]);
+            // Shapes (batched): [..., m, k] @ [..., k, n] -> [..., m, n], A's K counting
+            // B's whole blocks.
+            try compileRequire(a.shape[rank - 1] == b.dtype.info().wholeBlocks(b.shape[b_rank - 2]));
             if (s.a_strides == null) try compileRequire(c.shape[rank - 2] == a.shape[rank - 2]);
             try compileRequire(c.shape[rank - 1] == b.shape[b_rank - 1]);
-            if (b.dtype.info().is_quantized) try compileRequire(a.shape[rank - 1] % b.dtype.info().block_elems == 0);
+            if (b.dtype.info().is_quantized) try compileRequire(b.quant_axis == b_rank - 2);
         },
 
         .Map => |s| {
@@ -344,14 +345,16 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const c: *const Tensor = mgr.getConst(s.c) catch return CompileError.InvalidArgument;
             const a: *const Tensor = mgr.getConst(s.a) catch return CompileError.InvalidArgument;
             const b: *const Tensor = mgr.getConst(s.b) catch return CompileError.InvalidArgument;
-            try compileRequire(a.dtype == .f32 and c.dtype == .f32);
-            // The CPU/GPU executors implement q8_0 (per-row blocks) and plain f32 B.
-            try compileRequire(b.dtype == .q8_0 or b.dtype == .f32);
+            // The executors take an f32 or q8_0 (per-row blocks) B in f32, and an f16 one in f16.
+            const float: types.DType = if (b.dtype == .f16) .f16 else .f32;
+            try compileRequire(a.dtype == float and c.dtype == float);
+            try compileRequire(b.dtype == .q8_0 or b.dtype == float);
             try compileRequire(b.rank == 2);
             if (b.dtype.info().is_quantized) try compileRequire(b.quant_axis == 1);
             try compileRequire(a.rank == c.rank);
-            // Trailing dims: A's last == B's K (= b.shape[1]); C's last == B's N (= b.shape[0]).
-            try compileRequire(a.shape[a.rank - 1] == b.shape[1]);
+            // Trailing dims: A's last == B's K (= b.shape[1]) in whole blocks; C's last ==
+            // B's N (= b.shape[0]).
+            try compileRequire(a.shape[a.rank - 1] == b.dtype.info().wholeBlocks(b.shape[1]));
             try compileRequire(c.shape[c.rank - 1] == b.shape[0]);
             // Leading dims share.
             var d: usize = 0;
@@ -370,7 +373,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(out.rank == a.rank);
             const rank: usize = @as(usize, out.rank);
             try compileRequire(rank >= 1 and rank <= MAX_RANK);
-            _ = try normalizeAxis(s.axis, rank);
             try requireSameShape(out.shape, a.shape);
         },
 
@@ -417,7 +419,7 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             }
         },
 
-        .MaxPool2D => |s| {
+        .Pool2D => |s| {
             const x = try mgr.getConst(s.x);
             const out = try mgr.getConst(s.out);
             const shape = try s.opts.output(x.shape);
@@ -547,7 +549,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
             try compileRequire((a.dtype == .f32 or a.dtype == .f16) and out.dtype == .i32);
             try compileRequire(@as(usize, a.rank) >= 1);
-            try compileRequire(s.axis == @as(usize, a.rank) - 1);
         },
 
         .TopK => |s| {
@@ -556,23 +557,24 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const indices: *const Tensor = mgr.getConst(s.indices) catch return CompileError.InvalidArgument;
             try compileRequire(a.dtype == .f32 or a.dtype == .f16);
             try compileRequire(values.dtype == a.dtype and indices.dtype == .i32);
-            try compileRequire(@as(usize, a.rank) >= 1 and s.axis == @as(usize, a.rank) - 1);
+            try compileRequire(@as(usize, a.rank) >= 1);
+            const last = @as(usize, a.rank) - 1;
             try compileRequire(values.rank == a.rank and indices.rank == a.rank);
-            try compileRequire(s.k != 0 and s.k <= a.shape[s.axis]);
+            try compileRequire(s.k != 0 and s.k <= a.shape[last]);
             var d: usize = 0;
             while (d < @as(usize, a.rank)) : (d += 1) {
-                const want: usize = if (d == s.axis) s.k else a.shape[d];
+                const want: usize = if (d == last) s.k else a.shape[d];
                 try compileRequire(values.shape[d] == want and indices.shape[d] == want);
             }
         },
 
-        .ScatterRow => |s| {
-            const buf: *const Tensor = mgr.getConst(s.buf) catch return CompileError.InvalidArgument;
-            const idx: *const Tensor = mgr.getConst(s.idx) catch return CompileError.InvalidArgument;
-            const src: *const Tensor = mgr.getConst(s.src) catch return CompileError.InvalidArgument;
-            try compileRequire(!buf.dtype.info().is_quantized);
-            try compileRequire(idx.dtype == .i32 and src.dtype == buf.dtype);
-            try compileRequire(@as(usize, buf.rank) >= 1);
+        .Scatter => |s| {
+            const data = try mgr.getConst(s.data);
+            const idx = try mgr.getConst(s.indices);
+            const updates = try mgr.getConst(s.updates);
+            try compileRequire(!data.dtype.info().is_quantized);
+            try compileRequire(idx.dtype == .i32 and updates.dtype == data.dtype);
+            try compileRequire(s.axis < data.rank and s.batch_dims <= s.axis and s.batch_dims <= idx.rank);
         },
 
         .Attention => |s| {
@@ -656,17 +658,16 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(!indices.dtype.info().is_quantized);
 
             // Table dtype / output dtype contract:
-            //   - scalar table (f16/f32): output matches table exactly.
+            //   - scalar table (f16/f32/i32): output matches table exactly.
             //   - q8_0 table (per-row quantized, `quant_axis == 1`): output is f32 or f16,
             //     and the kernel dequantizes rows on read.
             switch (table.dtype) {
-                .f16, .f32 => {
+                .f16, .f32, .i32 => {
                     try compileRequire(out.dtype == table.dtype);
                 },
                 .q8_0 => {
                     try compileRequire(out.dtype == .f32 or out.dtype == .f16);
                     try compileRequire(table.quant_axis == 1);
-                    try compileRequire((table.shape[1] % 32) == 0);
                 },
                 else => return CompileError.InvalidArgument,
             }
@@ -677,7 +678,7 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             // Shape contract.
             try compileRequire(out.shape[0] == indices.shape[0]);
             try compileRequire(out.shape[1] == indices.shape[1]);
-            try compileRequire(out.shape[2] == table.shape[1]);
+            try compileRequire(out.shape[2] == table.dtype.info().wholeBlocks(table.shape[1]));
         },
 
         .GatherND => |s| {
@@ -694,7 +695,7 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(s.axis == 1 and s.batch_dims == 1);
             try compileRequire(data.rank == 3 and indices.rank == 2 and out.rank == 3);
             try compileRequire(indices.dtype == .i32);
-            try compileRequire(data.dtype == out.dtype and (data.dtype == .f16 or data.dtype == .f32));
+            try compileRequire(data.dtype == out.dtype and isScalarSupported(data.dtype));
             try compileRequire(data.shape[0] == indices.shape[0]);
             try compileRequire(out.shape[0] == indices.shape[0]);
             try compileRequire(out.shape[1] == indices.shape[1]);
@@ -1005,8 +1006,8 @@ pub fn compileGraph(
         blocks.deinit(allocator);
     }
 
-    const carries_in_place = try loop_carries.inPlace(allocator, graph);
-    defer allocator.free(carries_in_place);
+    const value_in_place = try in_place.analyze(allocator, graph);
+    defer allocator.free(value_in_place);
 
     var ctx: allocation.Context = .{
         .allocator = allocator,
@@ -1015,7 +1016,7 @@ pub fn compileGraph(
         .value_tensor = value_tensor,
         .value_has_tensor = value_has_tensor,
         .value_is_param = value_is_param,
-        .value_carries_in_place = carries_in_place,
+        .value_in_place = value_in_place,
         .owned_tensors = &owned_tensors,
         .constant_tensors = &constant_tensors,
     };
@@ -1206,6 +1207,85 @@ fn input(ctx: anytype, node: graph_mod.Node, i: usize) CompileError!TensorId {
     return ensureAnyTensor(ctx, @intCast(node.inputs[i]));
 }
 
+/// `a` as a matmul contracts it with a `b_dtype` weight: its rows filled up with zeros
+/// to whole blocks, as the weight's are, so every kernel reads whole blocks. `a` itself
+/// when its rows already are.
+fn padToBlocks(allocator: std.mem.Allocator, mgr: *StorageManager, ctx: anytype, steps: *std.ArrayList(PlacedStep), a: TensorId, b_dtype: types.DType) CompileError!TensorId {
+    const t = try mgr.getConst(a);
+    const last = t.rank - 1;
+    const k = t.shape[last];
+    const whole = b_dtype.info().wholeBlocks(k);
+    if (whole == k) return a;
+
+    var shape: [MAX_RANK]usize = undefined;
+    @memcpy(shape[0..t.rank], t.shape);
+    const before: [MAX_RANK]usize = @splat(0);
+    var after = before;
+    after[last] = whole - k;
+    const pad: graph_mod.Op = .{ .Pad = .{ .before = before[0..t.rank], .after = after[0..t.rank], .mode = .zero } };
+    var step = try viewStep(pad, shape[0..t.rank], undefined, a);
+    shape[last] = whole;
+    step.dst = try ctx.allocTensor(t.dtype, shape[0..t.rank]);
+    try appendStepChecked(allocator, mgr, steps, .{ .View = step });
+    return step.dst;
+}
+
+/// The tensor `value` is made in, holding what `init` does: `init` itself where it may
+/// be written over, otherwise a copy.
+fn startFrom(allocator: std.mem.Allocator, graph: *const graph_mod.Graph, mgr: *StorageManager, ctx: anytype, steps: *std.ArrayList(PlacedStep), value: usize, init: TensorId) CompileError!TensorId {
+    const shared_constant = std.mem.indexOfScalar(TensorId, ctx.constant_tensors.items, init) != null;
+    if (ctx.value_in_place[value] and !shared_constant) {
+        ctx.value_tensor[value] = init;
+        ctx.value_has_tensor[value] = true;
+        return init;
+    }
+    const v = graph.values.items[value];
+    const copy = try ctx.ensureValueTensor(value, v.dtype.?, v.shape);
+    try appendStepChecked(allocator, mgr, steps, .{ .Copy = .{ .dst = copy, .src = init } });
+    return copy;
+}
+
+// Softmax, argmax and top-k walk contiguous rows, so an op over any other axis runs
+// on a copy with that axis moved to the end. Each op then has one kernel per backend,
+// and the two copies cost less than striding: on an M5's CPU, softmax over axis 0 of
+// a 1024x1024 took 0.45 ms this way against 1.9 ms strided.
+
+/// `a` with `axis` moved to the end: `a` itself when it is there already.
+fn axisLast(allocator: std.mem.Allocator, mgr: *StorageManager, ctx: anytype, steps: *std.ArrayList(PlacedStep), a: TensorId, axis: usize) CompileError!TensorId {
+    const moved = try rowsFor(mgr, ctx, a, axis);
+    if (moved != a) try moveAxis(allocator, mgr, steps, a, moved, axis, (try mgr.getConst(a)).rank - 1);
+    return moved;
+}
+
+/// Where an op over `axis` of `t` puts its rows: `t` itself when `axis` is the last,
+/// otherwise a new tensor of `t`'s shape with `axis` moved to the end.
+fn rowsFor(mgr: *StorageManager, ctx: anytype, t: TensorId, axis: usize) CompileError!TensorId {
+    const meta = try mgr.getConst(t);
+    const rank: usize = meta.rank;
+    if (axis == rank - 1) return t;
+    var shape: [MAX_RANK]usize = undefined;
+    @memcpy(shape[0..axis], meta.shape[0..axis]);
+    @memcpy(shape[axis .. rank - 1], meta.shape[axis + 1 .. rank]);
+    shape[rank - 1] = meta.shape[axis];
+    return ctx.allocTensor(meta.dtype, shape[0..rank]);
+}
+
+/// Undo `rowsFor`: `rows`, whose last axis is `out`'s `axis`, into `out`.
+fn axisBack(allocator: std.mem.Allocator, mgr: *StorageManager, steps: *std.ArrayList(PlacedStep), rows: TensorId, out: TensorId, axis: usize) CompileError!void {
+    if (rows != out) try moveAxis(allocator, mgr, steps, rows, out, (try mgr.getConst(out)).rank - 1, axis);
+}
+
+/// `dst` is `src` with axis `from` moved to be axis `to`.
+fn moveAxis(allocator: std.mem.Allocator, mgr: *StorageManager, steps: *std.ArrayList(PlacedStep), src: TensorId, dst: TensorId, from: usize, to: usize) CompileError!void {
+    const shape = (try mgr.getConst(src)).shape;
+    var axes: [MAX_RANK]usize = undefined;
+    var perm: std.ArrayList(usize) = .initBuffer(&axes);
+    for (0..shape.len) |d| if (d != from) perm.appendAssumeCapacity(d);
+    perm.insertAssumeCapacity(to, from);
+    const step = try viewStep(.{ .ViewPermute = .{ .perm = perm.items } }, shape, dst, src);
+    try appendStepChecked(allocator, mgr, steps, .{ .View = step });
+}
+
 /// Lower a single graph node into executable steps. Shared by the top-level node
 /// loop and `lowerRegionBlock` (control-flow region bodies), so both paths get
 /// identical op support. `ctx`/`steps`/`blocks` are pointers.
@@ -1239,7 +1319,8 @@ fn lowerNode(
                 // A quantized `[N, K]` B holds each row as one run of blocks.
                 const b_t = try mgr.getConst(b);
                 if (b_t.dtype.info().is_quantized and b_t.quant_axis != 1) return CompileError.InvalidArgument;
-                try appendStepChecked(allocator, mgr, steps, .{ .MatMulNT = .{ .c = c, .a = try input(ctx, node, 0), .b = b, .alpha = mm.alpha, .beta = mm.beta } });
+                const a = try padToBlocks(allocator, mgr, ctx, steps, try input(ctx, node, 0), values[@intCast(b_rows)].dtype.?);
+                try appendStepChecked(allocator, mgr, steps, .{ .MatMulNT = .{ .c = c, .a = a, .b = b, .alpha = mm.alpha, .beta = mm.beta } });
                 return;
             }
             // Over a K-keeping permute of A: read its source through strides.
@@ -1254,7 +1335,8 @@ fn lowerNode(
                 } });
                 return;
             }
-            try appendStepChecked(allocator, mgr, steps, .{ .MatMul = .{ .c = c, .a = try input(ctx, node, 0), .b = try input(ctx, node, 1), .alpha = mm.alpha, .beta = mm.beta } });
+            const a = try padToBlocks(allocator, mgr, ctx, steps, try input(ctx, node, 0), values[@intCast(node.inputs[1])].dtype.?);
+            try appendStepChecked(allocator, mgr, steps, .{ .MatMul = .{ .c = c, .a = a, .b = try input(ctx, node, 1), .alpha = mm.alpha, .beta = mm.beta } });
         },
 
         .ElemwiseBinary, .Unary, .Where, .Cast => {
@@ -1274,9 +1356,12 @@ fn lowerNode(
         .Softmax => |sm| {
             // Scalar floats only; the executors accumulate max/sum in f32 for both.
             if (out_dt != .f32 and out_dt != .f16) return CompileError.InvalidArgument;
-            _ = try normalizeAxis(sm.axis, out_shape.len);
+            const axis = try normalizeAxis(sm.axis, out_shape.len);
+            const a = try axisLast(allocator, mgr, ctx, steps, try input(ctx, node, 0), axis);
             const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .Softmax = .{ .out = out, .a = try input(ctx, node, 0), .axis = sm.axis } });
+            const rows = try rowsFor(mgr, ctx, out, axis);
+            try appendStepChecked(allocator, mgr, steps, .{ .Softmax = .{ .out = rows, .a = a } });
+            try axisBack(allocator, mgr, steps, rows, out, axis);
         },
 
         .Conv1D => |cv| {
@@ -1296,9 +1381,9 @@ fn lowerNode(
             } });
         },
 
-        .MaxPool2D => |opts| {
+        .Pool2D => |opts| {
             const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .MaxPool2D = .{ .x = try input(ctx, node, 0), .out = out, .opts = opts } });
+            try appendStepChecked(allocator, mgr, steps, .{ .Pool2D = .{ .x = try input(ctx, node, 0), .out = out, .opts = opts } });
         },
 
         .Conv2D => |cv| {
@@ -1381,36 +1466,42 @@ fn lowerNode(
         .ArgMax => |am| {
             const rank: usize = values[@intCast(node.inputs[0])].shape.len;
             const axis: usize = try normalizeAxis(am.axis, rank);
-            if (axis != rank - 1) return CompileError.InvalidArgument; // v1: last axis
             if (out_dt != .i32) return CompileError.InvalidArgument;
+            // The output has no such axis, so there is nothing to move back.
+            const a = try axisLast(allocator, mgr, ctx, steps, try input(ctx, node, 0), axis);
             const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-            try appendStepChecked(allocator, mgr, steps, .{ .ArgMax = .{ .out = out, .a = try input(ctx, node, 0), .axis = axis } });
+            try appendStepChecked(allocator, mgr, steps, .{ .ArgMax = .{ .out = out, .a = a } });
         },
 
         .TopK => |tk| {
             const rank: usize = values[@intCast(node.inputs[0])].shape.len;
             const axis: usize = try normalizeAxis(tk.axis, rank);
-            // Transpose to top-k a different axis; the kernels walk contiguous rows.
-            if (axis != rank - 1) return CompileError.InvalidArgument;
             if (node.extra_outputs.len != 1) return CompileError.InvalidArgument;
+            const a = try axisLast(allocator, mgr, ctx, steps, try input(ctx, node, 0), axis);
             const values_tid = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
             const indices_tid = try ctx.ensureValueTensor(@intCast(node.extra_outputs[0]), .i32, out_shape);
+            const value_rows = try rowsFor(mgr, ctx, values_tid, axis);
+            const index_rows = try rowsFor(mgr, ctx, indices_tid, axis);
             try appendStepChecked(allocator, mgr, steps, .{ .TopK = .{
-                .values = values_tid,
-                .indices = indices_tid,
-                .a = try input(ctx, node, 0),
+                .values = value_rows,
+                .indices = index_rows,
+                .a = a,
                 .k = tk.k,
-                .axis = axis,
                 .largest = tk.largest,
             } });
+            try axisBack(allocator, mgr, steps, value_rows, values_tid, axis);
+            try axisBack(allocator, mgr, steps, index_rows, indices_tid, axis);
         },
 
-        .ScatterRow => {
-            const buf = try input(ctx, node, 0);
-            // In-place: output aliases buf storage.
-            ctx.value_tensor[out_idx] = buf;
-            ctx.value_has_tensor[out_idx] = true;
-            try appendStepChecked(allocator, mgr, steps, .{ .ScatterRow = .{ .buf = buf, .idx = try input(ctx, node, 1), .src = try input(ctx, node, 2) } });
+        .Scatter => |sc| {
+            const data = try startFrom(allocator, graph, mgr, ctx, steps, out_idx, try input(ctx, node, 0));
+            try appendStepChecked(allocator, mgr, steps, .{ .Scatter = .{
+                .data = data,
+                .indices = try input(ctx, node, 1),
+                .updates = try input(ctx, node, 2),
+                .axis = @intCast(try normalizeAxis(sc.axis, out_shape.len)),
+                .batch_dims = @intCast(sc.batch_dims),
+            } });
         },
 
         .Reduce => |rr| {
@@ -1510,13 +1601,20 @@ fn lowerNode(
             const indices = try input(ctx, node, 1);
             if (embedding_shaped) {
                 switch (data_v.dtype.?) {
-                    .f16, .f32 => {},
+                    .f16, .f32, .i32 => {},
                     // A q8 table is looked up by rows, so it must be blocked along them.
                     .q8_0 => if ((try mgr.getConst(data)).quant_axis != 1) return CompileError.InvalidArgument,
                     else => return CompileError.InvalidArgument,
                 }
                 const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
-                try appendStepChecked(allocator, mgr, steps, .{ .GatherRows = .{ .out = out, .table = data, .indices = indices } });
+                // A quantized row is read as whole blocks, then cut to its length.
+                const whole = [3]usize{ out_shape[0], out_shape[1], data_v.dtype.?.info().wholeBlocks(out_shape[2]) };
+                const rows = if (whole[2] == out_shape[2]) out else try ctx.allocTensor(out_dt, &whole);
+                try appendStepChecked(allocator, mgr, steps, .{ .GatherRows = .{ .out = rows, .table = data, .indices = indices } });
+                if (rows != out) {
+                    const cut: graph_mod.Op = .{ .ViewSliceND = .{ .starts = &.{ 0, 0, 0 }, .lens = out_shape } };
+                    try appendStepChecked(allocator, mgr, steps, .{ .View = try viewStep(cut, &whole, out, rows) });
+                }
             } else if (batched_shaped and !quantized) {
                 const out = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
                 try appendStepChecked(allocator, mgr, steps, .{ .Gather = .{ .out = out, .data = data, .indices = indices, .axis = 1, .batch_dims = 1 } });
@@ -1593,7 +1691,7 @@ fn lowerNode(
             // initial value, the loop changes it in place; anywhere else the carry is
             // a buffer of its own that starts as a copy, so the initial value reads
             // the same after the loop, another loop may start from it, and it may be
-            // a weight (`loop_carries.zig`).
+            // a weight (`in_place.zig`).
             var init_arr: [executable.MAX_LOOP_CARRIED]TensorId = @splat(0);
             var carried_arr: [executable.MAX_LOOP_CARRIED]TensorId = @splat(0);
             for (0..n) |i| {
@@ -1602,22 +1700,13 @@ fn lowerNode(
                 for (node.inputs[0..i]) |prev| if (prev == node.inputs[i]) return CompileError.InvalidArgument;
                 init_arr[i] = try input(ctx, node, i);
                 const out_value: usize = if (i == 0) out_idx else @intCast(node.extra_outputs[i - 1]);
-                const shared_constant = std.mem.indexOfScalar(TensorId, ctx.constant_tensors.items, init_arr[i]) != null;
-                if (ctx.value_carries_in_place[@intCast(node.inputs[i])] and !shared_constant) {
-                    carried_arr[i] = init_arr[i];
-                    ctx.value_tensor[out_value] = init_arr[i];
-                    ctx.value_has_tensor[out_value] = true;
-                    continue;
-                }
-                const v = values[out_value];
-                carried_arr[i] = try ctx.ensureValueTensor(out_value, v.dtype.?, v.shape);
-                try appendStepChecked(allocator, mgr, steps, .{ .Copy = .{ .dst = carried_arr[i], .src = init_arr[i] } });
+                carried_arr[i] = try startFrom(allocator, graph, mgr, ctx, steps, out_value, init_arr[i]);
             }
 
             if (traceEnabled()) {
-                var in_place: usize = 0;
-                for (0..n) |i| in_place += @intFromBool(carried_arr[i] == init_arr[i]);
-                std.debug.print("[aion][compile] loop: {d} of {d} carries in place\n", .{ in_place, n });
+                var kept: usize = 0;
+                for (0..n) |i| kept += @intFromBool(carried_arr[i] == init_arr[i]);
+                std.debug.print("[aion][compile] loop: {d} of {d} carries in place\n", .{ kept, n });
             }
             for (0..n) |i| ctx.value_tensor[@intCast(node.inputs[i])] = carried_arr[i];
             const lowered = lowerLoopBody(allocator, graph, folds, body_region, mgr, ctx, blocks, carried_arr[0..n]);

@@ -5,12 +5,14 @@
 //! device by `autotune.zig`. One `Matmul`, holding the menus, lives on the backend.
 
 const std = @import("std");
+const types = @import("../../types.zig");
 const wgpu = @import("../wgpu.zig");
 const pipelines = @import("../pipelines.zig");
 const context = @import("../context.zig");
 const autotune = @import("../autotune.zig");
 const codegen = @import("../matmul/codegen.zig");
 const configs = @import("../matmul/configs.zig");
+const widen = @import("widen.zig");
 const backend_mod = @import("../../backend.zig");
 const tensor_store_mod = @import("../../../runtime/tensor_store.zig");
 const executable = @import("../../../runtime/executable.zig");
@@ -22,6 +24,7 @@ const Ctx = context.Ctx;
 const Frame = @import("../frame.zig").Frame;
 const ExecuteProgramError = backend_mod.ExecuteProgramError;
 const TensorMeta = tensor_store_mod.TensorMeta;
+const DType = types.DType;
 const MatmulConfig = codegen.MatmulConfig;
 const Generated = codegen.Generated;
 const StepMatMul = executable.StepMatMul;
@@ -32,8 +35,12 @@ const dequant_kernel: pipelines.KernelDesc = .{ .name = "dequant", .wgsl = @embe
 /// Fused q8_0 (K-major) matvec for M==1 (decode): folds the dequant into the dot
 /// so B is read once, no f32 scratch. See kernels/matmul_gemv.wgsl.
 const gemv_kernel: pipelines.KernelDesc = .{ .name = "matmul_gemv", .wgsl = @embedFile("../kernels/matmul_gemv.wgsl") };
-/// Column quads per f32 GEMV workgroup (matches `QUADS` in matmul_gemv.wgsl).
-const GEMV_F32_QUADS: u32 = 32;
+/// The matvecs over a float B, for operands of either type.
+const float_gemv: pipelines.FloatKernel = .init("matmul_gemv", @embedFile("../kernels/matmul_float_gemv.wgsl"));
+/// C's columns per workgroup of `gemv_columns` (its `QUADS` vec4s) and of `gemv_rows`
+/// (its `RPW`).
+const GEMV_COLUMNS_N: u32 = 32 * 4;
+const GEMV_ROWS_N: u32 = 8;
 /// Column-pairs per GEMV workgroup (matches `COLS` in matmul_gemv.wgsl).
 const GEMV_COLS: u32 = 32;
 /// Same for the narrow variant (`COLS_N`), and the group count below which it wins.
@@ -44,17 +51,15 @@ const Q8_BLOCK_ELEMS: u32 = 32;
 const Q8_BLOCK_BYTES: u32 = 34;
 const DEQUANT_WG: u32 = 64;
 
-/// Uniform params for the fused GEMV; field order matches `struct Params` in
-/// matmul_gemv.wgsl: { k, n, _p0, _p1, alpha, beta }.
-const GemvParams = extern struct { k: u32, n: u32, _p0: u32 = 0, _p1: u32 = 0, alpha: f32, beta: f32 };
+/// Uniform params for the GEMVs; field order matches `struct Params` in
+/// matmul_float_gemv.wgsl, and in matmul_gemv.wgsl, which has no offsets.
+const GemvParams = extern struct { k: u32, n: u32, a_off: u32 = 0, c_off: u32 = 0, alpha: f32, beta: f32 };
 /// Field order matches `struct Params` in dequant.wgsl.
 const DequantParams = extern struct { n: u32, k: u32, src_wpr: u32, dst_row: u32, count: u32, _p0: u32 = 0, _p1: u32 = 0, _p2: u32 = 0 };
 
 /// Uniform params for the GEMM kernel; field order matches the WGSL
-/// `struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32> }`.
-/// Shared with the MatMulNT executor (matmul_nt.zig), which drives the same GEMM
-/// pipelines over a dequantized scratch B.
-pub const MatMulParams = extern struct {
+/// `struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, periods: vec4<u32> }`.
+const MatMulParams = extern struct {
     m: u32,
     n: u32,
     k: u32,
@@ -74,32 +79,33 @@ pub const MatMulParams = extern struct {
     /// Batches A and B have: batch `z` of C reads batch `z % period` of each.
     a_period: u32 = 1,
     b_period: u32 = 1,
-    _p0: u32 = 0,
+    /// Element of B's buffer where B starts.
+    b_off: u32 = 0,
     _p1: u32 = 0,
 };
 
 /// A config is eligible only when it fits this device's limits, the device has
-/// the matrix units a matrix config runs on, and, for vec4 loads, A/B row
-/// strides are 16-byte aligned. (Also used by nt.zig.)
-pub fn eligibleConfig(cfg: MatmulConfig, limits: wgpu.Limits, a_row_bytes: isize, b_row_bytes: isize) bool {
+/// the matrix units a matrix config runs on, and, for vec4 loads, every stride
+/// (in elements) through A and B is whole vec4s. (Also used by conv.zig.)
+pub fn eligibleConfig(cfg: MatmulConfig, limits: wgpu.Limits, strides: []const usize) bool {
     if (cfg.matrix and !limits.matrix_f32) return false;
     if (codegen.sharedBytes(cfg) > limits.max_shared_bytes) return false;
     if (cfg.threads() > limits.max_invocations) return false;
     if (cfg.threads() > limits.max_workgroup_size_x) return false;
-    if (!cfg.vec4_load) return true;
-    return @rem(a_row_bytes, 16) == 0 and @rem(b_row_bytes, 16) == 0;
+    if (cfg.vec4_load) for (strides) |stride| if (stride % 4 != 0) return false;
+    return true;
 }
 
 /// One GEMM over whole tensors: `batch` independent `[m, k] @ [k, n]` products.
 /// Batch `z` of C reads batch `z % a_period` of A, starting that many `a_batch`
 /// elements in, and likewise of B; A's rows are `a_row` apart.
-const Gemm = struct {
+pub const Gemm = struct {
     m: usize,
     n: usize,
     k: usize,
-    batch: usize,
-    a_batch: usize,
-    b_batch: usize,
+    batch: usize = 1,
+    a_batch: usize = 0,
+    b_batch: usize = 0,
     a_row: usize,
     a_period: usize = 1,
     b_period: usize = 1,
@@ -131,7 +137,7 @@ fn gemmShape(c_meta: TensorMeta, a_meta: TensorMeta, b_meta: TensorMeta, a_strid
     const m = c_meta.shape[r - 2];
     const n = c_meta.shape[r - 1];
     const k = a_meta.shape[r - 1];
-    if (b_meta.shape[br - 2] != k or b_meta.shape[br - 1] != n) return error.Unsupported;
+    if (b_meta.dtype.info().wholeBlocks(b_meta.shape[br - 2]) != k or b_meta.shape[br - 1] != n) return error.Unsupported;
     if (a_strides == null and a_meta.shape[r - 2] != m) return error.Unsupported;
 
     const c_batch = c_meta.shape[0 .. r - 2];
@@ -143,36 +149,205 @@ fn gemmShape(c_meta: TensorMeta, a_meta: TensorMeta, b_meta: TensorMeta, a_strid
     const a_batch: usize = if (a_strides) |st| st.batch else m * k;
 
     // A's batches fold into M when its rows run on evenly from one batch to the next.
-    if (batch == 1 or (b_period == 1 and a_period == batch and a_batch == m * a_row)) return .{ .m = batch * m, .n = n, .k = k, .batch = 1, .a_batch = 0, .b_batch = 0, .a_row = a_row };
+    if (batch == 1 or (b_period == 1 and a_period == batch and a_batch == m * a_row)) return .{ .m = batch * m, .n = n, .k = k, .a_row = a_row };
     return .{ .m = m, .n = n, .k = k, .batch = batch, .a_batch = a_batch, .b_batch = k * n, .a_row = a_row, .a_period = a_period, .b_period = b_period };
 }
 
-fn fits(cfg: MatmulConfig, g: Gemm) bool {
-    return codegen.fits(cfg, g.m, g.n, g.k);
-}
+/// One float GEMM on bound buffers, all of f32 or (`half`) all of f16. B is `[k, n]`,
+/// or with `b_rows` the `n` rows of `k` a `MatMulNT` holds (one chunk's, when B is
+/// chunked). C's rows are `c_row` apart and its columns start `c_off` in.
+pub const Product = struct {
+    a: c.WGPUBuffer,
+    a_len: u64,
+    b: c.WGPUBuffer,
+    b_len: u64,
+    c: c.WGPUBuffer,
+    c_len: u64,
+    g: Gemm,
+    c_row: usize,
+    c_off: usize = 0,
+    alpha: f32,
+    beta: f32,
+    b_rows: bool = false,
+    half: bool = false,
 
-fn forcedConfigIndex(generated: []const Generated, limits: wgpu.Limits, row_bytes: [2]isize, g: Gemm) ExecuteProgramError!?usize {
+    fn bRow(op: Product) usize {
+        return if (op.b_rows) op.g.k else op.g.n;
+    }
+
+    /// Whether `cfg` computes this product on a device with `limits`.
+    fn runsOn(op: Product, cfg: MatmulConfig, limits: wgpu.Limits) bool {
+        const g = op.g;
+        return codegen.fits(cfg, g.m, g.n, g.k) and eligibleConfig(cfg, limits, &.{ g.a_row, g.a_batch, op.bRow(), g.b_batch });
+    }
+
+    /// Whether it runs as one matvec per row of A, each streaming B once, rather than
+    /// as a tiled GEMM that stages B. Over rows, re-reading B beats staging it for a
+    /// few rows of A: on an RTX 4080 (N=1024, K=4096) ~14 us a row against ~330 us for
+    /// the GEMM at M = 16. Matrix tiles stage nothing and win as soon as M fills one
+    /// (M5, N=K=2048: 0.4 ms at any M of 8..32, against 1.2 ms for 8 matvecs).
+    fn isMatvec(op: Product, limits: wgpu.Limits) bool {
+        const g = op.g;
+        if (g.batch != 1 or g.k % 4 != 0) return false;
+        if (!op.b_rows) return g.m == 1 and g.n % 4 == 0;
+        const smallest: MatmulConfig = .matrixTiles(8, 32, .{ .b_rows = true });
+        if (op.runsOn(smallest, limits)) return false;
+        return g.m <= 16 and g.a_row % 4 == 0;
+    }
+};
+
+/// The config `AION_MATMUL_CONFIG` names, by index or entry point.
+fn forcedConfig(menu: []const Generated, limits: wgpu.Limits, op: Product) ExecuteProgramError!?usize {
     const raw = env_util.getOwned(std.heap.page_allocator, "AION_MATMUL_CONFIG") orelse return null;
     defer std.heap.page_allocator.free(raw);
 
-    const idx = std.fmt.parseInt(usize, raw, 10) catch for (generated, 0..) |gen, i| {
+    const idx = std.fmt.parseInt(usize, raw, 10) catch for (menu, 0..) |gen, i| {
         if (std.mem.eql(u8, raw, gen.entry)) break i;
     } else return error.Unsupported;
-    if (idx >= generated.len) return error.Unsupported;
-    const cfg = generated[idx].cfg;
-    if (!fits(cfg, g) or !eligibleConfig(cfg, limits, row_bytes[0], row_bytes[1])) return error.Unsupported;
+    if (idx >= menu.len or !op.runsOn(menu[idx].cfg, limits)) return error.Unsupported;
     return idx;
+}
+
+/// A config for a product not worth timing: matrix tiles where the device and the
+/// shape allow, otherwise the shape autotune usually settles on (128x128, bk16, vec4,
+/// double-buffered), otherwise the first that runs.
+fn untimedConfig(menu: []const Generated, limits: wgpu.Limits, op: Product) ?usize {
+    var usual: ?usize = null;
+    var first: ?usize = null;
+    for (menu, 0..) |gen, i| {
+        const cfg = gen.cfg;
+        if (!cfg.bounds_check or !op.runsOn(cfg, limits)) continue;
+        if (cfg.matrix) return i;
+        if (cfg.bm == 128 and cfg.bn == 128 and cfg.bk == 16 and cfg.vec4_load and cfg.double_buffer) usual = usual orelse i;
+        first = first orelse i;
+    }
+    return usual orelse first;
+}
+
+/// The fastest of `menu` for `op`, timed on the device the first time the shape is
+/// seen. Batched products are untimed: both of their matrices often follow the
+/// input's length, so most runs would bring a shape to time. So is one that
+/// accumulates: a trial runs on the real C, and would add junk to it.
+fn chooseConfig(ctx: Ctx, frame: *Frame, op: Product, menu: []const Generated) ExecuteProgramError!usize {
+    if (op.g.batch != 1 or op.beta != 0.0) return untimedConfig(menu, ctx.gpu.limits, op) orelse error.Unsupported;
+    if (!op.b_rows) if (try forcedConfig(menu, ctx.gpu.limits, op)) |idx| return idx;
+
+    const Cand = struct {
+        ctx: Ctx,
+        op: Product,
+        menu: []const Generated,
+
+        pub fn eligible(t: @This(), idx: usize) bool {
+            return t.op.runsOn(t.menu[idx].cfg, t.ctx.gpu.limits);
+        }
+        pub fn record(t: @This(), idx: usize, f: *Frame) ExecuteProgramError!void {
+            return recordGemm(t.ctx, f, t.menu[idx], t.op);
+        }
+    };
+    const family: autotune.Family = if (op.b_rows) .gemm_rows else .gemm;
+    const key: autotune.Key = .of(family, .{ autotune.sizeClass(op.g.m), op.g.n, op.g.k, @intFromBool(op.half) });
+    return (try ctx.tune.pick(ctx, frame, key, menu.len, Cand{ .ctx = ctx, .op = op, .menu = menu })) orelse error.Unsupported;
+}
+
+/// Record the one dispatch computing `op` with config `gen`: the real run's, and a
+/// tuning trial's.
+fn recordGemm(ctx: Ctx, frame: *Frame, gen: Generated, op: Product) ExecuteProgramError!void {
+    const g = op.g;
+    const gx = context.ceilDiv(try castU32(g.n), gen.cfg.bn);
+    const gy = context.ceilDiv(try castU32(g.m), gen.cfg.bm);
+    const gz = try castU32(g.batch);
+    if (gx > context.MAX_GROUPS_PER_DIM or gy > context.MAX_GROUPS_PER_DIM or gz > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
+    var bufs = [_]c.WGPUBuffer{ op.a, op.b, op.c };
+    var sizes = [_]u64{ op.a_len, op.b_len, op.c_len };
+    var b_off: u32 = 0;
+    if (op.half and gen.cfg.matrix) {
+        const wide = try widen.record(ctx, frame, op.a, op.b, sizes[0..2].*);
+        bufs[0..2].* = @splat(wide.buffer);
+        sizes[0..2].* = @splat(wide.bytes);
+        b_off = wide.b_off;
+    }
+    const params: MatMulParams = .{
+        .m = try castU32(g.m),
+        .n = try castU32(g.n),
+        .k = try castU32(g.k),
+        .a_batch = try castU32(g.a_batch),
+        .a_row = try castU32(g.a_row),
+        .b_row = try castU32(op.bRow()),
+        .c_row = try castU32(op.c_row),
+        .b_batch = try castU32(g.b_batch),
+        .alpha = op.alpha,
+        .beta = op.beta,
+        .c_off = try castU32(op.c_off),
+        .a_period = try castU32(g.a_period),
+        .b_period = try castU32(g.b_period),
+        .b_off = b_off,
+    };
+    try frame.recordCompute(try ctx.pipes.get(gen.desc, gen.entry), &bufs, &sizes, std.mem.asBytes(&params), .{ gx, gy, gz });
+}
+
+/// Record `op` as a matvec per row of A (see `Product.isMatvec`).
+fn recordMatvecs(ctx: Ctx, frame: *Frame, op: Product) ExecuteProgramError!void {
+    const built = try ctx.pipes.get(if (op.half) float_gemv.f16 else float_gemv.f32, if (op.b_rows) "gemv_rows" else "gemv_columns");
+    const groups = context.ceilDiv(try castU32(op.g.n), if (op.b_rows) GEMV_ROWS_N else GEMV_COLUMNS_N);
+    if (groups > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
+    for (0..op.g.m) |row| {
+        const params: GemvParams = .{
+            .k = try castU32(op.g.k),
+            .n = try castU32(op.g.n),
+            .a_off = try castU32(row * op.g.a_row / 4),
+            .c_off = try castU32(op.c_off + row * op.c_row),
+            .alpha = op.alpha,
+            .beta = op.beta,
+        };
+        try frame.recordCompute(built, &.{ op.a, op.b, op.c }, &.{ op.a_len, op.b_len, op.c_len }, std.mem.asBytes(&params), .{ groups, 1, 1 });
+    }
+}
+
+fn castU32(v: usize) ExecuteProgramError!u32 {
+    return std.math.cast(u32, v) orelse error.Unsupported;
 }
 
 test "matmul eligibility respects device limits" {
     const small: MatmulConfig = .{ .bm = 128, .bn = 128, .bk = 8, .tm = 8, .tn = 8, .vec4_load = true };
     const big: MatmulConfig = .{ .bm = 128, .bn = 128, .bk = 32, .tm = 8, .tn = 8, .vec4_load = true };
 
-    try std.testing.expect(eligibleConfig(small, .{ .max_shared_bytes = 16 * 1024, .max_invocations = 256 }, 512, 512));
-    try std.testing.expect(!eligibleConfig(big, .{ .max_shared_bytes = 16 * 1024, .max_invocations = 256 }, 512, 512));
-    try std.testing.expect(eligibleConfig(big, .{ .max_shared_bytes = 48 * 1024, .max_invocations = 256 }, 512, 512));
-    try std.testing.expect(!eligibleConfig(small, .{ .max_shared_bytes = 16 * 1024, .max_invocations = 128 }, 512, 512));
-    try std.testing.expect(!eligibleConfig(small, .{ .max_shared_bytes = 16 * 1024, .max_invocations = 256 }, 516, 512));
+    const compact: wgpu.Limits = .{ .max_shared_bytes = 16 * 1024, .max_invocations = 256 };
+    try std.testing.expect(eligibleConfig(small, compact, &.{ 128, 128 }));
+    try std.testing.expect(!eligibleConfig(big, compact, &.{ 128, 128 }));
+    try std.testing.expect(eligibleConfig(big, .{ .max_shared_bytes = 48 * 1024, .max_invocations = 256 }, &.{ 128, 128 }));
+    try std.testing.expect(!eligibleConfig(small, .{ .max_shared_bytes = 16 * 1024, .max_invocations = 128 }, &.{ 128, 128 }));
+    try std.testing.expect(!eligibleConfig(small, compact, &.{ 129, 128 }));
+}
+
+fn testProduct(m: usize, n: usize, k: usize) Product {
+    return .{ .a = null, .a_len = 0, .b = null, .b_len = 0, .c = null, .c_len = 0, .g = .{ .m = m, .n = n, .k = k, .a_row = k }, .c_row = n, .alpha = 1, .beta = 0 };
+}
+
+test "an untimed product prefers the usual 128x128 shape and falls back to scalar" {
+    const menu = [_]Generated{
+        .{ .desc = .{ .name = "a", .wgsl = "" }, .entry = "a", .cfg = .{ .bm = 128, .bn = 128, .bk = 8, .tm = 8, .tn = 8, .vec4_load = false } },
+        .{ .desc = .{ .name = "b", .wgsl = "" }, .entry = "b", .cfg = .{ .bm = 128, .bn = 128, .bk = 16, .tm = 8, .tn = 8, .vec4_load = true, .double_buffer = true } },
+    };
+    const limits: wgpu.Limits = .{ .max_shared_bytes = 48 * 1024, .max_invocations = 256 };
+    // Aligned strides: the vec4 128x128 bk16 db config wins.
+    try std.testing.expectEqual(@as(?usize, 1), untimedConfig(&menu, limits, testProduct(40, 128, 128)));
+    // Misaligned B stride: only the scalar config is eligible.
+    try std.testing.expectEqual(@as(?usize, 0), untimedConfig(&menu, limits, testProduct(40, 125, 128)));
+}
+
+test "an untimed product takes matrix tiles where the device and the shape allow" {
+    const menu = [_]Generated{
+        .{ .desc = .{ .name = "b", .wgsl = "" }, .entry = "b", .cfg = .{ .bm = 128, .bn = 128, .bk = 16, .tm = 8, .tn = 8, .vec4_load = true, .double_buffer = true } },
+        .{ .desc = .{ .name = "m", .wgsl = "" }, .entry = "m", .cfg = codegen.MatmulConfig.matrixTiles(32, 32, .{}) },
+    };
+    const plain: wgpu.Limits = .{ .max_shared_bytes = 48 * 1024, .max_invocations = 256 };
+    var units = plain;
+    units.matrix_f32 = true;
+    try std.testing.expectEqual(@as(?usize, 1), untimedConfig(&menu, units, testProduct(40, 128, 128)));
+    // No matrix units; fewer rows than a block; a K that is no whole tile.
+    try std.testing.expectEqual(@as(?usize, 0), untimedConfig(&menu, plain, testProduct(40, 128, 128)));
+    try std.testing.expectEqual(@as(?usize, 0), untimedConfig(&menu, units, testProduct(20, 128, 128)));
+    try std.testing.expectEqual(@as(?usize, 0), untimedConfig(&menu, units, testProduct(40, 128, 132)));
 }
 
 pub const Matmul = struct {
@@ -185,31 +360,32 @@ pub const Matmul = struct {
     /// init. Owned here; freed in `deinit`.
     arena: std.heap.ArenaAllocator,
     generated: []const Generated,
-    /// The implicit-GEMM conv kernels, rendered into the same arena (see `conv.zig`).
-    generated_conv: []const Generated,
-    /// The GEMM over a B stored as rows (`execBound` with `b_rows`).
+    /// The GEMM over a B stored as rows (`Product.b_rows`).
     generated_rows: []const Generated,
+    /// Both over f16 operands (`Product.half`).
+    generated_half: []const Generated,
+    generated_half_rows: []const Generated,
+    /// The implicit-GEMM conv kernels (see `conv.zig`).
+    generated_conv: []const Generated,
 
-    /// Pooled f32 scratch holding a dequantized B [k, n] for the q8_0-B GEMM path.
-    /// Grows monotonically; freed in `deinit`.
     pub fn init(allocator: std.mem.Allocator) Matmul {
         var arena = std.heap.ArenaAllocator.init(allocator);
-        const generated = configs.generate(arena.allocator());
-        const generated_conv = configs.generateConv(arena.allocator());
-        const generated_rows = configs.generateRows(arena.allocator());
+        const generated = configs.generate(arena.allocator(), &configs.configs);
+        const generated_rows = configs.generate(arena.allocator(), &configs.rows_configs);
+        const generated_half = configs.generate(arena.allocator(), &configs.half_configs);
+        const generated_half_rows = configs.generate(arena.allocator(), &configs.half_rows_configs);
+        const generated_conv = configs.generate(arena.allocator(), &configs.conv_configs);
         return .{
             .arena = arena,
             .generated = generated,
-            .generated_conv = generated_conv,
             .generated_rows = generated_rows,
+            .generated_half = generated_half,
+            .generated_half_rows = generated_half_rows,
+            .generated_conv = generated_conv,
         };
     }
     pub fn deinit(self: *Matmul) void {
         self.arena.deinit();
-    }
-
-    fn ensureDqScratch(_: *Matmul, ctx: Ctx, bytes: u64) ExecuteProgramError!c.WGPUBuffer {
-        return ctx.dq_scratch.ensure(ctx.gpu, bytes);
     }
 
     pub fn lastChoiceEntry(self: *const Matmul) ?[:0]const u8 {
@@ -238,49 +414,14 @@ pub const Matmul = struct {
         const c_meta = hs.meta(s.c) catch return error.ExecutionFailed;
         const a_meta = hs.meta(s.a) catch return error.ExecutionFailed;
         const b_meta = hs.meta(s.b) catch return error.ExecutionFailed;
-        if (c_meta.dtype != .f32 or a_meta.dtype != .f32) return error.Unsupported;
+        const float: DType = if (b_meta.dtype == .f16) .f16 else .f32;
+        if (c_meta.dtype != float or a_meta.dtype != float) return error.Unsupported;
         // Every operand is one device buffer; a tensor past the binding limit is
         // chunked, which this kernel does not address.
         inline for (.{ c_meta, a_meta, b_meta }) |m| if (m.chunks != 1) return error.Unsupported;
         const g = try gemmShape(c_meta, a_meta, b_meta, s.a_strides);
         if (g.m == 0 or g.n == 0) return;
-        if (b_meta.dtype == .q8_0) return self.execQuantB(ctx, frame, s, g);
-        if (b_meta.dtype != .f32) return error.Unsupported;
-        // One row of A streams B once: a matvec, not a tiled GEMM that would stage it.
-        if (g.batch == 1 and g.m == 1 and g.n % 4 == 0 and g.k % 4 == 0) return recordGemvStep(ctx, frame, s, g);
 
-        // Batched products are small in these models: one bounds-checked config
-        // rather than a tune per shape.
-        const idx = if (g.batch == 1) try self.chooseConfig(ctx, frame, s, g) else try self.safeConfigIndex(ctx);
-        self.last_choice.store(idx, .monotonic);
-        const gen = self.generated[idx];
-        const built = try ctx.pipes.get(gen.desc, gen.entry);
-        try recordGemm(ctx, frame, s, gen, built, g);
-    }
-
-    /// First bounds-checked, non-vec4 config that fits this device's limits — a
-    /// correct fallback for any shape (no block-alignment / vec4 stride needs).
-    fn safeConfigIndex(self: *Matmul, ctx: Ctx) ExecuteProgramError!usize {
-        for (self.generated, 0..) |gg, idx| {
-            const cfg = gg.cfg;
-            if (cfg.vec4_load or !cfg.bounds_check or cfg.matrix) continue;
-            if (eligibleConfig(cfg, ctx.gpu.limits, 0, 0)) return idx;
-        }
-        return error.Unsupported;
-    }
-
-    /// Matmul with a q8_0 B (normal [K, N] layout, blocks along K). M == 1 (decode)
-    /// fuses the dequant into the dot product; otherwise B is dequantized to an f32
-    /// scratch once and the plain GEMM runs. B is a weight, so batches of A fold
-    /// into M; a batched quantized B is not supported.
-    fn execQuantB(self: *Matmul, ctx: Ctx, frame: *Frame, s: StepMatMul, g: Gemm) ExecuteProgramError!void {
-        if (g.batch != 1) return error.Unsupported;
-        const m_dim = std.math.cast(u32, g.m) orelse return error.Unsupported;
-        const n_dim = std.math.cast(u32, g.n) orelse return error.Unsupported;
-        const k_dim = std.math.cast(u32, g.k) orelse return error.Unsupported;
-        if (k_dim % Q8_BLOCK_ELEMS != 0) return error.Unsupported;
-
-        const hs = ctx.store;
         const da = hs.acquireConst(s.a) catch return error.ExecutionFailed;
         defer hs.releaseConst(da.token);
         const db = hs.acquireConst(s.b) catch return error.ExecutionFailed;
@@ -288,15 +429,59 @@ pub const Matmul = struct {
         const dc = hs.acquireMut(s.c) catch return error.ExecutionFailed;
         defer hs.releaseMut(dc.token);
         inline for (.{ da.len, db.len, dc.len }) |len| if (!context.storageBindingFits(ctx, len)) return error.Unsupported;
+        const op: Product = .{
+            .a = ctx.devmem.bufferFor(da.handle).?,
+            .a_len = da.len,
+            .b = ctx.devmem.bufferFor(db.handle).?,
+            .b_len = db.len,
+            .c = ctx.devmem.bufferFor(dc.handle).?,
+            .c_len = dc.len,
+            .g = g,
+            .c_row = g.n,
+            .alpha = s.alpha,
+            .beta = s.beta,
+            .half = float == .f16,
+        };
+        if (b_meta.dtype == .q8_0) return self.execQuantB(ctx, frame, op);
+        if (b_meta.dtype != float) return error.Unsupported;
+        return self.run(ctx, frame, op);
+    }
 
-        if (m_dim == 1) {
-            const params: GemvParams = .{ .k = k_dim, .n = n_dim, .alpha = s.alpha, .beta = s.beta };
-            const bufs = [_]c.WGPUBuffer{
-                ctx.devmem.bufferFor(da.handle).?,
-                ctx.devmem.bufferFor(db.handle).?,
-                ctx.devmem.bufferFor(dc.handle).?,
-            };
-            const sizes = [_]u64{ da.len, db.len, dc.len };
+    /// Run a float product with the kernel that suits its shape.
+    pub fn run(self: *Matmul, ctx: Ctx, frame: *Frame, op: Product) ExecuteProgramError!void {
+        if (op.isMatvec(ctx.gpu.limits)) return recordMatvecs(ctx, frame, op);
+        const menu = if (op.half)
+            (if (op.b_rows) self.generated_half_rows else self.generated_half)
+        else
+            (if (op.b_rows) self.generated_rows else self.generated);
+        const idx = try chooseConfig(ctx, frame, op, menu);
+        if (!op.b_rows) self.last_choice.store(idx, .monotonic);
+        return recordGemm(ctx, frame, menu[idx], op);
+    }
+
+    /// Run an f32 `[k, n]` product whose B was just written to scratch. The dequant
+    /// ahead of it makes re-timing every shape needlessly expensive; hook into the
+    /// autotune cache later if profiles say it matters.
+    pub fn runUntimed(self: *Matmul, ctx: Ctx, frame: *Frame, op: Product) ExecuteProgramError!void {
+        const idx = untimedConfig(self.generated, ctx.gpu.limits, op) orelse return error.Unsupported;
+        self.last_choice.store(idx, .monotonic);
+        return recordGemm(ctx, frame, self.generated[idx], op);
+    }
+
+    /// `op` with a q8_0 B (normal [K, N] layout, blocks along K). M == 1 (decode)
+    /// fuses the dequant into the dot product; otherwise B is dequantized to an f32
+    /// scratch once and the plain GEMM runs. B is a weight, so batches of A fold
+    /// into M; a batched quantized B is not supported.
+    fn execQuantB(self: *Matmul, ctx: Ctx, frame: *Frame, op: Product) ExecuteProgramError!void {
+        if (op.g.batch != 1) return error.Unsupported;
+        const n_dim = try castU32(op.g.n);
+        const k_dim = try castU32(op.g.k);
+        if (k_dim % Q8_BLOCK_ELEMS != 0) return error.Unsupported;
+
+        if (op.g.m == 1) {
+            const params: GemvParams = .{ .k = k_dim, .n = n_dim, .alpha = op.alpha, .beta = op.beta };
+            const bufs = [_]c.WGPUBuffer{ op.a, op.b, op.c };
+            const sizes = [_]u64{ op.a_len, op.b_len, op.c_len };
             // Even N uses the coalesced column-PAIR kernel; odd N the per-column one.
             if (n_dim % 2 == 0) {
                 // The group count is pairs/COLS, so a small N leaves most of the GPU
@@ -325,219 +510,20 @@ pub const Matmul = struct {
 
         const scratch_bytes = @as(u64, k_dim) * n_dim * 4;
         if (!context.storageBindingFits(ctx, scratch_bytes)) return error.Unsupported;
-        if (@as(u64, k_dim / Q8_BLOCK_ELEMS) * n_dim * Q8_BLOCK_BYTES > db.len) return error.Unsupported;
-        const scratch = try self.ensureDqScratch(ctx, scratch_bytes);
+        if (@as(u64, k_dim / Q8_BLOCK_ELEMS) * n_dim * Q8_BLOCK_BYTES > op.b_len) return error.Unsupported;
+        const scratch = try ctx.dq_scratch.ensure(ctx.gpu, scratch_bytes);
 
         const count: u32 = (k_dim / Q8_BLOCK_ELEMS) * (n_dim / 2);
         const dq_built = try ctx.pipes.get(dequant_kernel, "q8_kmajor_to_f32");
-        const dq_bufs = [_]c.WGPUBuffer{ ctx.devmem.bufferFor(db.handle).?, scratch };
-        const dq_sizes = [_]u64{ db.len, scratch_bytes };
+        const dq_bufs = [_]c.WGPUBuffer{ op.b, scratch };
+        const dq_sizes = [_]u64{ op.b_len, scratch_bytes };
         const dq_params: DequantParams = .{ .n = n_dim, .k = k_dim, .src_wpr = 0, .dst_row = n_dim, .count = count };
         const dq_groups = @max(1, @min(context.ceilDiv(count, DEQUANT_WG), context.MAX_GROUPS_1D));
         try frame.recordCompute(dq_built, &dq_bufs, &dq_sizes, std.mem.asBytes(&dq_params), .{ dq_groups, 1, 1 });
 
-        const idx = try self.safeConfigIndex(ctx);
-        self.last_choice.store(idx, .monotonic);
-        const gen = self.generated[idx];
-        const built = try ctx.pipes.get(gen.desc, gen.entry);
-        const gy = context.ceilDiv(m_dim, gen.cfg.bm);
-        if (gy > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
-        const params: MatMulParams = .{ .m = m_dim, .n = n_dim, .k = k_dim, .a_row = try castU32(g.a_row), .b_row = n_dim, .c_row = n_dim, .alpha = s.alpha, .beta = s.beta };
-        const bufs = [_]c.WGPUBuffer{ ctx.devmem.bufferFor(da.handle).?, scratch, ctx.devmem.bufferFor(dc.handle).? };
-        const sizes = [_]u64{ da.len, scratch_bytes, dc.len };
-        try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ context.ceilDiv(n_dim, gen.cfg.bn), gy, 1 });
-    }
-
-    /// `C[:, c_off ..] = alpha * A[m, k] @ Bᵀ + beta * C` for an f32 B held as `n`
-    /// rows of `k` (a `MatMulNT`'s weight, or one chunk of it): the GEMM staging B
-    /// transposed, autotuned per shape like `exec`'s, so no transposed copy of B
-    /// is made.
-    /// One f32 product on bound buffers (see `Bound`), autotuned per shape like
-    /// `exec`'s: B as `[K, N]`, or as the `n` rows of `k` a `MatMulNT` holds.
-    pub fn execBound(self: *Matmul, ctx: Ctx, frame: *Frame, op: Bound) ExecuteProgramError!void {
-        // One row of A streams B once: a matvec, not a tiled GEMM that would stage it.
-        if (op.m == 1 and !op.b_rows and op.c_off == 0 and op.n % 4 == 0 and op.k % 4 == 0) return recordGemvF32(ctx, frame, op);
-        const generated = if (op.b_rows) self.generated_rows else self.generated;
-        const idx = try chooseBoundConfig(ctx, frame, op, generated);
-        const gen = generated[idx];
-        try recordBound(frame, gen, try ctx.pipes.get(gen.desc, gen.entry), op);
-    }
-
-    /// The fastest of `configs.generated` for this `(m, n, k)`, timed on the device
-    /// the first time the shape is seen.
-    fn chooseConfig(self: *Matmul, ctx: Ctx, frame: *Frame, s: StepMatMul, g: Gemm) ExecuteProgramError!usize {
-        // A trial re-runs the product on the real C; with beta != 0 that would
-        // accumulate junk into C before the real pass reads it. beta == 0 (the
-        // lowering's default) overwrites, so tuning is safe there. For beta != 0 skip
-        // tuning and use config 0 (always eligible/correct).
-        if (s.beta != 0.0) return 0;
-
-        // Row strides (bytes) drive vec4 eligibility.
-        const row_bytes: [2]isize = .{ @intCast(g.a_row * @sizeOf(f32)), @intCast(g.n * @sizeOf(f32)) };
-        if (try forcedConfigIndex(self.generated, ctx.gpu.limits, row_bytes, g)) |idx| return idx;
-
-        const Cand = struct {
-            ctx: Ctx,
-            s: StepMatMul,
-            g: Gemm,
-            row_bytes: [2]isize,
-            generated: []const Generated,
-
-            pub fn eligible(t: @This(), idx: usize) bool {
-                const cfg = t.generated[idx].cfg;
-                return fits(cfg, t.g) and eligibleConfig(cfg, t.ctx.gpu.limits, t.row_bytes[0], t.row_bytes[1]);
-            }
-            pub fn record(t: @This(), idx: usize, f: *Frame) ExecuteProgramError!void {
-                const gen = t.generated[idx];
-                return recordGemm(t.ctx, f, t.s, gen, try t.ctx.pipes.get(gen.desc, gen.entry), t.g);
-            }
-        };
-        const cand: Cand = .{ .ctx = ctx, .s = s, .g = g, .row_bytes = row_bytes, .generated = self.generated };
-        return (try ctx.tune.pick(ctx, frame, .of(.gemm, .{ autotune.sizeClass(g.m), g.n, g.k }), self.generated.len, cand)) orelse error.ExecutionFailed;
+        var dense = op;
+        dense.b = scratch;
+        dense.b_len = scratch_bytes;
+        return self.runUntimed(ctx, frame, dense);
     }
 };
-
-fn castU32(v: usize) ExecuteProgramError!u32 {
-    return std.math.cast(u32, v) orelse error.Unsupported;
-}
-
-/// `recordGemvF32` for a MatMul step's tensors.
-fn recordGemvStep(ctx: Ctx, frame: *Frame, s: StepMatMul, g: Gemm) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const da = hs.acquireConst(s.a) catch return error.ExecutionFailed;
-    defer hs.releaseConst(da.token);
-    const db = hs.acquireConst(s.b) catch return error.ExecutionFailed;
-    defer hs.releaseConst(db.token);
-    const dc = hs.acquireMut(s.c) catch return error.ExecutionFailed;
-    defer hs.releaseMut(dc.token);
-    inline for (.{ da.len, db.len, dc.len }) |len| if (!context.storageBindingFits(ctx, len)) return error.Unsupported;
-    const n = try castU32(g.n);
-    return recordGemvF32(ctx, frame, .{
-        .a = ctx.devmem.bufferFor(da.handle).?,
-        .a_len = da.len,
-        .b = ctx.devmem.bufferFor(db.handle).?,
-        .b_len = db.len,
-        .c = ctx.devmem.bufferFor(dc.handle).?,
-        .c_len = dc.len,
-        .m = 1,
-        .n = n,
-        .k = try castU32(g.k),
-        .c_row = n,
-        .c_off = 0,
-        .alpha = s.alpha,
-        .beta = s.beta,
-    });
-}
-
-/// C[n] = alpha * A[k] . B[k, n] + beta * C[n] for an f32 B (see `gemv_f32_kmajor`).
-fn recordGemvF32(ctx: Ctx, frame: *Frame, op: Bound) ExecuteProgramError!void {
-    const params: GemvParams = .{ .k = op.k, .n = op.n, .alpha = op.alpha, .beta = op.beta };
-    const built = try ctx.pipes.get(gemv_kernel, "gemv_f32_kmajor");
-    const groups = @max(1, context.ceilDiv(op.n / 4, GEMV_F32_QUADS));
-    try frame.recordCompute(built, &.{ op.a, op.b, op.c }, &.{ op.a_len, op.b_len, op.c_len }, std.mem.asBytes(&params), .{ groups, 1, 1 });
-}
-
-/// Record the one dispatch computing `g` with config `gen`: the real run's, and a
-/// tuning trial's.
-fn recordGemm(ctx: Ctx, frame: *Frame, s: StepMatMul, gen: Generated, built: pipelines.Built, g: Gemm) ExecuteProgramError!void {
-    const hs = ctx.store;
-    const da = hs.acquireConst(s.a) catch return error.ExecutionFailed;
-    defer hs.releaseConst(da.token);
-    const db = hs.acquireConst(s.b) catch return error.ExecutionFailed;
-    defer hs.releaseConst(db.token);
-    const dc = hs.acquireMut(s.c) catch return error.ExecutionFailed;
-    defer hs.releaseMut(dc.token);
-    inline for (.{ da.len, db.len, dc.len }) |len| if (!context.storageBindingFits(ctx, len)) return error.Unsupported;
-
-    const params: MatMulParams = .{
-        .m = try castU32(g.m),
-        .n = try castU32(g.n),
-        .k = try castU32(g.k),
-        .a_batch = try castU32(g.a_batch),
-        .a_row = try castU32(g.a_row),
-        .b_row = try castU32(g.n),
-        .c_row = try castU32(g.n),
-        .b_batch = try castU32(g.b_batch),
-        .alpha = s.alpha,
-        .beta = s.beta,
-        .a_period = try castU32(g.a_period),
-        .b_period = try castU32(g.b_period),
-    };
-    const gx = context.ceilDiv(params.n, gen.cfg.bn);
-    const gy = context.ceilDiv(params.m, gen.cfg.bm);
-    const gz = try castU32(g.batch);
-    if (gx > context.MAX_GROUPS_PER_DIM or gy > context.MAX_GROUPS_PER_DIM or gz > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
-    const bufs = [_]c.WGPUBuffer{
-        ctx.devmem.bufferFor(da.handle).?,
-        ctx.devmem.bufferFor(db.handle).?,
-        ctx.devmem.bufferFor(dc.handle).?,
-    };
-    const sizes = [_]u64{ da.len, db.len, dc.len };
-    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ gx, gy, gz });
-}
-
-/// One `execBound` product: its bound buffers and dims. C's rows are `c_row`
-/// apart and its columns start `c_off` in. With `b_rows`, B is `n` rows of `k`
-/// (a chunk's, when B is chunked); otherwise `[k, n]`.
-pub const Bound = struct {
-    a: c.WGPUBuffer,
-    a_len: u64,
-    b: c.WGPUBuffer,
-    b_len: u64,
-    c: c.WGPUBuffer,
-    c_len: u64,
-    m: u32,
-    n: u32,
-    k: u32,
-    c_row: u32,
-    c_off: u32,
-    alpha: f32 = 1.0,
-    beta: f32 = 0.0,
-    b_rows: bool = false,
-
-    fn bRow(op: Bound) u32 {
-        return if (op.b_rows) op.k else op.n;
-    }
-};
-
-/// The fastest of `generated` for `op`'s shape, timed on the device the first
-/// time the shape is seen.
-fn chooseBoundConfig(ctx: Ctx, frame: *Frame, op: Bound, generated: []const Generated) ExecuteProgramError!usize {
-    const g: Gemm = .{ .m = op.m, .n = op.n, .k = op.k, .batch = 1, .a_batch = 0, .b_batch = 0, .a_row = op.k };
-    const Cand = struct {
-        ctx: Ctx,
-        op: Bound,
-        g: Gemm,
-        generated: []const Generated,
-
-        pub fn eligible(t: @This(), idx: usize) bool {
-            const cfg = t.generated[idx].cfg;
-            const a_bytes: isize = @intCast(@as(u64, t.op.k) * @sizeOf(f32));
-            const b_bytes: isize = @intCast(@as(u64, t.op.bRow()) * @sizeOf(f32));
-            return fits(cfg, t.g) and eligibleConfig(cfg, t.ctx.gpu.limits, a_bytes, b_bytes);
-        }
-        pub fn record(t: @This(), idx: usize, f: *Frame) ExecuteProgramError!void {
-            const gen = t.generated[idx];
-            return recordBound(f, gen, try t.ctx.pipes.get(gen.desc, gen.entry), t.op);
-        }
-    };
-    const cand: Cand = .{ .ctx = ctx, .op = op, .g = g, .generated = generated };
-    // A trial re-runs the product on the real C (see `chooseConfig`), so an
-    // accumulating one takes the first eligible config untimed.
-    if (op.beta != 0.0) {
-        for (0..generated.len) |i| if (cand.eligible(i)) return i;
-        return error.Unsupported;
-    }
-    const family: autotune.Family = if (op.b_rows) .gemm_rows else .gemm;
-    return (try ctx.tune.pick(ctx, frame, .of(family, .{ autotune.sizeClass(g.m), g.n, g.k }), generated.len, cand)) orelse error.Unsupported;
-}
-
-fn recordBound(frame: *Frame, gen: Generated, built: pipelines.Built, op: Bound) ExecuteProgramError!void {
-    const params: MatMulParams = .{ .m = op.m, .n = op.n, .k = op.k, .a_row = op.k, .b_row = op.bRow(), .c_row = op.c_row, .alpha = op.alpha, .beta = op.beta, .c_off = op.c_off };
-    const gx = context.ceilDiv(op.n, gen.cfg.bn);
-    const gy = context.ceilDiv(op.m, gen.cfg.bm);
-    if (gx > context.MAX_GROUPS_PER_DIM or gy > context.MAX_GROUPS_PER_DIM) return error.Unsupported;
-    const bufs = [_]c.WGPUBuffer{ op.a, op.b, op.c };
-    const sizes = [_]u64{ op.a_len, op.b_len, op.c_len };
-    try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{ gx, gy, 1 });
-}

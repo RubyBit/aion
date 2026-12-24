@@ -5,7 +5,7 @@
 //! values. It mirrors the packed-quant convention consumed by
 //! `storage.Tensor.writeFromPackedQuant` (see its doc comment): along
 //! `quant_axis`, every `block_elems` consecutive elements form one `block_bytes`
-//! block, and `packed_bytes` is row-major over the resulting block-space shape.
+//! block (the last one filled up with zeros when the axis ends inside it), and `packed_bytes` is row-major over the resulting block-space shape.
 //!
 //! One entry point, `quantizeBlocks`, packs any range of blocks, so a large tensor
 //! is quantized a chunk at a time (see `Context.quantize`). Only q8_0 is implemented
@@ -18,8 +18,7 @@ const max_rank = @import("../runtime/tensor_store.zig").max_rank;
 pub const QuantizeError = error{
     /// The dtype is not a block-quantized dtype (or not yet supported here).
     Unsupported,
-    /// `shape[quant_axis]` is not a multiple of the dtype's `block_elems`, the
-    /// axis is out of range, or `values` does not cover the blocks asked for.
+    /// The axis is out of range, or `values` does not cover the blocks asked for.
     InvalidArgument,
     OutOfMemory,
 };
@@ -43,11 +42,10 @@ pub fn quantizeBlocks(
     const rank = shape.len;
     if (rank == 0 or rank > max_rank or quant_axis >= rank) return QuantizeError.InvalidArgument;
     const block_elems = di.block_elems; // 32 for q8_0
-    if (shape[quant_axis] % block_elems != 0) return QuantizeError.InvalidArgument;
     if (out.len % di.block_bytes != 0) return QuantizeError.InvalidArgument;
 
     // Row-major element strides, and the block-space shape: `shape` with the quant
-    // axis divided by `block_elems`.
+    // axis counted in blocks.
     var strides: [max_rank]usize = undefined;
     var block_shape: [max_rank]usize = undefined;
     var s: usize = 1;
@@ -56,34 +54,37 @@ pub fn quantizeBlocks(
         d -= 1;
         strides[d] = s;
         s = std.math.mul(usize, s, shape[d]) catch return QuantizeError.InvalidArgument;
-        block_shape[d] = if (d == quant_axis) shape[d] / block_elems else shape[d];
+        block_shape[d] = if (d == quant_axis) di.blocks(shape[d]) else shape[d];
     }
     const axis_stride = strides[quant_axis];
 
     for (0..out.len / di.block_bytes) |i| {
-        // Block-space coords of this block; its first element, relative to `values`.
+        // Block-space coords of this block; its first element, relative to `values`;
+        // and how many of the axis's elements it holds.
         var rest: usize = first_block + i;
         var base: usize = 0;
+        var held: usize = block_elems;
         d = rank;
         while (d > 0) {
             d -= 1;
             const c = rest % block_shape[d];
             rest /= block_shape[d];
+            if (d == quant_axis) held = @min(block_elems, shape[d] - c * block_elems);
             base += (if (d == quant_axis) c * block_elems else c) * strides[d];
         }
         if (rest != 0 or base < first_elem) return QuantizeError.InvalidArgument;
         const local = base - first_elem;
-        if (local + (block_elems - 1) * axis_stride >= values.len) return QuantizeError.InvalidArgument;
-        packQ8Block(values, local, axis_stride, out[i * di.block_bytes ..][0..34]);
+        if (local + (held - 1) * axis_stride >= values.len) return QuantizeError.InvalidArgument;
+        packQ8Block(values, local, axis_stride, held, out[i * di.block_bytes ..][0..34]);
     }
 }
 
-/// Pack one q8_0 block: 32 f32 values at `values[base + t*stride]` for t in 0..32
-/// into `dst` (2B little-endian f16 scale + 32 i8).
-fn packQ8Block(values: []const f32, base: usize, stride: usize, dst: *[34]u8) void {
+/// Pack one q8_0 block: `held` f32 values at `values[base + t*stride]`, and zeros up
+/// to 32, into `dst` (2B little-endian f16 scale + 32 i8).
+fn packQ8Block(values: []const f32, base: usize, stride: usize, held: usize, dst: *[34]u8) void {
     var absmax: f32 = 0;
     var t: usize = 0;
-    while (t < 32) : (t += 1) absmax = @max(absmax, @abs(values[base + t * stride]));
+    while (t < held) : (t += 1) absmax = @max(absmax, @abs(values[base + t * stride]));
 
     const scale: f32 = if (absmax == 0) 1 else absmax / 127.0;
     const sf16: f16 = @floatCast(scale);
@@ -94,8 +95,9 @@ fn packQ8Block(values: []const f32, base: usize, stride: usize, dst: *[34]u8) vo
     const eff: f32 = @floatCast(sf16);
     const inv: f32 = if (absmax == 0 or eff == 0) 0 else 1.0 / eff;
 
+    @memset(dst[2 + held ..], 0);
     t = 0;
-    while (t < 32) : (t += 1) {
+    while (t < held) : (t += 1) {
         var q: i32 = @intFromFloat(@round(values[base + t * stride] * inv));
         q = @max(@as(i32, -128), @min(@as(i32, 127), q));
         dst[2 + t] = @bitCast(@as(i8, @intCast(q)));

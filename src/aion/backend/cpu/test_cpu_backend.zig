@@ -789,12 +789,7 @@ test "cpu backend: unary ops match reference (f32)" {
                     break :blk 0.5 * xf * (1.0 + std.math.tanh(inner));
                 },
                 .sqrt => std.math.sqrt(xf),
-                // Not in the iterated cases above; arms kept for exhaustiveness.
-                .log => @log(xf),
-                .exp => @exp(xf),
-                .abs => @abs(xf),
-                .sin => @sin(xf),
-                .cos => @cos(xf),
+                else => unreachable, // not among the cases above
             };
             const ref: f32 = @as(f32, @floatCast(ref64));
 
@@ -810,8 +805,7 @@ test "cpu backend: unary ops match reference (f32)" {
                 .tanh => 3e-2,
                 .silu => 5e-2,
                 .gelu => 6e-2,
-                // log and the math functions are not in the iterated cases above.
-                .sqrt, .log, .exp, .abs, .sin, .cos => 1e-6,
+                else => 1e-6,
             };
 
             // If this fails, include op name for quick debugging.
@@ -2036,7 +2030,7 @@ test "cpu backend: packed-state loop (slice/cast/i32-add/scatter/concat) — in-
     const last_f = try g.addViewSliceND(state, &[_]usize{1}, &[_]usize{1}); // [1] f32 (unchanged)
     const buf = try g.addViewSliceND(state, &[_]usize{2}, &[_]usize{M}); // [M] f32
     const count_i = try g.addCast(count_f, .i32); // [1] i32
-    const buf2 = try g.addScatterRow(buf, count_i, count_f); // buf[count] = count
+    const buf2 = try g.addScatter(buf, count_i, count_f, 0, 0); // buf[count] = count
     const next_i = try g.addElemwiseBinary(.add, count_i, one); // count+1 (i32)
     const next_f = try g.addCast(next_i, .f32); // [1] f32
     const new_state = try g.addConcat(&[_]graph_mod.ValueId{ next_f, last_f, buf2 }, 0); // [L]
@@ -2060,7 +2054,7 @@ test "cpu backend: packed-state loop (slice/cast/i32-add/scatter/concat) — in-
     }
 }
 
-test "cpu backend: scatter row writes value at dynamic index" {
+test "cpu backend: scatter writes value at dynamic index" {
     const allocator: std.mem.Allocator = std.testing.allocator;
     const N: usize = 4;
     var mgr = manager_mod.StorageManager.init(allocator);
@@ -2084,7 +2078,7 @@ test "cpu backend: scatter row writes value at dynamic index" {
     try g.bindExternal(idx, idx_tid);
     const src = try g.addInput(.i32, &[_]usize{1});
     try g.bindExternal(src, src_tid);
-    const out = try g.addScatterRow(buf, idx, src);
+    const out = try g.addScatter(buf, idx, src, 0, 0);
     try g.setOutputs(&[_]graph_mod.ValueId{out});
 
     var prog = try program.compileGraph(allocator, &g, &mgr, .cpu());

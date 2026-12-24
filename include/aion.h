@@ -302,6 +302,8 @@ AION_API AionStatus aion_tensor_to_dlpack(const AionTensor* t, DLManagedTensorVe
 // - cache_growable != 0: start those caches at cache_initial_capacity_tokens
 //   (0 = default 8) and grow on demand (factor cache_growth_numerator /
 //   cache_growth_denominator, 0/0 = default 3/2) up to cache_capacity_tokens.
+// - plan_cache_budget_bytes: the most memory kept by programs compiled for input
+//   shapes seen before, least recently used dropped first (0 = default 64 MiB).
 typedef struct AionLoadModelOptions {
     uint32_t device_kind;
     uint32_t device_index;
@@ -415,7 +417,15 @@ typedef enum AionUnaryOp {
     AION_UNARY_ABS = 8,
     AION_UNARY_SIN = 9,
     AION_UNARY_COS = 10,
+    AION_UNARY_ROUND = 11,  // halves to even
+    AION_UNARY_FLOOR = 12,
 } AionUnaryOp;
+
+typedef enum AionPoolKind {
+    AION_POOL_MAX = 0,
+    AION_POOL_AVG = 1,           // padding counts as zeros
+    AION_POOL_AVG_UNPADDED = 2,  // padding does not count
+} AionPoolKind;
 
 typedef enum AionBinaryOp {
     AION_BINARY_ADD = 0,
@@ -481,11 +491,11 @@ typedef enum AionOp {
     AION_OP_STFT = 21,
     AION_OP_CAST = 22,
     AION_OP_ARGMAX = 23,
-    AION_OP_SCATTER_ROW = 24,
+    AION_OP_SCATTER = 24,  // data, indices, updates; attributes in `gather`
     AION_OP_GATHER = 25,
     AION_OP_DIM = 26,
     AION_OP_IOTA = 27,
-    AION_OP_MAXPOOL2D = 28,
+    AION_OP_POOL2D = 28,
     AION_OP_WHERE = 29,
 } AionOp;
 
@@ -501,7 +511,7 @@ typedef struct AionAttentionWindow {
 // Per-op attributes. Only the member matching AionOpSpec.op is read;
 // AION_OP_DIM and AION_OP_IOTA, which have none of their own, read `argmax`.
 typedef union AionOpAttr {
-    struct { size_t kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w, pad_top, pad_bottom, pad_left, pad_right; uint32_t ceil_mode; } maxpool2d;
+    struct { AionPoolKind kind; size_t kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w, pad_top, pad_bottom, pad_left, pad_right; uint32_t ceil_mode; } pool2d;
     struct { float alpha; } matmul;  // alpha * (a @ b)
     struct { AionBinaryOp op; } elemwise;
     struct { AionUnaryOp op; } unary;
@@ -582,7 +592,8 @@ AION_API AionStatus aion_builder_name(AionBuilder* b, AionValueId value, const c
 //     time, converted to f32, never whole -- when the first such op is added (or at
 //     compile/export, along the matmul-B axis, if none is), and released right
 //     after, or when the builder is destroyed if nothing read it. A later reader
-//     that disagrees on the axis fails where it is added.
+//     that disagrees on the axis fails where it is added. The axis may have any
+//     length: one that ends inside a block is stored with that block zero-filled.
 AION_API AionStatus aion_builder_param(AionBuilder* b, DLManagedTensorVersioned* view, const AionDType* dtype, const char* name, AionValueId* out_value);
 
 

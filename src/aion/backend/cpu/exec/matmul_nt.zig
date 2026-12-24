@@ -78,9 +78,9 @@ fn panelRows(l2_bytes: usize, room_bytes: usize, row_bytes: usize) usize {
 /// C[m, n] = alpha * sum_k A[m, k] * B[n, k]  +  beta * C[m, n]
 ///
 /// Layout:
-/// - A: f32, trailing axis K. Leading axes collapse to a flat M = prod(A.shape[:-1]).
-/// - B: q8_0 `[N, K]` (quant_axis == 1, one row = K/32 contiguous q8_0 blocks) or f32 `[N, K]`.
-/// - C: f32, trailing axis N.
+/// - A: f32 (f16 with an f16 B), trailing axis K. Leading axes collapse to a flat M = prod(A.shape[:-1]).
+/// - B: q8_0 `[N, K]` (quant_axis == 1, one row = K/32 contiguous q8_0 blocks) or f32 or f16 `[N, K]`.
+/// - C: A's dtype, trailing axis N.
 ///
 /// B's rows are C's columns, so work splits into runs of them: a run needs no more
 /// of B than a slice, and C keeps its full width as its row stride.
@@ -97,14 +97,13 @@ pub fn execMatMulNT(
 
     if (b_meta.rank != 2) return BackendError.InvalidArgument;
     if (a_meta.rank != c_meta.rank) return BackendError.InvalidArgument;
-    if (c_meta.dtype != .f32 or a_meta.dtype != .f32) return BackendError.InvalidArgument;
-    if (b_meta.dtype != .q8_0 and b_meta.dtype != .f32) return BackendError.InvalidArgument;
+    const float: DType = if (b_meta.dtype == .f16) .f16 else .f32;
+    if (c_meta.dtype != float or a_meta.dtype != float) return BackendError.InvalidArgument;
 
-    const k: usize = b_meta.shape[1];
+    const k: usize = b_meta.dtype.info().wholeBlocks(b_meta.shape[1]);
     const n: usize = b_meta.shape[0];
     if (a_meta.shape[a_meta.rank - 1] != k) return BackendError.InvalidArgument;
     if (c_meta.shape[c_meta.rank - 1] != n) return BackendError.InvalidArgument;
-    if (b_meta.dtype == .q8_0 and (k % Q8_0_BLOCK_ELEMS) != 0) return BackendError.InvalidArgument;
 
     var m_total: usize = 1;
     for (0..c_meta.rank - 1) |d| {
@@ -118,11 +117,12 @@ pub fn execMatMulNT(
     defer store.releaseConst(b_view.token);
     const c_view = try store.acquireMut(s.c);
     defer store.releaseMut(c_view.token);
-    if (a_view.bytes.len < m_total * k * @sizeOf(f32) or c_view.bytes.len < m_total * n * @sizeOf(f32)) return BackendError.InvalidArgument;
+    const eb: usize = float.info().block_bytes;
+    if (a_view.bytes.len < m_total * k * eb or c_view.bytes.len < m_total * n * eb) return BackendError.InvalidArgument;
 
     const b_row_bytes: usize = switch (b_meta.dtype) {
         .q8_0 => (k / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES,
-        .f32 => k * @sizeOf(f32),
+        .f32, .f16 => k * eb,
         else => return BackendError.Unsupported,
     };
     // Runs per thread, for claiming to even out cores of unequal speed. At decode a
@@ -143,12 +143,12 @@ pub fn execMatMulNT(
         .beta = s.beta,
         .b = b_view.bytes,
         .c = c_view.bytes,
-        .matmul_nt_f32 = ctx.matmul_nt.matmul_f32,
+        .float_bytes = eb,
     };
 
-    if (b_meta.dtype == .f32) {
+    if (b_meta.dtype != .q8_0) {
         runner.rows = m_total;
-        runner.a = .{ .f32 = a_view.bytes };
+        runner.a = .{ .float = .{ .rows = a_view.bytes, .kernel = if (float == .f16) ctx.matmul_nt.matmul_f16 else ctx.matmul_nt.matmul_f32 } };
         return runner.run(pool, thread_count);
     }
 
@@ -189,13 +189,14 @@ const Runner = struct {
     /// Rows a kernel call takes at once (see `blockRows`).
     block_rows: usize = std.math.maxInt(usize),
     a: union(enum) {
-        /// f32 rows of A, starting at `row0`.
-        f32: []const u8,
+        /// Float rows of A, starting at `row0`.
+        float: struct { rows: []const u8, kernel: matmul_nt_registry.MatMulNtFn },
         /// The same rows prepared for the q8 kernel (`matmul_nt_q.prepareActivation`),
         /// for the kernel of B's block order.
         q8_0: struct { rows: []const u8, row_bytes: usize, kernel: matmul_nt_registry.MatMulNtQ8_0Fn },
     } = undefined,
-    matmul_nt_f32: matmul_nt_registry.MatMulNtF32Fn,
+    /// Bytes per element of A and C.
+    float_bytes: usize,
 
     /// Column runs `[start, end)`. A run starts on a group boundary: a grouped B
     /// shares a block's bytes across its rows, so a split inside a group would
@@ -209,7 +210,7 @@ const Runner = struct {
             if (col_lo >= self.n) continue;
             const cols: usize = @min(per_chunk, self.n - col_lo);
             const b_run = self.b[col_lo * self.b_row_bytes ..];
-            const c_off: usize = (self.row0 * self.n + col_lo) * @sizeOf(f32);
+            const c_off: usize = (self.row0 * self.n + col_lo) * self.float_bytes;
 
             // Rows go in blocks that fit L1: a kernel sweeps every column for each
             // row it holds, so a block re-reads this run of B from L2 once, where
@@ -224,10 +225,10 @@ const Runner = struct {
                     .alpha = self.alpha,
                     .beta = self.beta,
                 };
-                const c_block = self.c[c_off + r0 * self.n * @sizeOf(f32) ..];
+                const c_block = self.c[c_off + r0 * self.n * self.float_bytes ..];
                 switch (self.a) {
                     .q8_0 => |q| try q.kernel(params, c_block, q.rows[r0 * q.row_bytes ..], b_run),
-                    .f32 => |a_rows| try self.matmul_nt_f32(params, c_block, a_rows[r0 * self.k * @sizeOf(f32) ..], b_run),
+                    .float => |f| try f.kernel(params, c_block, f.rows[r0 * self.k * self.float_bytes ..], b_run),
                 }
             }
         }

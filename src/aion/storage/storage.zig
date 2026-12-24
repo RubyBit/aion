@@ -112,11 +112,11 @@ pub const SharedBytes = struct {
     }
 
     /// Give back the pages wholly inside `bytes` of a file mapping, which a holder is
-    /// letting go of: they leave the process's working set. They are clean file pages,
-    /// so this costs nothing and loses nothing; anything that reads them again (another
-    /// holder of the same range, an export) faults them back in from the file. Without
-    /// it a mapping keeps every page ever touched resident until the OS runs short of
-    /// memory, so a weight re-laid into a copy would stay counted twice. A no-op for
+    /// letting go of, so a weight re-laid into a copy is not resident twice. They are
+    /// clean file pages, so this loses nothing; anything that reads them again (another
+    /// holder of the same range, an export) faults them back in from the file. macOS
+    /// takes it as a hint: the pages stay resident until it runs short of memory (what
+    /// drops them there, `msync` invalidation, also empties the file cache). A no-op for
     /// other sources: a heap buffer is freed with its last holder, and memory someone
     /// else owns is theirs to manage.
     fn discard(self: *const SharedBytes, bytes: []const u8) void {
@@ -163,12 +163,13 @@ pub const Chunk = struct { offset: usize, len: usize, rows: usize };
 /// A tensor: one row-major buffer.
 ///
 /// Quantized layout: a quantized tensor has one *block axis* (`quant_axis`); along
-/// it every `block_elems` consecutive elements form one `block_bytes` block, and
-/// the bytes are row-major over the block-space shape (the shape with
-/// `shape[quant_axis]` divided by `block_elems`) — exactly the `.aion` file layout.
+/// it every `block_elems` consecutive elements form one `block_bytes` block, the last
+/// one filled up with zeros when the axis ends inside it, and the bytes are row-major
+/// over the block-space shape (the shape with `shape[quant_axis]` counted in blocks) —
+/// exactly the `.aion` file layout.
 ///   - `quant_axis = rank-2` for matmul-B weights `[..., K, N]` → blocks along K.
 ///   - `quant_axis = last` for embedding tables `[V, D]` → one row of the table is a
-///     contiguous run of `D / block_elems` blocks.
+///     contiguous run of blocks.
 ///
 /// On a device the bytes may be split along dim 0 into chunks of `chunk_rows` rows,
 /// each its own device buffer (`storage/layout.zig` says when). Every chunk is a
@@ -247,10 +248,7 @@ pub const Tensor = struct {
         if (shape_in.len == 0 or shape_in.len > INLINE_RANK) return StorageError.InvalidArgument;
         for (shape_in) |d| if (d == 0) return StorageError.InvalidArgument;
         const di = dtype.info();
-        if (di.is_quantized) {
-            if (opts.quant_axis >= shape_in.len) return StorageError.InvalidArgument;
-            if (shape_in[opts.quant_axis] % di.block_elems != 0) return StorageError.InvalidArgument;
-        }
+        if (di.is_quantized and opts.quant_axis >= shape_in.len) return StorageError.InvalidArgument;
         const chunk_rows = opts.chunk_rows orelse shape_in[0];
         if (chunk_rows == 0 or chunk_rows > shape_in[0]) return StorageError.InvalidArgument;
         // A chunk boundary must fall on a whole block when dim 0 is the block axis.
@@ -408,7 +406,16 @@ pub const Tensor = struct {
 
     /// Bytes of the packed layout (row-major; block space for quant).
     pub fn byteLen(self: *const Self) StorageError!usize {
-        return utils.requiredBytesForElems(self.dtype, self.elemCount()) catch StorageError.InvalidArgument;
+        return utils.packedBytes(self.dtype, self.shape, self.quant_axis) catch StorageError.InvalidArgument;
+    }
+
+    /// Bytes of the packed layout's first `rows` rows of dim 0. A chunk holds whole
+    /// blocks (checked at init), so this is also where row `rows` starts.
+    fn rowsByteLen(self: *const Self, rows: usize) StorageError!usize {
+        var shape: [INLINE_RANK]usize = undefined;
+        @memcpy(shape[0..self.shape.len], self.shape);
+        shape[0] = rows;
+        return utils.packedBytes(self.dtype, shape[0..self.shape.len], self.quant_axis) catch StorageError.InvalidArgument;
     }
 
     pub fn chunkCount(self: *const Self) usize {
@@ -417,12 +424,11 @@ pub const Tensor = struct {
 
     /// Where chunk `i` sits in the packed layout.
     pub fn chunk(self: *const Self, i: usize) Chunk {
-        const row_elems = self.elemCount() / self.shape[0];
         const first = i * self.chunk_rows;
         const rows = @min(self.chunk_rows, self.shape[0] - first);
-        // Chunks hold whole blocks (checked at init), so these divide evenly.
-        const offset = utils.requiredBytesForElems(self.dtype, first * row_elems) catch unreachable;
-        const len = utils.requiredBytesForElems(self.dtype, rows * row_elems) catch unreachable;
+        // Never more than `byteLen`, which `init` checked.
+        const offset = self.rowsByteLen(first) catch unreachable;
+        const len = self.rowsByteLen(rows) catch unreachable;
         return .{ .offset = offset, .len = len, .rows = rows };
     }
 
@@ -522,14 +528,6 @@ pub const Tensor = struct {
     pub fn readToPackedQuant(self: *const Self, out: []u8) StorageError!void {
         if (!self.dtype.info().is_quantized) return StorageError.InvalidArgument;
         return self.readBytes(0, out, true);
-    }
-
-    /// Read packed quant blocks `[first_block, first_block + out.len / block_bytes)`;
-    /// the ranged counterpart of `readToPackedQuant`.
-    pub fn readQuantBlocks(self: *const Self, first_block: usize, out: []u8) StorageError!void {
-        const di = self.dtype.info();
-        if (!di.is_quantized or out.len % di.block_bytes != 0) return StorageError.InvalidArgument;
-        return self.readBytes(first_block * di.block_bytes, out, false);
     }
 
     /// Copy `src` into the packed layout at byte `at`. `whole` takes exactly the

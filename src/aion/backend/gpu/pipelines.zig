@@ -35,6 +35,19 @@ pub const KernelDesc = struct {
     wgsl: []const u8,
 };
 
+/// One kernel source for f32 and f16 operands: it calls their type in memory `Elem`.
+pub const FloatKernel = struct {
+    f32: KernelDesc,
+    f16: KernelDesc,
+
+    pub fn init(comptime name: []const u8, comptime wgsl: []const u8) FloatKernel {
+        return .{
+            .f32 = .{ .name = name ++ "_f32", .wgsl = "alias Elem = f32;\n" ++ wgsl },
+            .f16 = .{ .name = name ++ "_f16", .wgsl = "enable f16;\nalias Elem = f16;\n" ++ wgsl },
+        };
+    }
+};
+
 /// A built pipeline plus its (cached) bind-group layout.
 pub const Built = struct {
     pipeline: c.WGPUComputePipeline,

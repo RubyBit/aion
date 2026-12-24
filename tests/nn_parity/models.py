@@ -73,7 +73,7 @@ def lstm(b: aion.Builder) -> None:
     x = b.input((1, 4)).rename("x")
     h = b.input((1, 8)).rename("h")
     c = b.input((1, 8)).rename("c")
-    cell = nn.LSTMCell(w(31, 4, 32), w(32, 8, 32), w(33, 32), w(34, 32), name="lstm")
+    cell = nn.LSTMCell(w(31, 4, 32), w(32, 8, 32), w(33, 32), w(34, 32), dtype=aion.q8_0, name="lstm")
     h_out, c_out = cell(x, h, c)
     b.mark_output(h_out, "h_out")
     b.mark_output(c_out, "c_out")

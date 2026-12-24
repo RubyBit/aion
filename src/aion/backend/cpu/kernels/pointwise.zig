@@ -3,9 +3,9 @@
 //! along one row of the output.
 //!
 //! f16 operands are widened to f32 for the math and rounded once on store, so an
-//! f16 op rounds exactly where the GPU's does. A float stored as i32 rounds half
-//! away from zero and clamps to i32's range, as the GPU's conversion does. The activations use the fast
-//! approximations in `fast_math.zig`, which the GPU kernels replicate bit for bit.
+//! f16 op rounds exactly where the GPU's does. A float stored as i32 loses
+//! its fraction and clamps to i32's range, as the GPU's conversion does. The
+//! activations use the fast approximations in `fast_math.zig`, which the GPU kernels replicate bit for bit.
 
 const std = @import("std");
 const types = @import("../../types.zig");
@@ -42,6 +42,15 @@ pub fn unary(comptime op: UnaryOp, x: F) F {
         .abs => @abs(x),
         .sin => @sin(x),
         .cos => @cos(x),
+        .round => blk: {
+            // `@round` takes halves away from zero. Adding 2^23 leaves a float no
+            // fraction bits, so the addition itself rounds, halves to even; past it
+            // every float is whole already.
+            const whole: F = @splat(8388608.0);
+            const r = (@abs(x) + whole) - whole;
+            break :blk @select(f32, @abs(x) < whole, @select(f32, x < @as(F, @splat(0)), -r, r), x);
+        },
+        .floor => @floor(x),
     };
 }
 
@@ -207,8 +216,8 @@ inline fn narrow(comptime O: type, y: anytype) @Vector(lanes, O) {
     const from_int = @typeInfo(@TypeOf(y)).vector.child == i32;
     if (O == i32) {
         if (from_int) return y;
-        // Half away from zero; the bounds are the f32s nearest i32's range inside it.
-        const r = std.math.clamp(@round(y), @as(F, @splat(-2147483648.0)), @as(F, @splat(2147483520.0)));
+        // The bounds are the f32s nearest i32's range inside it.
+        const r = std.math.clamp(y, @as(F, @splat(-2147483648.0)), @as(F, @splat(2147483520.0)));
         return @intFromFloat(r);
     }
     if (from_int) return @floatFromInt(y);
@@ -237,12 +246,20 @@ test "pointwise: a row repeats a stepped-out operand and handles a partial tail"
     try std.testing.expectEqualSlices(f32, &.{ 11, 12, 13, 14, 15, 16, 17 }, &out);
 }
 
-test "pointwise: a cast to i32 rounds half away from zero and clamps" {
+test "pointwise: a cast to i32 truncates and clamps" {
     const x = [_]f32{ 2.5, -2.5, 1.49, -0.5, 3e9, -3e9, 7.0 };
     var out: [x.len]i32 = undefined;
     const ops: [3]Operand(f32) = .{ .{ .ptr = &x, .step = 1 }, undefined, undefined };
     row(.cast, f32, i32, &out, ops, undefined, out.len);
-    try std.testing.expectEqualSlices(i32, &.{ 3, -3, 1, -1, 2147483520, -2147483648, 7 }, &out);
+    try std.testing.expectEqualSlices(i32, &.{ 2, -2, 1, 0, 2147483520, -2147483648, 7 }, &out);
+}
+
+test "pointwise: round takes halves to even" {
+    const x = [_]f32{ 0.5, 1.5, 2.5, -0.5, -1.5, 2.51, 8388609.0, -3e9, 0.49999997 };
+    var out: [x.len]f32 = undefined;
+    const ops: [3]Operand(f32) = .{ .{ .ptr = &x, .step = 1 }, undefined, undefined };
+    row(.{ .unary = .round }, f32, f32, &out, ops, undefined, out.len);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 2, 2, 0, -2, 3, 8388609.0, -3e9, 0 }, &out);
 }
 
 test "pointwise: where picks by an i32 condition" {

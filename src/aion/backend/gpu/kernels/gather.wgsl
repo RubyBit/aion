@@ -6,13 +6,13 @@
 // gather).
 //
 // Every entry point shares one binding layout so they coexist in this module:
-// `table`, `idx` and `o` are bound as raw words and moved by bitcast, which is
-// what lets the copying gathers serve f32/f16/i32 alike — only the q8_0 gather
+// `table` and `ow` are raw words, copied as they are, which is what lets the
+// copying gathers serve f32/f16/i32 alike — only the q8_0 gather
 // interprets bits, because it dequantizes. Out-of-range indices clamp into
 // [0, v) — the device cannot report errors; the CPU backend still validates the
 // same graphs at execute time.
 //
-// A table (or scatter buffer) too large for one storage binding is split along
+// A table too large for one storage binding is split along
 // dim 0 into chunks of whole rows, and each binding holds ONE of them, so the
 // caller dispatches per chunk: `p.p0`/`p.p1` = the bound chunk's
 // `[row_begin, row_end)`; a work item whose row falls outside it skips. A table in
@@ -31,6 +31,7 @@ fn gather_wrap(i: i32, len: u32) -> i32 {
 @group(0) @binding(0) var<storage, read>       table: array<u32>;
 @group(0) @binding(1) var<storage, read>       idx: array<i32>;
 @group(0) @binding(2) var<storage, read_write> o: array<f32>;
+@group(0) @binding(2) var<storage, read_write> ow: array<u32>;
 
 // f16 element-addressed aliases of bindings 0 and 2 (`idx` is i32 either way).
 //
@@ -51,7 +52,7 @@ struct Params {
     v: u32,
     wpr: u32,
     total: u32,
-    // gather_* / scatter_*: the bound chunk's row range [p0, p1).
+    // gather_*: the bound chunk's row range [p0, p1).
     // sequence_append_*: ring window and total words. Unused by an entry point
     // that does not name them.
     p0: u32,
@@ -78,7 +79,7 @@ fn gather_rows_words(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
         let col = i % p.d;
         let src_row = u32(clamp(gather_wrap(idx[r], p.v), 0, i32(p.v) - 1));
         if (src_row < p.p0 || src_row >= p.p1) { continue; } // row lives in another chunk
-        o[i] = bitcast<f32>(table[(src_row - p.p0) * p.d + col]);
+        ow[i] = table[(src_row - p.p0) * p.d + col];
     }
 }
 
@@ -165,24 +166,6 @@ fn gather_q8_lanes32x16_rows_f32(@builtin(global_invocation_id) gid: vec3<u32>, 
     }
 }
 
-// Device-side row scatter: buf[idx[0], :] = src[:]. The destination row resolves
-// ON DEVICE (the emit index of an in-graph decode loop) so no host read forces a
-// control-flow sync. Reuses this module's bindings: `table` = the packed src row
-// (u32 words), `idx` = the destination index, `o` = the destination buffer
-// (written via bitcast so any 4-byte scalar — f32 / i32 — moves dtype-agnostically).
-// Reuses Params fields: `p.d` = words per row, `p.v` = row count (clamp bound),
-// `p.total` = words per row, `p.p0`/`p.p1` = the bound buf chunk's row range.
-@compute @workgroup_size(64)
-fn scatter_row_u32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let stride = nwg.x * WG;
-    let row = u32(clamp(gather_wrap(idx[0], p.v), 0, i32(p.v) - 1));
-    if (row < p.p0 || row >= p.p1) { return; } // row lives in another chunk
-    let dst0 = (row - p.p0) * p.d;
-    for (var i = gid.x; i < p.total; i += stride) {
-        o[dst0 + i] = bitcast<f32>(table[i]);
-    }
-}
-
 // Device-side KV append for packed single-buffer caches. Bindings are reused as:
 // `table` = new_kv words, `idx` = per-batch append offsets, `o` = cache words.
 // Params are reinterpreted as {batch, cache_t, new_t, heads, row_words,
@@ -209,7 +192,7 @@ fn sequence_append_u32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
         // A position past the end is dropped.
         if (dst_t < cache_t) {
             let dst = (((b * cache_t + dst_t) * heads + h) * row_words) + word;
-            o[dst] = bitcast<f32>(table[i]);
+            ow[dst] = table[i];
         }
     }
 }
@@ -229,7 +212,7 @@ fn gather_batched_words(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(
         let g = rem / p.d;
         let w = rem % p.d;
         let src = u32(clamp(gather_wrap(idx[b * p.wpr + g], p.v), 0, i32(p.v) - 1));
-        o[i] = bitcast<f32>(table[(b * p.v + src) * p.d + w]);
+        ow[i] = table[(b * p.v + src) * p.d + w];
     }
 }
 
@@ -247,17 +230,6 @@ fn gather_rows_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
         let src_row = u32(clamp(gather_wrap(idx[r], p.v), 0, i32(p.v) - 1));
         if (src_row < p.p0 || src_row >= p.p1) { continue; } // row lives in another chunk
         oh[i] = table_h[(src_row - p.p0) * p.d + col];
-    }
-}
-
-@compute @workgroup_size(64)
-fn scatter_row_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    let stride = nwg.x * WG;
-    let row = u32(clamp(gather_wrap(idx[0], p.v), 0, i32(p.v) - 1));
-    if (row < p.p0 || row >= p.p1) { return; } // row lives in another chunk
-    let dst0 = (row - p.p0) * p.d;
-    for (var i = gid.x; i < p.total; i += stride) {
-        oh[dst0 + i] = table_h[i];
     }
 }
 
@@ -303,7 +275,8 @@ fn gather_batched_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 }
 
 // ---------------------------------------------------------------------------
-// General gather: out = data[:axis] ++ indices[batch_dims:] ++ data[axis+1:].
+// General gather: out = data[:axis] ++ indices[batch_dims:] ++ data[axis+1:], and
+// general scatter, which writes where that reads.
 //
 // Flattening `data` around `axis` turns the whole family into one index walk, so
 // this needs no per-shape specialization: `lead` walks data[:axis], `pick` walks
@@ -314,45 +287,63 @@ fn gather_batched_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 // outside [-len, len-1] cannot raise from a shader, so it clamps here while the
 // CPU errors -- the one place the two backends still differ (see execGatherND).
 // ---------------------------------------------------------------------------
-struct GndParams {
+struct NdParams {
     lead: u32,
     picked: u32,
     inner: u32,
     axis_len: u32,
     mid: u32,
     total: u32,
-    pad0: u32,
-    pad1: u32,
+    // scatter: the bound chunk's elements of `data`, [p0, p1).
+    p0: u32,
+    p1: u32,
 };
-@group(0) @binding(0) var<storage, read>       gnd_src: array<u32>;
-@group(0) @binding(1) var<storage, read>       gnd_idx: array<i32>;
-@group(0) @binding(2) var<storage, read_write> gnd_dst: array<u32>;
-@group(0) @binding(0) var<storage, read>       gnd_src_h: array<f16>;
-@group(0) @binding(2) var<storage, read_write> gnd_dst_h: array<f16>;
-@group(0) @binding(3) var<uniform>             gp: GndParams;
+@group(0) @binding(0) var<storage, read>       nd_src: array<u32>;
+@group(0) @binding(1) var<storage, read>       nd_idx: array<i32>;
+@group(0) @binding(2) var<storage, read_write> nd_dst: array<u32>;
+@group(0) @binding(0) var<storage, read>       nd_src_h: array<f16>;
+@group(0) @binding(2) var<storage, read_write> nd_dst_h: array<f16>;
+@group(0) @binding(3) var<uniform>             np: NdParams;
 
-fn gnd_source(i: u32) -> u32 {
-    let in_off = i % gp.inner;
-    let rest = i / gp.inner;
-    let pick = rest % gp.picked;
-    let lead = rest / gp.picked;
-    let b = lead / gp.mid;
-    var row = gnd_idx[b * gp.picked + pick];
-    if (row < 0) { row = row + i32(gp.axis_len); }
-    let safe = u32(clamp(row, 0, i32(gp.axis_len) - 1));
-    return (lead * gp.axis_len + safe) * gp.inner + in_off;
+/// Where in `data` picked element `i` is.
+fn nd_data_at(i: u32) -> u32 {
+    let in_off = i % np.inner;
+    let rest = i / np.inner;
+    let pick = rest % np.picked;
+    let lead = rest / np.picked;
+    let b = lead / np.mid;
+    var row = nd_idx[b * np.picked + pick];
+    if (row < 0) { row = row + i32(np.axis_len); }
+    let safe = u32(clamp(row, 0, i32(np.axis_len) - 1));
+    return (lead * np.axis_len + safe) * np.inner + in_off;
 }
 
 @compute @workgroup_size(64)
 fn gather_nd_words(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
-    for (var i = gid.x; i < gp.total; i += ng.x * 64u) {
-        gnd_dst[i] = gnd_src[gnd_source(i)];
+    for (var i = gid.x; i < np.total; i += ng.x * 64u) {
+        nd_dst[i] = nd_src[nd_data_at(i)];
     }
 }
 
 @compute @workgroup_size(64)
 fn gather_nd_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
-    for (var i = gid.x; i < gp.total; i += ng.x * 64u) {
-        gnd_dst_h[i] = gnd_src_h[gnd_source(i)];
+    for (var i = gid.x; i < np.total; i += ng.x * 64u) {
+        nd_dst_h[i] = nd_src_h[nd_data_at(i)];
+    }
+}
+
+@compute @workgroup_size(64)
+fn scatter_nd_words(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+    for (var i = gid.x; i < np.total; i += ng.x * 64u) {
+        let at = nd_data_at(i);
+        if (at >= np.p0 && at < np.p1) { nd_dst[at - np.p0] = nd_src[i]; }
+    }
+}
+
+@compute @workgroup_size(64)
+fn scatter_nd_f16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) ng: vec3<u32>) {
+    for (var i = gid.x; i < np.total; i += ng.x * 64u) {
+        let at = nd_data_at(i);
+        if (at >= np.p0 && at < np.p1) { nd_dst_h[at - np.p0] = nd_src_h[i]; }
     }
 }

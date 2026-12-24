@@ -114,7 +114,7 @@ fn conv(ctx: *api.Context, bld: *Builder, a: std.mem.Allocator) !Model {
         .pad_right = 1,
         .name = "conv2d",
     };
-    const pooled = try (nn.MaxPool2D{ .kernel_h = 2, .kernel_w = 2 }).forward(bld, try bld.unary(.relu, try c2.forward(bld, image)));
+    const pooled = try (nn.Pool2D{ .kernel_h = 2, .kernel_w = 2 }).forward(bld, try bld.unary(.relu, try c2.forward(bld, image)));
     return .{ .outputs = try a.dupe(Named, &.{ .{ .name = "y", .tensor = y }, .{ .name = "pooled", .tensor = pooled } }) };
 }
 
@@ -128,6 +128,7 @@ fn lstm(ctx: *api.Context, bld: *Builder, a: std.mem.Allocator) !Model {
         .bias_ih = try w(ctx, 33, &.{32}),
         .bias_hh = try w(ctx, 34, &.{32}),
         .name = "lstm",
+        .dtype = .q8_0,
     };
     const s = try cell.forward(bld, x, h, c);
     return .{ .outputs = try a.dupe(Named, &.{ .{ .name = "h_out", .tensor = s.h }, .{ .name = "c_out", .tensor = s.c } }) };

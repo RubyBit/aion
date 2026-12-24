@@ -1333,6 +1333,38 @@ test "gpu backend: matmul NT on matrix tiles matches CPU" {
     try expectGpuMatchesCpuNmseWith(buildNtLanesGemm, 40 * 64, ntQ8MaxNmse(96), tiles);
 }
 
+/// `a_shape` @ `b_shape` in f16, or `b_shape` transposed, read back as f32.
+fn buildMatmulF16(comptime a_shape: []const usize, comptime b_shape: []const usize, comptime nt: bool) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const a = try g.addCast(try makeInput(&g, mgr, a_shape, 96), .f16);
+            const b = try g.addCast(try makeInput(&g, mgr, b_shape, 97), .f16);
+            const y = try g.addMatMul(a, if (nt) try g.addViewPermute(b, &.{ 1, 0 }) else b, 0.5, 0.0);
+            return finishProg(alloc, &g, mgr, try g.addCast(y, .f32));
+        }
+    }.build;
+}
+
+// f16 operands are read as they are, or widened first for matrix tiles, which hold
+// one type only. Each output is rounded to f16 once, so the two agree to its last bit
+// or so. The shapes: matvecs, whole and edge tiles, a K no vec4 divides, one B per batch.
+test "gpu backend: f16 matmul matches CPU" {
+    inline for (.{ false, true }) |tiles| {
+        const opts: RunOpts = .{ .matrix_tiles = tiles };
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 1, 64 }, &.{ 64, 48 }, false), 48, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 1, 70 }, &.{ 70, 45 }, false), 45, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 45, 64 }, &.{ 64, 70 }, false), 45 * 70, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 37, 70 }, &.{ 70, 45 }, false), 37 * 45, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 3, 40, 32 }, &.{ 3, 32, 40 }, false), 3 * 40 * 40, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 1, 64 }, &.{ 48, 64 }, true), 48, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 8, 64 }, &.{ 48, 64 }, true), 8 * 48, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 45, 64 }, &.{ 70, 64 }, true), 45 * 70, 1e-6, opts);
+        try expectGpuMatchesCpuNmseWith(buildMatmulF16(&.{ 37, 70 }, &.{ 45, 70 }, true), 37 * 45, 1e-6, opts);
+    }
+}
+
 // B [200, 64] f32 is 50 KiB. Under a 16 KiB binding limit it is placed as 32-row
 // chunks (the last one 8 rows), each writing its columns of the one C.
 fn buildNtF32ChunkedGemv(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
@@ -2200,51 +2232,95 @@ test "gpu backend: argmax over a long vector matches CPU" {
     try expectGpuMatchesCpuI32(buildArgMaxVectorWide, 1);
 }
 
-fn buildScatterRow(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+fn buildScatter(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
     const buf = try makeInput(&g, mgr, &.{ 8, 16 }, 81);
     const idx = try makeInputI32(&g, mgr, &.{1}, &.{5});
     const src = try makeInput(&g, mgr, &.{16}, 82);
-    const out = try g.addScatterRow(buf, idx, src);
+    const out = try g.addScatter(buf, idx, src, 0, 0);
     return finishProg(alloc, &g, mgr, out);
 }
 
-test "gpu backend: scatter-row matches CPU" {
-    try expectGpuMatchesCpu(buildScatterRow, 8 * 16, 0.0);
+test "gpu backend: row scatter matches CPU" {
+    try expectGpuMatchesCpu(buildScatter, 8 * 16, 0.0);
 }
 
 // Same word-copy argument as the gathers: the scatter kernel never interprets
 // the bits it moves, so a 2-byte dtype only halves the words per row.
-fn buildScatterRowF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+fn buildScatterF16(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
     const buf = try g.addCast(try makeInput(&g, mgr, &.{ 8, 16 }, 81), .f16);
     const idx = try makeInputI32(&g, mgr, &.{1}, &.{5});
     const src = try g.addCast(try makeInput(&g, mgr, &.{16}, 82), .f16);
-    const out = try g.addCast(try g.addScatterRow(buf, idx, src), .f32);
+    const out = try g.addCast(try g.addScatter(buf, idx, src, 0, 0), .f32);
     return finishProg(alloc, &g, mgr, out);
 }
 
-test "gpu backend: scatter-row (f16, device word copy) matches CPU" {
-    try expectGpuMatchesCpu(buildScatterRowF16, 8 * 16, 1e-6);
+test "gpu backend: row scatter (f16, device word copy) matches CPU" {
+    try expectGpuMatchesCpu(buildScatterF16, 8 * 16, 1e-6);
 }
 
 // A destination past the binding limit: the [64, 16] f32 buffer is 4 KiB, and under a
 // 3 KiB limit it is two 32-row chunks. The row lands in the second, so each chunk is
 // dispatched with its row range and the first no-ops.
-fn buildScatterRowChunked(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+fn buildScatterChunked(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
     const buf = try makeInput(&g, mgr, &.{ 64, 16 }, 81);
     const idx = try makeInputI32(&g, mgr, &.{1}, &.{40});
     const src = try makeInput(&g, mgr, &.{16}, 82);
-    const out = try g.addScatterRow(buf, idx, src);
+    const out = try g.addScatter(buf, idx, src, 0, 0);
     return finishProg(alloc, &g, mgr, out);
 }
 
-test "gpu backend: scatter-row into a chunked buffer matches CPU" {
-    try expectGpuMatchesCpuChunked(buildScatterRowChunked, 64 * 16, 0.0, 3 << 10);
+test "gpu backend: row scatter into a chunked buffer matches CPU" {
+    try expectGpuMatchesCpuChunked(buildScatterChunked, 64 * 16, 0.0, 3 << 10);
+}
+
+/// Three slices of `shape` along `axis`, or three per batch, written over. The picks
+/// are distinct: which of two writes to one place wins is unspecified.
+fn buildScatterNd(comptime shape: []const usize, comptime idx_shape: []const usize, comptime updates: []const usize, comptime axis: i32, comptime batch_dims: usize, comptime dtype: aion.types.DType) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const data = try g.addCast(try makeInput(&g, mgr, shape, 83), dtype);
+            const idx = try makeInputI32(&g, mgr, idx_shape, (&[_]i32{ 3, -1, 1, 1, 0, -1 })[0..if (batch_dims == 0) 3 else 6]);
+            const upd = try g.addCast(try makeInput(&g, mgr, updates, 84), dtype);
+            return finishProg(alloc, &g, mgr, try g.addCast(try g.addScatter(data, idx, upd, axis, batch_dims), .f32));
+        }
+    }.build;
+}
+
+test "gpu backend: general scatter matches CPU" {
+    inline for (.{ .f32, .f16, .i32 }) |dtype| {
+        try expectGpuMatchesCpu(buildScatterNd(&.{7}, &.{3}, &.{3}, 0, 0, dtype), 7, 0.0);
+        try expectGpuMatchesCpu(buildScatterNd(&.{ 6, 5 }, &.{3}, &.{ 3, 5 }, 0, 0, dtype), 6 * 5, 0.0);
+        try expectGpuMatchesCpu(buildScatterNd(&.{ 2, 7, 5 }, &.{3}, &.{ 2, 3, 5 }, 1, 0, dtype), 2 * 7 * 5, 0.0);
+        try expectGpuMatchesCpu(buildScatterNd(&.{ 2, 7, 5 }, &.{ 2, 3 }, &.{ 2, 3, 5 }, 1, 1, dtype), 2 * 7 * 5, 0.0);
+        try expectGpuMatchesCpu(buildScatterNd(&.{ 2, 7 }, &.{ 2, 3 }, &.{ 2, 3 }, 1, 1, dtype), 2 * 7, 0.0);
+    }
+}
+
+// Rows either side of a chunk boundary, along with elements inside the rows.
+fn buildScatterAcrossChunks(comptime axis: i32) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const data = try makeInput(&g, mgr, &.{ 64, 16 }, 85);
+            const idx = try makeInputI32(&g, mgr, &.{3}, if (axis == 0) &.{ 63, 31, 32 } else &.{ 3, 15, 0 });
+            const upd = try makeInput(&g, mgr, if (axis == 0) &.{ 3, 16 } else &.{ 64, 3 }, 86);
+            return finishProg(alloc, &g, mgr, try g.addScatter(data, idx, upd, axis, 0));
+        }
+    }.build;
+}
+
+test "gpu backend: general scatter into a chunked buffer matches CPU" {
+    try expectGpuMatchesCpuChunked(buildScatterAcrossChunks(0), 64 * 16, 0.0, 3 << 10);
+    try expectGpuMatchesCpuChunked(buildScatterAcrossChunks(1), 64 * 16, 0.0, 3 << 10);
 }
 
 // Regression guard: the scatter destination index is COMPUTED ON DEVICE (the
@@ -2258,11 +2334,11 @@ fn buildScatterDeviceIdx(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltP
     const zero = try makeInputI32(&g, mgr, &.{1}, &.{0});
     const idx = try g.addElemwiseBinary(.add, base, zero); // device-computed index
     const src = try makeInput(&g, mgr, &.{16}, 82);
-    const out = try g.addScatterRow(buf, idx, src);
+    const out = try g.addScatter(buf, idx, src, 0, 0);
     return finishProg(alloc, &g, mgr, out);
 }
 
-test "gpu backend: scatter-row with device-computed index matches CPU" {
+test "gpu backend: row scatter with device-computed index matches CPU" {
     try expectGpuMatchesCpu(buildScatterDeviceIdx, 8 * 16, 0.0);
 }
 
@@ -2688,12 +2764,12 @@ fn buildCastI32Roundtrip(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltP
     var g = Graph.init(alloc);
     defer g.deinit();
     const x = try makeInput(&g, mgr, &.{ 8, 32 }, 145);
-    const as_i32 = try g.addCast(x, .i32); // round-to-nearest
+    const as_i32 = try g.addCast(x, .i32); // truncates
     const back = try g.addCast(as_i32, .f32);
     return finishProg(alloc, &g, mgr, back);
 }
 
-test "gpu backend: cast f32->i32->f32 (round-to-nearest) matches CPU" {
+test "gpu backend: cast f32->i32->f32 (truncating) matches CPU" {
     try expectGpuMatchesCpu(buildCastI32Roundtrip, 8 * 32, 0.0);
 }
 
@@ -3564,9 +3640,9 @@ test "gpu backend: batched gather (f16, odd width) matches CPU" {
     try expectGpuMatchesCpu(buildGatherBatchedF16Odd, 2 * 5 * 7, 1e-6);
 }
 
-// ScatterRow into an f16 buffer of odd row width, with a DEVICE-computed index —
+// Scatter into an f16 buffer of odd row width, with a DEVICE-computed index —
 // the decode emit shape, which must not force a host round-trip either.
-fn buildScatterRowF16Odd(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+fn buildScatterF16Odd(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
     const buf = try g.addCast(try makeInput(&g, mgr, &.{ 8, 5 }, 265), .f16);
@@ -3574,12 +3650,12 @@ fn buildScatterRowF16Odd(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltP
     const zero = try makeInputI32(&g, mgr, &.{1}, &.{0});
     const idx = try g.addElemwiseBinary(.add, base, zero); // device-computed index
     const src = try g.addCast(try makeInput(&g, mgr, &.{5}, 266), .f16);
-    const out = try g.addCast(try g.addScatterRow(buf, idx, src), .f32);
+    const out = try g.addCast(try g.addScatter(buf, idx, src, 0, 0), .f32);
     return finishProg(alloc, &g, mgr, out);
 }
 
-test "gpu backend: scatter-row (f16, odd width, device index) matches CPU" {
-    try expectGpuMatchesCpu(buildScatterRowF16Odd, 8 * 5, 0.0);
+test "gpu backend: row scatter (f16, odd width, device index) matches CPU" {
+    try expectGpuMatchesCpu(buildScatterF16Odd, 8 * 5, 0.0);
 }
 
 // head_dim = 17: an odd f16 KV row. This gate sat ahead of BOTH the device and
@@ -3633,8 +3709,8 @@ test "gpu backend: max pool preserves NaNs, f32 and f16" {
             try mgr.writeFromPackedScalar(id, std.mem.sliceAsBytes(&values));
             const x = try g.addInput(dtype, &shape);
             try g.bindExternal(x, id);
-            const opts: @FieldType(aion.graph.Op, "MaxPool2D") = .{ .kernel_h = @as(usize, 2), .kernel_w = @as(usize, 3), .stride_h = @as(usize, 2), .stride_w = @as(usize, 2), .dilation_h = @as(usize, 2), .pad_top = @as(usize, 1), .pad_bottom = @as(usize, 1), .pad_left = @as(usize, 1), .pad_right = @as(usize, 1), .ceil_mode = ceil };
-            const y = try g.addMaxPool2D(x, opts);
+            const opts: @FieldType(aion.graph.Op, "Pool2D") = .{ .kernel_h = @as(usize, 2), .kernel_w = @as(usize, 3), .stride_h = @as(usize, 2), .stride_w = @as(usize, 2), .dilation_h = @as(usize, 2), .pad_top = @as(usize, 1), .pad_bottom = @as(usize, 1), .pad_left = @as(usize, 1), .pad_right = @as(usize, 1), .ceil_mode = ceil };
+            const y = try g.addPool2D(x, opts);
             try g.setOutputs(&.{y});
             var prog = try aion.program.compileGraph(alloc, &g, &mgr, .init(.{ .kind = .gpu }, .row_major));
             defer prog.deinit();
@@ -3669,6 +3745,86 @@ test "gpu backend: max pool preserves NaNs, f32 and f16" {
             }
         }
     }
+}
+
+// Dilation, uneven padding and a partial ceil-mode window at once.
+fn buildAvgPool(comptime kind: @FieldType(@FieldType(aion.graph.Op, "Pool2D"), "kind"), comptime dtype: aion.types.DType) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const x = try g.addCast(try makeInput(&g, mgr, &.{ 2, 6, 7, 3 }, 98), dtype);
+            const y = try g.addPool2D(x, .{ .kind = kind, .kernel_h = 2, .kernel_w = 3, .stride_h = 2, .stride_w = 2, .dilation_h = 2, .pad_top = 1, .pad_right = 1, .ceil_mode = true });
+            return finishProg(alloc, &g, mgr, try g.addCast(y, .f32));
+        }
+    }.build;
+}
+
+test "gpu backend: average pool matches CPU" {
+    inline for (.{ .avg, .avg_unpadded }) |kind| {
+        try expectGpuMatchesCpu(buildAvgPool(kind, .f32), 2 * 3 * 4 * 3, 1e-6);
+        try expectGpuMatchesCpu(buildAvgPool(kind, .f16), 2 * 3 * 4 * 3, 2e-3);
+    }
+}
+
+/// Softmax, argmax or top-k over the middle axis, which lowering moves to the end.
+fn buildOverMiddleAxis(comptime op: enum { softmax, argmax, topk }) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            const x = try makeInput(&g, mgr, &.{ 3, 9, 5 }, 99);
+            return finishProg(alloc, &g, mgr, switch (op) {
+                .softmax => try g.addSoftmax(x, 1),
+                .argmax => try g.addCast(try g.addArgMax(x, 1), .f32),
+                .topk => (try g.addTopK(x, 4, 1, true))[0],
+            });
+        }
+    }.build;
+}
+
+test "gpu backend: softmax, argmax and top-k over an interior axis match CPU" {
+    try expectGpuMatchesCpu(buildOverMiddleAxis(.softmax), 3 * 9 * 5, 1e-6);
+    try expectGpuMatchesCpu(buildOverMiddleAxis(.argmax), 3 * 5, 0.0);
+    try expectGpuMatchesCpu(buildOverMiddleAxis(.topk), 3 * 4 * 5, 0.0);
+}
+
+// Rows of a table, rows per batch, and the general walk, all of i32.
+fn buildGatherI32(comptime shape: []const usize, comptime axis: i32, comptime batch_dims: usize) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
+    return struct {
+        fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+            var g = Graph.init(alloc);
+            defer g.deinit();
+            var values: [70]i32 = undefined;
+            for (&values, 0..) |*v, i| v.* = @as(i32, @intCast(i * 37)) - 1000;
+            var n: usize = 1;
+            for (shape) |d| n *= d;
+            const data = try makeInputI32(&g, mgr, shape, values[0..n]);
+            const idx = try makeInputI32(&g, mgr, &.{ 2, 3 }, GND_IDX[0..6]);
+            return finishProg(alloc, &g, mgr, try g.addCast(try g.addGather(data, idx, axis, batch_dims), .f32));
+        }
+    }.build;
+}
+
+test "gpu backend: gather of i32 matches CPU" {
+    try expectGpuMatchesCpu(buildGatherI32(&.{ 4, 7 }, 0, 0), 2 * 3 * 7, 0.0);
+    try expectGpuMatchesCpu(buildGatherI32(&.{ 2, 5, 7 }, 1, 1), 2 * 3 * 7, 0.0);
+    try expectGpuMatchesCpu(buildGatherI32(&.{ 4, 5 }, 1, 0), 4 * 2 * 3, 0.0);
+}
+
+fn buildRoundFloor(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
+    var g = Graph.init(alloc);
+    defer g.deinit();
+    var twice: [64]i32 = undefined;
+    for (&twice, 0..) |*v, i| v.* = @as(i32, @intCast(i)) - 32;
+    const n = try g.addCast(try makeInputI32(&g, mgr, &.{ 1, 64 }, &twice), .f32);
+    const two = try g.addCast(try makeInputI32(&g, mgr, &.{ 1, 1 }, &.{2}), .f32);
+    const x = try g.addElemwiseBinary(.div, n, two); // every other value is a half
+    return finishProg(alloc, &g, mgr, try g.addConcat(&.{ try g.addUnary(.round, x), try g.addUnary(.floor, x) }, 0));
+}
+
+test "gpu backend: round and floor match CPU" {
+    try expectGpuMatchesCpu(buildRoundFloor, 2 * 64, 0.0);
 }
 
 // The general gather path: shapes the specialized row / batched-row steps decline.

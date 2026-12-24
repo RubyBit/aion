@@ -78,7 +78,8 @@ pub const Session = struct {
     staged: []TensorId,
     /// Per input: a tensor the session made to feed it when a run is not given
     /// one (`none` until needed). For a state input it is the seed its slot starts
-    /// from; otherwise zeros, or position controls when `fed`.
+    /// from: it gives the state its shape, and has bytes only from `setState` until
+    /// the slot has taken them. Otherwise zeros, or position controls when `fed`.
     values: []TensorId,
     /// Whether `values[i]` holds position controls written this run.
     fed: []bool,
@@ -183,10 +184,9 @@ pub const Session = struct {
     }
 
     /// A slot of `sig`'s dtype and rank, without bytes, until a run gives it its
-    /// geometry: ones, except one block along a quantized dtype's block axis.
+    /// geometry.
     fn createSlot(store: *StorageManager, sig: types_mod.SignatureInfo) api_errors.ApiError!TensorId {
-        var shape: [manager_mod.max_rank]usize = @splat(1);
-        shape[0] = sig.dtype.info().block_elems;
+        const shape: [manager_mod.max_rank]usize = @splat(1);
         return store.createTensor(sig.dtype, shape[0..@max(sig.rank, 1)], .{ .host_data = false });
     }
 
@@ -374,7 +374,6 @@ pub const Session = struct {
         defer self.returnStaged(index);
         const id = try self.ownValue(index, sig.dtype, t.shape);
         try model_mod.copyTensorInto(self.allocator, self.store, id, t);
-        self.values_zero[index] = false;
         self.bumpBindVersion(index);
     }
 
@@ -775,7 +774,7 @@ pub const Session = struct {
         const cur = self.values[index];
         if (cur != none) {
             const meta = try self.store.getConst(cur);
-            if (meta.dtype == dtype and signatures.sameUsize(meta.shape, shape)) return cur;
+            if (meta.dtype == dtype and signatures.sameUsize(meta.shape, shape) and try self.store.tensorHasBacking(cur)) return cur;
             try self.store.reshapeTensor(cur, dtype, shape, .{});
             self.values_zero[index] = true;
             return cur;
@@ -798,8 +797,8 @@ pub const Session = struct {
     }
 
     /// Feed every input nothing else feeds with zeros, shaped from the symbols the
-    /// others determine (and load-time defaults for the rest). A state input's
-    /// zeros seed its slot once; its state then carries.
+    /// others determine (and load-time defaults for the rest). A state input needs
+    /// only the shape: its slot starts zeroed, and its state then carries.
     fn feedMissing(self: *Self, trace: bool) api_errors.ExecuteError!void {
         const m = self.model;
         var any = false;
@@ -842,20 +841,23 @@ pub const Session = struct {
                 return error.InvalidArgument;
             };
             defer self.allocator.free(shape);
-            const id = try self.ownValue(i, sig.dtype, shape);
-            // A value last used for position controls holds them; zero it.
-            if (!self.values_zero[i]) {
-                self.store.zeroTensorData(id) catch return error.InvalidArgument;
-                self.values_zero[i] = true;
+            if (self.isState(i)) {
+                self.values[i] = try self.store.createTensorMetadata(sig.dtype, shape, .{});
+            } else {
+                const id = try self.ownValue(i, sig.dtype, shape);
+                // A value last used for position controls holds them; zero it.
+                if (!self.values_zero[i]) {
+                    self.store.zeroTensorData(id) catch return error.InvalidArgument;
+                    self.values_zero[i] = true;
+                }
             }
-            if (self.isState(i)) self.bumpBindVersion(i);
             if (trace) std.debug.print("[aion][run] auto-init input '{s}' dtype={s} shape={any}\n", .{ sig.name, @tagName(sig.dtype), shape });
         }
     }
 
     // --- Recurrent state ------------------------------------------------------
 
-    /// Size each state slot for its seed and copy the seed in when one is owed.
+    /// Size each state slot for its seed and move the seed in when one is owed.
     fn syncStateSlots(self: *Self) api_errors.ExecuteError!void {
         const m = self.model;
         for (m.input_signatures, 0..) |_, i| {
@@ -871,6 +873,7 @@ pub const Session = struct {
             }
             if (self.reseedPending(i)) {
                 try model_mod.copyTensorInto(self.allocator, self.store, slot, src);
+                try self.store.releaseTensorData(src.id);
                 self.synced_versions[i] = self.bind_versions[i];
             }
         }
@@ -1027,7 +1030,9 @@ pub const Session = struct {
     }
 
     fn appendStarts(self: *Self, input_index: usize, out: []usize) api_errors.ExecuteError!void {
-        const src = self.source(input_index) orelse return error.InvalidArgument;
+        var src = self.source(input_index) orelse return error.InvalidArgument;
+        // State's current value is in its slot; its source is only the seed.
+        if (self.isState(input_index)) src.id = self.model.inputSlot(input_index);
         if (src.dtype != .i32) return error.InvalidArgument;
         const total = src.elemCount() catch return error.InvalidArgument;
         if (total < out.len) return error.InvalidArgument;

@@ -25,9 +25,9 @@ pub const Context = struct {
     /// Per value: bound to a weight whose bytes are fixed for the program's
     /// lifetime. The compiler repacks those once instead of on every run.
     value_is_param: []const bool,
-    /// Per value: the one loop starting from it may change it in place
-    /// (`loop_carries.zig`).
-    value_carries_in_place: []const bool,
+    /// Per value: its node may make it in the buffer of the input it starts from
+    /// (`in_place.zig`).
+    value_in_place: []const bool,
     owned_tensors: *std.ArrayList(TensorId),
     /// Tensors for values fixed at compile time, made in the root store.
     constant_tensors: *std.ArrayList(TensorId),

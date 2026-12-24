@@ -43,6 +43,7 @@ def load_model(
     growable: bool,
     initial_cache_capacity: int,
     auto_positions: bool,
+    plan_cache_budget_bytes: int | None,
 ) -> ModelHandle:
     out = ffi.new("AionModel**")
     c_path = ffi.new("char[]", path.encode("utf-8"))
@@ -57,6 +58,8 @@ def load_model(
         if growable:
             opts.cache_growable = 1
             opts.cache_initial_capacity_tokens = int(initial_cache_capacity)
+    if plan_cache_budget_bytes is not None:
+        opts.plan_cache_budget_bytes = int(plan_cache_budget_bytes)
     if absolute:
         status = lib.aion_model_load_path_absolute(ctx.raw, c_path, opts, out)
     else:

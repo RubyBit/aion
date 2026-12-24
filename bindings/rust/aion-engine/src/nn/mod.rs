@@ -52,7 +52,7 @@ pub use crate::graph::Rope;
 pub use attention::{Attention, AxialRope, KvCache, KvCacheOptions, RelPosSelfAttention};
 pub use container::{Residual, Sequential};
 pub use functional::{scale, shift, softcap};
-pub use layers::{Activation, Conv1d, Conv2d, Embedding, LayerNorm, Linear, LstmCell, MaxPool2d, RmsNorm};
+pub use layers::{Activation, Conv1d, Conv2d, Embedding, LayerNorm, Linear, LstmCell, Pool2d, RmsNorm};
 pub use mlp::{FeedForward, GatedMlp, Glu};
 
 use crate::graph::{Builder, Value};

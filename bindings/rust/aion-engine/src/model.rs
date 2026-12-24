@@ -59,7 +59,7 @@ pub struct LoadOptions {
     pub auto_positions: bool,
     pub sequence_caches: CacheCapacity,
     /// The most memory the model's compiled programs may keep for input shapes
-    /// it has run at; the least recently used go first. `None`: aion's default.
+    /// it has run at; the least recently used go first. `None`: aion's default, 64 MiB.
     pub plan_cache_budget_bytes: Option<u64>,
 }
 

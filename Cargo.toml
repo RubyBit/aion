@@ -10,7 +10,7 @@ resolver = "3"
 
 [package]
 name = "aion-engine-sys"
-version = "0.0.7" # = build.zig.zon `.version`
+version = "0.0.8" # = build.zig.zon `.version`
 edition = "2024"
 rust-version = "1.85"
 description = "Raw FFI bindings to aion, a tensor and inference engine, built from its Zig sources"

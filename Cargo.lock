@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aion-engine"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aion-engine-sys",
  "half",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "aion-engine-sys"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "bindgen",
  "flate2",

@@ -1,6 +1,6 @@
 [package]
 name = "aion-engine"
-version = "0.0.7" # = build.zig.zon `.version`
+version = "0.0.8" # = build.zig.zon `.version`
 edition = "2024"
 rust-version = "1.85"
 description = "Run aion models, a tensor and inference engine, on CPUs and GPUs"
@@ -19,7 +19,7 @@ half = ["dep:half"]
 ndarray = ["dep:ndarray"]
 
 [dependencies]
-aion-engine-sys = { version = "=0.0.7", path = "../../.." }
+aion-engine-sys = { version = "=0.0.8", path = "../../.." }
 thiserror = "2"
 half = { version = "2", optional = true }
 ndarray = { version = "0.17", optional = true, default-features = false }

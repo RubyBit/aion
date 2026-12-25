@@ -171,8 +171,9 @@ AION_API AionStatus aion_last_error_message(char* buf, size_t cap, size_t* out_l
 //
 // Windows slows the threads of an app that is minimized or covered. The context's own
 // threads opt out, unless the app has set ProcessPowerThrottling for its process, which
-// they then follow. The calling thread works too, and is the app's to opt out: do it for
-// the whole process (SetProcessInformation) to run at full speed in the background.
+// they then follow (on Windows 11; an older one may not say what the app set). The calling
+// thread works too, and is the app's to opt out: do it for the whole process
+// (SetProcessInformation) to run at full speed in the background.
 AION_API AionStatus aion_context_create_cpu(size_t thread_count, size_t lanes, AionContext** out_ctx);
 
 // Create a context, optionally registering GPUs. `thread_count` and `lanes` as

@@ -4,8 +4,9 @@
 //! slowest thread, so a worker asks to be left out of that.
 //!
 //! An app that has decided for its whole process (`SetProcessInformation` with
-//! `ProcessPowerThrottling`), either way, keeps its say. The thread that calls aion is
-//! the app's own, and is never touched.
+//! `ProcessPowerThrottling`), either way, keeps its say where Windows can tell what it
+//! decided: Windows 11 can, older ones may refuse the question. The thread that calls
+//! aion is the app's own, and is never touched.
 const std = @import("std");
 const builtin = @import("builtin");
 const windows = std.os.windows;
@@ -23,7 +24,6 @@ const ProcessPowerThrottling: c_int = 4;
 const ThreadPowerThrottling: c_int = 3;
 
 extern "kernel32" fn GetProcessInformation(windows.HANDLE, class: c_int, info: *State, size: u32) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn GetThreadInformation(windows.HANDLE, class: c_int, info: *State, size: u32) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn SetThreadInformation(windows.HANDLE, class: c_int, info: *const State, size: u32) callconv(.winapi) windows.BOOL;
 
 /// Ask Windows not to slow the calling thread, unless the app has decided. If it refuses,
@@ -32,19 +32,19 @@ pub fn optOut() void {
     var process: State = .{};
     const known = GetProcessInformation(windows.GetCurrentProcess(), ProcessPowerThrottling, &process, @sizeOf(State));
     if (known.toBool() and process.control & execution_speed != 0) return;
-    _ = SetThreadInformation(windows.GetCurrentThread(), ThreadPowerThrottling, &.{ .control = execution_speed }, @sizeOf(State));
+    _ = keepSpeed();
 }
 
-test "a thread opts out of power throttling" {
+fn keepSpeed() windows.BOOL {
+    return SetThreadInformation(windows.GetCurrentThread(), ThreadPowerThrottling, &.{ .control = execution_speed }, @sizeOf(State));
+}
+
+// Windows has no documented way to read a thread's state back: that it takes the request
+// is all there is to check.
+test "Windows takes a thread's request to keep its speed" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
-    const opted = struct {
-        fn run(out: *State) void {
-            optOut();
-            _ = GetThreadInformation(windows.GetCurrentThread(), ThreadPowerThrottling, out, @sizeOf(State));
-        }
-    };
-    var state: State = .{ .state = execution_speed };
-    const thread = try std.Thread.spawn(.{}, opted.run, .{&state});
-    thread.join();
-    try std.testing.expectEqual(State{ .control = execution_speed }, state);
+    if (!keepSpeed().toBool()) {
+        std.debug.print("SetThreadInformation: {t}\n", .{windows.GetLastError()});
+        return error.TestUnexpectedResult;
+    }
 }

@@ -27,8 +27,9 @@ const MIN_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Rows of A that count as one stream of B against `MIN_CHUNK_BYTES`. Counting each row
 /// wakes every thread for a product of a few, which costs more than it saves: streaming
-/// ASR (M = 2) ran 1.4x slower on 32 threads. Counting none starves a tall one of tasks.
-const ROWS_PER_STREAM: usize = 32;
+/// ASR (M = 2) ran 1.4x slower on 32 threads. Counting too few starves a small B of
+/// tasks: at 32, a 256x256 B and an A of 31 rows ran 1.5x slower on 4 threads.
+const ROWS_PER_STREAM: usize = 4;
 
 pub const MatMulNtExecCtx = struct {
     matmul_nt: matmul_nt_registry.Kernels,

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const std = @import("std");
+const builtin = @import("builtin");
+const power_throttling = @import("power_throttling.zig");
 
 const worker_slot_cache_line_bytes: usize = 64;
 const worker_slot_padding_bytes: usize = if (@sizeOf(std.atomic.Value(u32)) < worker_slot_cache_line_bytes)
@@ -390,6 +392,7 @@ pub const ThreadPool = struct {
     fn workerMain(args: WorkerArgs) void {
         const shared = args.shared;
         const tid = args.tid;
+        if (builtin.os.tag == .windows) power_throttling.optOut();
 
         const idx: usize = tid - 1;
         const seq_ptr = workerJobSeq(shared, idx);

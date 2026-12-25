@@ -168,6 +168,11 @@ AION_API AionStatus aion_last_error_message(char* buf, size_t cap, size_t* out_l
 // the lowest latency for one request at a time. More lanes serve more requests
 // per second, because one run's steps do not keep every core busy. Capped at
 // `thread_count`; both must be at least 1.
+//
+// Windows slows the threads of an app that is minimized or covered. The context's own
+// threads opt out, unless the app has set ProcessPowerThrottling for its process, which
+// they then follow. The calling thread works too, and is the app's to opt out: do it for
+// the whole process (SetProcessInformation) to run at full speed in the background.
 AION_API AionStatus aion_context_create_cpu(size_t thread_count, size_t lanes, AionContext** out_ctx);
 
 // Create a context, optionally registering GPUs. `thread_count` and `lanes` as
@@ -269,6 +274,14 @@ AION_API AionStatus aion_tensor_read(const AionTensor* t, const DLTensor* dst);
 // library is unloaded. A quantized one fails with AION_UNSUPPORTED.
 AION_API AionStatus aion_tensor_to_dlpack(const AionTensor* t, DLManagedTensorVersioned** out);
 
+// The length of one axis. A fixed length is its size with a `formula` of 0. A free one
+// (aion_builder_add_dim_symbol) has the size its graph is authored at and a number for its
+// formula, which means something only to the builder or model it came from.
+typedef struct AionDim {
+    size_t size;
+    uint32_t formula;
+} AionDim;
+
 // -----------------------------------------------------------------------------
 // Models and sessions (.aion packages)
 //
@@ -321,6 +334,26 @@ typedef struct AionLoadModelOptions {
 AION_API AionStatus aion_model_load_path(AionContext* ctx, const char* path, const AionLoadModelOptions* opts, AionModel** out_model);
 AION_API AionStatus aion_model_load_path_absolute(AionContext* ctx, const char* absolute_path, const AionLoadModelOptions* opts, AionModel** out_model);
 
+// Load a model from the `len` bytes of an .aion package at `bytes`: one compiled into the
+// program, downloaded, or decrypted. Never written, and used in place if aligned to 64
+// bytes; otherwise they are copied.
+//
+// `release(owner)` runs exactly once, when aion is done with the bytes: after the model
+// and its sessions are destroyed or earlier, and before this returns if they were copied
+// or the call failed. It may run on any thread that calls aion, and must not call aion.
+// NULL: nothing to release, the bytes outlive the model.
+//
+// Prefer a path for a model that is a file: the OS can drop a mapped file's pages once a
+// weight is on a device or in a faster layout, while these bytes stay in memory.
+AION_API AionStatus aion_model_load_bytes(
+    AionContext* ctx,
+    const uint8_t* bytes,
+    size_t len,
+    void (*release)(void* owner),
+    void* owner,
+    const AionLoadModelOptions* opts,
+    AionModel** out_model);
+
 /* Drop the caller's reference. The model is freed once its sessions are gone too. */
 AION_API void aion_model_destroy(AionModel* m);
 
@@ -334,6 +367,12 @@ AION_API AionStatus aion_model_input_dtype(const AionModel* m, size_t index, Aio
 AION_API AionStatus aion_model_input_rank(const AionModel* m, size_t index, size_t* out_rank);
 AION_API AionStatus aion_model_output_dtype(const AionModel* m, size_t index, AionDType* out_dtype);
 AION_API AionStatus aion_model_output_rank(const AionModel* m, size_t index, size_t* out_rank);
+/* The lengths of an input's or output's axes, `out_rank` of them. A free one has size 0
+   and text (aion_model_dim_text) that says what it is: a name an input's run gives a
+   size, or a formula over those names. */
+AION_API AionStatus aion_model_input_dims(const AionModel* m, size_t index, AionDim* out_dims, size_t out_rank);
+AION_API AionStatus aion_model_output_dims(const AionModel* m, size_t index, AionDim* out_dims, size_t out_rank);
+AION_API AionStatus aion_model_dim_text(const AionModel* m, AionDim dim, char* buf, size_t cap, size_t* out_len);
 /* Whether output `index` is io-aliased recurrent state (a carry the runtime
    writes back into its input slot each run). Lets callers skip copying such
    outputs out by default. */
@@ -443,6 +482,14 @@ typedef enum AionBinaryOp {
     AION_BINARY_MIN = 12,
 } AionBinaryOp;
 
+typedef enum AionDimOp {
+    AION_DIM_ADD = 0,
+    AION_DIM_SUB = 1,
+    AION_DIM_MUL = 2,
+    AION_DIM_FLOOR_DIV = 3,
+    AION_DIM_MAX = 4,
+} AionDimOp;
+
 /* MEAN takes floats only. An i32 SUM wraps. */
 typedef enum AionReduceOp {
     AION_REDUCE_SUM = 0,
@@ -536,14 +583,10 @@ typedef union AionOpAttr {
     struct { float base_frequency; float scale_factor; float rope_proportion; } rope1d;
     struct { AionReduceOp op; int32_t axis; uint8_t has_axis; } reduce;
     struct { int32_t axis; } concat;
-    // reshape/slice dims may be symbolic: `*_symbols`, when non-NULL, is an array
-    // (length shape_len/len) whose entry is a NUL-terminated dim-symbol name for a
-    // symbolic axis or NULL for a constant axis (whose size is shape[i]/lens[i],
-    // the authoring placeholder). NULL for the whole array means all-constant.
-    struct { const size_t* shape; size_t shape_len; const char* const* shape_symbols; } reshape;
+    struct { const AionDim* shape; size_t shape_len; } reshape;
     struct { int32_t axis; uint8_t has_axis; } squeeze;
     struct { int32_t axis; } unsqueeze;
-    struct { const size_t* starts; const size_t* lens; size_t len; const char* const* len_symbols; } slice;
+    struct { const AionDim* starts; const AionDim* lens; size_t len; } slice;
     struct { size_t n_fft; size_t hop_length; uint8_t center; } stft;
     struct { AionDType to_dtype; } cast;
     struct { int32_t axis; } argmax;
@@ -622,15 +665,16 @@ AION_API AionStatus aion_builder_has_param_named(const AionBuilder* b, const cha
 AION_API AionStatus aion_builder_value_rank(const AionBuilder* b, AionValueId value, size_t* out_rank);
 AION_API AionStatus aion_builder_value_shape(const AionBuilder* b, AionValueId value, size_t* out_dims, size_t out_rank);
 AION_API AionStatus aion_builder_value_dtype(const AionBuilder* b, AionValueId value, AionDType* out_dtype);
-// The dim symbol on `axis`, or an empty name when that axis has a fixed size. An
-// axis is free because some input declared it so (aion_builder_add_dim_symbol) and
-// inference carried the symbol to everything derived from it, so a caller can
-// rebuild a shape without freezing an axis it was never told about.
-AION_API AionStatus aion_builder_value_dim_symbol(const AionBuilder* b, AionValueId value, size_t axis, char* buf, size_t cap, size_t* out_len);
-// The authoring placeholder size a dim symbol was declared with. A free axis still
-// needs a concrete size to author against; asking here keeps that size recorded in
-// one place instead of mirrored by every caller.
-AION_API AionStatus aion_builder_symbol_size(const AionBuilder* b, const char* name, size_t* out_size);
+// The lengths of a value's axes. Rebuild a shape out of these, not the sizes above, and
+// an axis that is free stays free.
+AION_API AionStatus aion_builder_value_dims(const AionBuilder* b, AionValueId value, AionDim* out_dims, size_t out_rank);
+// The free length an input declared as `name` (aion_builder_add_dim_symbol).
+AION_API AionStatus aion_builder_dim_named(const AionBuilder* b, const char* name, AionDim* out_dim);
+// Arithmetic on lengths, for a view whose shape follows from another: merging two free
+// axes multiplies them, the last step of a free axis starts at its length less 1.
+AION_API AionStatus aion_builder_dim_op(AionBuilder* b, AionDimOp op, AionDim lhs, AionDim rhs, AionDim* out_dim);
+// A length as text: "12", "T", "(T + 1) // 2".
+AION_API AionStatus aion_builder_dim_text(const AionBuilder* b, AionDim dim, char* buf, size_t cap, size_t* out_len);
 
 // Append one op. Reads only the AionOpAttr member matching `spec->op`; variable
 // arity (concat, optional bias/mask) is carried by `spec->inputs`.

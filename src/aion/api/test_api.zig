@@ -1404,11 +1404,11 @@ test "api: recurrent state carries across cache entries with different input sha
     defer bld.deinit();
 
     const X: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 1, 2 }), "x");
+    try bld.symbolicDim(X, 1, "S");
     const StateIn: api.TensorRef = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "state_in");
     const Summed: api.TensorRef = try bld.reduceAxis(.sum, X, 1); // [1, 2]
     const StateOut: api.TensorRef = try bld.add(Summed, StateIn);
 
-    try bld.symbolicDim(X, 1, "S");
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
         .{ .name = "state_out", .tensor = StateOut },
     }, .{
@@ -1661,12 +1661,12 @@ test "api: role-declared symbolic cache auto-sizes from LoadModelOptions.cache" 
         const Tokens = try bld.name(try bld.input(.i32, &[_]usize{ 1, 1 }), "tokens");
         const WriteIdx = try bld.name(try bld.input(.i32, &[_]usize{1}), "cache_write_index");
         const Cache = try bld.name(try bld.input(.f32, &[_]usize{ 1, 4, 1, 1 }), "cache");
+        try bld.symbolicDim(Cache, 1, "G");
 
         const Emb = try bld.gather(Table, Tokens, 0, 0); // [1,1,1]
         const New4 = try bld.reshape(Emb, &[_]usize{ 1, 1, 1, 1 });
         const CacheOut = try bld.name(try bld.sequenceAppend(Cache, New4, WriteIdx), "next_cache");
 
-        try bld.symbolicDim(Cache, 1, "G");
         try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{
             .{ .name = "next_cache", .tensor = CacheOut },
         }, .{
@@ -2450,10 +2450,10 @@ test "api: exportModelPathAbsolute + loadModelPathAbsolute support symbolic shap
 
     const X0 = try bld.input(.f32, &[_]usize{ 1, 3 });
     const X = try bld.name(X0, "x");
+    try bld.symbolicDim(X, 0, "batch");
     const W: api.TensorRef = try bld.param(w_t);
     const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
 
-    try bld.symbolicDim(X, 0, "batch");
     try export_ctx.exportModelPathAbsolute(absolute_file_path, &bld, &[_]api.NamedTensorRef{
         .{ .name = "y", .tensor = Y },
     }, .{});
@@ -2535,9 +2535,10 @@ test "api: a named layer's op names persist in the package" {
         .{ .name = "y", .tensor = try bld.relu(Y) },
     }, .{});
 
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    const pkg = &mapped.package;
+    const bytes = try package_file.readAlloc(allocator, file);
+    defer allocator.free(bytes);
+    var pkg = try package_file.parse(allocator, bytes);
+    defer pkg.deinit();
 
     var found: bool = false;
     for (pkg.debug_names) |entry| {
@@ -2570,9 +2571,9 @@ test "api: a package file is memory-mapped, not read into memory" {
         .{ .name = "y", .tensor = try bld.matmul(X, W, 1.0) },
     }, .{});
 
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    try std.testing.expect(mapped.isMapped());
+    var map = try package_file.map(allocator, file);
+    defer map.destroy(std.testing.io);
+    try std.testing.expect(map.section != null);
 }
 
 test "api: explicit builder scope prefixes debug names" {
@@ -2603,9 +2604,10 @@ test "api: explicit builder scope prefixes debug names" {
         .{ .name = "y", .tensor = Y2 },
     }, .{});
 
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    const pkg = &mapped.package;
+    const bytes = try package_file.readAlloc(allocator, file);
+    defer allocator.free(bytes);
+    var pkg = try package_file.parse(allocator, bytes);
+    defer pkg.deinit();
 
     // The output's value is named after the output; the value before it keeps
     // its scoped name.
@@ -2662,9 +2664,10 @@ test "api: an explicit builder scope nests above a named layer's" {
         .{ .name = "y", .tensor = try bld.relu(Y) },
     }, .{});
 
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    const pkg = &mapped.package;
+    const bytes = try package_file.readAlloc(allocator, file);
+    defer allocator.free(bytes);
+    var pkg = try package_file.parse(allocator, bytes);
+    defer pkg.deinit();
 
     var found: bool = false;
     for (pkg.debug_names) |entry| {
@@ -2943,9 +2946,10 @@ test "api: paramNamed gives params a semantic, scope-qualified debug name" {
     // The semantic names persist into the package, which is what makes
     // swap-by-debug-name usable.
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    const pkg = &mapped.package;
+    const bytes = try package_file.readAlloc(allocator, file);
+    defer allocator.free(bytes);
+    var pkg = try package_file.parse(allocator, bytes);
+    defer pkg.deinit();
 
     var saw_w: bool = false;
     var saw_b: bool = false;
@@ -2988,9 +2992,10 @@ test "api: builder.param auto-generates persisted debug names" {
     const Y: api.TensorRef = try bld.matmul(X, W, 1.0);
     try export_ctx.exportModel(file, &bld, &[_]api.NamedTensorRef{.{ .name = "y", .tensor = Y }}, .{});
 
-    var mapped = try package_file.MappedPackage.open(allocator, file);
-    defer mapped.deinit();
-    const pkg = &mapped.package;
+    const bytes = try package_file.readAlloc(allocator, file);
+    defer allocator.free(bytes);
+    var pkg = try package_file.parse(allocator, bytes);
+    defer pkg.deinit();
 
     var found: bool = false;
     for (pkg.debug_names) |entry| {
@@ -3494,8 +3499,8 @@ test "api: a borrowed buffer is used in place and handed back once" {
         // Offset by one element: aligned to f32, not to 64 bytes.
         storage: [5]f32 align(64) = .{ 0, 1, 2, 3, 4 },
         released: usize = 0,
-        fn release(p: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(p));
+        fn release(p: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
             self.released += 1;
         }
     };
@@ -4015,12 +4020,12 @@ test "api: symbolic input dim lets one compiled model serve multiple shapes" {
     // model (and its state), instead of recompiling per sequence length. The
     // declared row count (1) is just a placeholder for the free axis.
     const X = try bld.name(try bld.input(.f32, &[_]usize{ 1, K }), "x");
+    try bld.symbolicDim(X, 0, "seq");
     var wv: [K * N]f32 = undefined;
     for (&wv, 0..) |*v, i| v.* = @floatFromInt(i + 1);
     const W = try bld.param(try ctx.fromF32(&[_]usize{ K, N }, &wv));
     const Y = try bld.name(try bld.matmul(X, W, 1.0), "y");
 
-    try bld.symbolicDim(X, 0, "seq");
     var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
     var session = try model.createSession();
@@ -4091,6 +4096,7 @@ test "api: symbolic compile still optimizes (parallel projections fuse) across s
     // Two projections off a SHARED input with a symbolic row count; outputs must
     // stay correct at every per-shape compile.
     const X = try bld.name(try bld.input(.f32, &[_]usize{ 1, K }), "x");
+    try bld.symbolicDim(X, 0, "seq");
     var wqv: [K * Nq]f32 = undefined;
     for (&wqv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.1;
     var wkv: [K * Nk]f32 = undefined;
@@ -4101,7 +4107,6 @@ test "api: symbolic compile still optimizes (parallel projections fuse) across s
     const Kp = try bld.matmul(X, Wk, 1.0);
     const Y = try bld.name(try bld.concat(&[_]api.TensorRef{ Q, Kp }, 1), "y");
 
-    try bld.symbolicDim(X, 0, "seq");
     var model = try ctx.compileOn(.cpu, &bld, &[_]api.TensorRef{Y}, .{});
     defer model.deinit();
     var session = try model.createSession();
@@ -5127,9 +5132,9 @@ test "api: output tensors are snapshots of their run, and a held one outlives la
     var bld = api.Builder.init(&ctx);
     defer bld.deinit();
     const X = try bld.name(try bld.input(.f32, &[_]usize{ 1, 2 }), "x");
+    try bld.symbolicDim(X, 0, "rows");
     const W = try bld.param(try ctx.fromF32(&[_]usize{ 2, 2 }, &[_]f32{ 2, 0, 0, 2 }));
     const Y = try bld.name(try bld.matmul(X, W, 1.0), "y");
-    try bld.symbolicDim(X, 0, "rows");
 
     const runRows = struct {
         fn go(c: *api.Context, m: *api.Session, comptime rows: usize, v: f32) !void {
@@ -5672,4 +5677,135 @@ test "api: a held output outlives its session, an unheld one lasts until the nex
     try std.testing.expectEqualSlices(f32, &[_]f32{ 1.0, 2.0 }, &vals);
     first.release();
     try std.testing.expect(!(try ctx.store.tensorHasBacking(first.id)));
+}
+
+test "api: a length free at the input stays free through every view of what follows" {
+    var ctx = try api.Context.initCpu(std.testing.allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+
+    // Halve the steps, merge what is left with the channels, and take the last step.
+    const x = try bld.name(try bld.input(.f32, &.{ 1, 8, 2 }), "x");
+    try bld.symbolicDim(x, 1, "T");
+    const w = try bld.param(try ctx.fromArray([1][2][2]f32{.{ .{ 1, 0 }, .{ 0, 1 } }}));
+    const halved = try bld.conv1d(x, w, null, 2, 1, 0, 0, 1);
+    const steps = (try bld.dims(halved)).axes[1];
+    const flat = try bld.reshapeDims(halved, &.{try bld.dimOp(.mul, steps, .fixed(2))});
+    const last = try bld.sliceDims(halved, &.{ .fixed(0), try bld.dimOp(.sub, steps, .fixed(1)), .fixed(0) }, &.{ .fixed(1), .fixed(1), .fixed(2) });
+
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try bld.writeDim((try bld.dims(flat)).axes[0], &text.writer);
+    try std.testing.expectEqualStrings("(T + 1) // 2 * 2", text.written());
+
+    var model = try ctx.compile(&bld, &.{ flat, last }, .{});
+    defer model.deinit();
+    var session = try model.createSession();
+    defer session.deinit();
+    for ([_]usize{ 1, 8, 5, 12 }) |length| {
+        var data: [24]f32 = undefined;
+        for (&data, 0..) |*v, i| v.* = @floatFromInt(i);
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = try ctx.fromF32(&.{ 1, length, 2 }, data[0 .. length * 2]) } }});
+
+        const kept = (length + 1) / 2;
+        const out = try session.outputTensorAt(0);
+        try std.testing.expectEqualSlices(usize, &.{kept * 2}, out.getShape());
+        var got: [2]f32 = undefined;
+        try (try session.outputTensorAt(1)).read(&got);
+        const first: f32 = @floatFromInt((kept - 1) * 4);
+        try std.testing.expectEqualSlices(f32, &.{ first, first + 1 }, &got);
+    }
+
+    // Too late: `halved` was worked out from the axis as it was.
+    try std.testing.expectError(error.InvalidArgument, bld.symbolicDim(x, 0, "batch"));
+    @import("../diagnostic.zig").current().clear();
+}
+
+test "api: a model says its shapes, free axes as formulas" {
+    var ctx = try api.Context.initCpu(std.testing.allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+    var bld = api.Builder.init(&ctx);
+    defer bld.deinit();
+    const x = try bld.name(try bld.input(.f32, &.{ 1, 8, 2 }), "x");
+    try bld.symbolicDim(x, 1, "T");
+    const w = try bld.param(try ctx.fromArray([1][2][2]f32{.{ .{ 1, 0 }, .{ 0, 1 } }}));
+    const y = try bld.conv1d(x, w, null, 2, 1, 0, 0, 1);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(tmp.dir, "shapes.aion", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+    try ctx.exportModel(file, &bld, &.{.{ .name = "y", .tensor = y }}, .{});
+
+    var compiled = try ctx.compile(&bld, &.{y}, .{});
+    defer compiled.deinit();
+    var loaded = try ctx.loadModel(file, .{});
+    defer loaded.deinit();
+    for ([_]*api.Model{ &compiled, &loaded }) |model| {
+        for ([_][]const api.Dim{ model.inputNames()[0].dims, model.outputNames()[0].dims }, [_][3][]const u8{
+            .{ "1", "T", "2" },
+            .{ "1", "(T + 1) // 2", "2" },
+        }) |dims, want| {
+            try std.testing.expectEqual(want.len, dims.len);
+            for (dims, want) |d, text| {
+                var got: std.Io.Writer.Allocating = .init(std.testing.allocator);
+                defer got.deinit();
+                try model.writeDim(d, &got.writer);
+                try std.testing.expectEqualStrings(text, got.written());
+            }
+        }
+    }
+}
+
+test "api: a model loads from memory, used in place when aligned, and hands it back once" {
+    const allocator = std.testing.allocator;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(tmp.dir, "bytes.aion", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+    {
+        var bld = api.Builder.init(&ctx);
+        defer bld.deinit();
+        const x = try bld.name(try bld.input(.f32, &.{ 1, 2 }), "x");
+        const w = try bld.param(try ctx.fromF32(&.{ 1, 2 }, &.{ 10, 20 }));
+        try ctx.exportModel(file, &bld, &.{.{ .name = "y", .tensor = try bld.add(x, w) }}, .{});
+    }
+    const packed_file = try package_file.readAlloc(allocator, file);
+    defer allocator.free(packed_file);
+    const room = try allocator.alignedAlloc(u8, .@"64", packed_file.len + 1);
+    defer allocator.free(room);
+
+    const Owner = struct {
+        fn release(p: ?*anyopaque) callconv(.c) void {
+            const released: *usize = @ptrCast(@alignCast(p.?));
+            released.* += 1;
+        }
+    };
+    for ([_]usize{ 0, 1 }) |offset| {
+        const bytes = room[offset..][0..packed_file.len];
+        @memcpy(bytes, packed_file);
+        var released: usize = 0;
+        var model = try ctx.loadModelBytes(bytes, &released, Owner.release, .{});
+        // Aligned bytes are the weight; others were copied, and are done with already.
+        const copied = offset != 0;
+        try std.testing.expectEqual(@intFromBool(copied), released);
+        if (copied) @memset(bytes, 0);
+        var session = try model.createSession();
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = try ctx.fromF32(&.{ 1, 2 }, &.{ 1, 2 }) } }});
+        var got: [2]f32 = undefined;
+        try (try session.outputTensor("y")).read(&got);
+        try std.testing.expectEqualSlices(f32, &.{ 11, 22 }, &got);
+        session.deinit();
+        model.deinit();
+        try std.testing.expectEqual(@as(usize, 1), released);
+    }
+
+    // Bytes that are not a package are handed back too.
+    var released: usize = 0;
+    try std.testing.expectError(error.InvalidFormat, ctx.loadModelBytes(room[0..16], &released, Owner.release, .{}));
+    try std.testing.expectEqual(@as(usize, 1), released);
 }

@@ -2,12 +2,15 @@
 const std = @import("std");
 
 const types = @import("../backend/types.zig");
+const dim_mod = @import("dim.zig");
 
 pub const DType = types.DType;
 pub const ElemwiseBinaryOp = types.ElemwiseBinaryOp;
 pub const UnaryOp = types.UnaryOp;
 pub const ReduceOp = types.ReduceOp;
 pub const PadMode = types.PadMode;
+pub const Dim = dim_mod.Dim;
+pub const Shape = dim_mod.Shape;
 const MAX_CONCAT_INPUTS: usize = 16;
 
 pub const ValueId = u32;
@@ -25,20 +28,9 @@ pub const Value = struct {
     /// Shape owned by the graph arena. Empty => unknown.
     shape: []const usize = &[_]usize{},
 
-    /// Per-axis dimension symbol, or null on axes with a fixed size. Empty means
-    /// "no axis is symbolic"; otherwise it has one entry per axis of `shape`.
-    ///
-    /// A symbol says the size in `shape` is only the size this graph was authored
-    /// at — the axis is free, and one compile serves any size on it. Declared once
-    /// where a tensor is defined (`Builder.symbolicDim`) and propagated by
-    /// inference, so a layer can ask its input which of its axes are free instead
-    /// of having to be told. Strings are arena-owned, like `shape`.
-    ///
-    /// This matters at *authoring* time. At runtime shapes are re-inferred from
-    /// the real input shapes, so nothing downstream reads these — except the two
-    /// places an author bakes a size into the graph, a view's `new_shape` and a
-    /// slice's `lens`, which is what `Builder`'s view dim symbols record for export.
-    dim_symbols: []const ?[]const u8 = &.{},
+    /// The formula of each axis of `shape` that is free, null for a fixed one. Empty
+    /// when all are fixed, as in every graph built to run. Read an axis with `dim`.
+    formulas: []const ?u32 = &.{},
 
     /// Producing node if any.
     producer: ?NodeId = null,
@@ -56,6 +48,16 @@ pub const Value = struct {
     /// between runs, so a pass may derive a repacked copy of it. False by default:
     /// a binder that omits it pays for a copy, it does not read stale bytes.
     external_is_param: bool = false,
+
+    pub fn dim(self: Value, axis: usize) Dim {
+        return .{ .size = self.shape[axis], .formula = if (self.formulas.len == 0) null else self.formulas[axis] };
+    }
+
+    pub fn dims(self: Value) Shape {
+        var out: Shape = .{ .rank = self.shape.len };
+        for (out.axes[0..out.rank], 0..) |*d, i| d.* = self.dim(i);
+        return out;
+    }
 };
 
 /// Op ids shared by graph ops and serialized package node ops, without gaps.
@@ -245,20 +247,6 @@ pub const Op = union(OpTag) {
     LayerNorm: struct {
         eps: f32,
         normalized_shape: []const usize,
-        /// Free axes: `free_dims[i]`, when non-null, is the index of the dim EXPRESSION
-        /// that gives axis `i`'s size at runtime. Empty when the attribute is fully
-        /// fixed, which is the common case.
-        ///
-        /// An expression index, not a symbol index — for a `Builder` graph the two
-        /// coincide (one expression per declared symbol, in declaration order), but a
-        /// package may point an axis at an arithmetic tree over several symbols.
-        ///
-        /// A free axis makes the size above a PLACEHOLDER: the authoring size while a
-        /// `Builder` graph is being inferred eagerly, and 0 for one parsed from a file
-        /// (which records no size for a free axis). `Template.specialize` overwrites it
-        /// before inference runs, and a 0 that escaped would fail there rather than
-        /// quietly become an empty axis.
-        free_dims: []const ?u32 = &.{},
     },
 
     /// Normalize over the last dimensions (rank>=1; normalized_shape is required).
@@ -266,20 +254,6 @@ pub const Op = union(OpTag) {
     RMSNorm: struct {
         eps: f32,
         normalized_shape: []const usize,
-        /// Free axes: `free_dims[i]`, when non-null, is the index of the dim EXPRESSION
-        /// that gives axis `i`'s size at runtime. Empty when the attribute is fully
-        /// fixed, which is the common case.
-        ///
-        /// An expression index, not a symbol index — for a `Builder` graph the two
-        /// coincide (one expression per declared symbol, in declaration order), but a
-        /// package may point an axis at an arithmetic tree over several symbols.
-        ///
-        /// A free axis makes the size above a PLACEHOLDER: the authoring size while a
-        /// `Builder` graph is being inferred eagerly, and 0 for one parsed from a file
-        /// (which records no size for a free axis). `Template.specialize` overwrites it
-        /// before inference runs, and a 0 that escaped would fail there rather than
-        /// quietly become an empty axis.
-        free_dims: []const ?u32 = &.{},
     },
 
     Reduce: struct { op: ReduceOp, axis: ?i32 = null },
@@ -289,44 +263,15 @@ pub const Op = union(OpTag) {
 
     /// View ops (lowered into materialization steps in v0).
     ViewReshape: struct {
-        new_shape: []const usize,
-        /// Free axes: `free_dims[i]`, when non-null, is the index of the dim EXPRESSION
-        /// that gives axis `i`'s size at runtime. Empty when the attribute is fully
-        /// fixed, which is the common case.
-        ///
-        /// An expression index, not a symbol index — for a `Builder` graph the two
-        /// coincide (one expression per declared symbol, in declaration order), but a
-        /// package may point an axis at an arithmetic tree over several symbols.
-        ///
-        /// A free axis makes the size above a PLACEHOLDER: the authoring size while a
-        /// `Builder` graph is being inferred eagerly, and 0 for one parsed from a file
-        /// (which records no size for a free axis). `Template.specialize` overwrites it
-        /// before inference runs, and a 0 that escaped would fail there rather than
-        /// quietly become an empty axis.
-        free_dims: []const ?u32 = &.{},
+        new_shape: []const Dim,
     },
-    ViewSqueeze: struct { axis: ?i32 = null },
+    ViewSqueeze: struct { axis: i32 },
     ViewUnsqueeze: struct { axis: i32 },
     /// Output axis `i` is input axis `perm[i]`.
     ViewPermute: struct { perm: []const usize },
     ViewSliceND: struct {
-        starts: []const usize,
-        /// Only `lens` may be free; a slice's START is a position, not an extent.
-        lens: []const usize,
-        /// Free axes: `free_dims[i]`, when non-null, is the index of the dim EXPRESSION
-        /// that gives axis `i`'s size at runtime. Empty when the attribute is fully
-        /// fixed, which is the common case.
-        ///
-        /// An expression index, not a symbol index — for a `Builder` graph the two
-        /// coincide (one expression per declared symbol, in declaration order), but a
-        /// package may point an axis at an arithmetic tree over several symbols.
-        ///
-        /// A free axis makes the size above a PLACEHOLDER: the authoring size while a
-        /// `Builder` graph is being inferred eagerly, and 0 for one parsed from a file
-        /// (which records no size for a free axis). `Template.specialize` overwrites it
-        /// before inference runs, and a 0 that escaped would fail there rather than
-        /// quietly become an empty axis.
-        free_dims: []const ?u32 = &.{},
+        starts: []const Dim,
+        lens: []const Dim,
     },
     /// Each axis grown by `before[i]` and `after[i]` elements: zeros, or the input
     /// mirrored at its edge without repeating it (`reflect`, as numpy's and
@@ -607,34 +552,6 @@ pub const Region = struct {
 
 pub const GraphError = error{ InvalidArgument, OutOfMemory };
 
-/// An op attribute that can carry free axes: the sizes, and the symbol per axis.
-///
-/// Four ops have one, and they are the only ops that STATE a shape rather than deriving
-/// it: the two norms' `normalized_shape`, a reshape's `new_shape`, a slice's `lens`.
-/// Everywhere else a free axis flows through inference on its own — a matmul's output
-/// inherits its operand's free dim with nothing to annotate — which is why this list is
-/// four and not thirty-two.
-///
-/// Only the two view ops can be AUTHORED with free axes (`Builder.reshapeSym`/`sliceSym`);
-/// the norms carry the field because the file format stores a shape term per axis there
-/// and a package that has one must round-trip. Everything that treats the four uniformly
-/// — resolving a template, reading a package, writing one — goes through here.
-pub const SymbolicAttr = struct {
-    sizes: []usize,
-    free_dims: []const ?u32,
-};
-
-/// The op's free-axis attribute, or null when it has none.
-pub fn symbolicAttr(op: *Op) ?SymbolicAttr {
-    return switch (op.*) {
-        .LayerNorm => |*a| .{ .sizes = @constCast(a.normalized_shape), .free_dims = a.free_dims },
-        .RMSNorm => |*a| .{ .sizes = @constCast(a.normalized_shape), .free_dims = a.free_dims },
-        .ViewReshape => |*a| .{ .sizes = @constCast(a.new_shape), .free_dims = a.free_dims },
-        .ViewSliceND => |*a| .{ .sizes = @constCast(a.lens), .free_dims = a.free_dims },
-        else => null,
-    };
-}
-
 pub const Graph = struct {
     arena: std.heap.ArenaAllocator,
     allocator: std.mem.Allocator,
@@ -645,15 +562,17 @@ pub const Graph = struct {
     regions: std.ArrayList(Region) = .empty,
     active_region_nodes: std.ArrayList(Node) = .empty,
     active_region: bool = false,
+    /// The free lengths this graph's values and view attributes refer to.
+    dims: dim_mod.Table,
 
     const Self = @This();
 
     /// Maximum tensor rank the graph (and the storage/exec layers) support.
-    pub const MAX_RANK: usize = 8;
+    pub const MAX_RANK: usize = dim_mod.max_rank;
 
     pub fn init(allocator: std.mem.Allocator) Self {
         const arena = std.heap.ArenaAllocator.init(allocator);
-        return .{ .arena = arena, .allocator = allocator };
+        return .{ .arena = arena, .allocator = allocator, .dims = .{ .gpa = allocator } };
     }
 
     pub fn deinit(self: *Self) void {
@@ -666,15 +585,9 @@ pub const Graph = struct {
         }
         self.regions.deinit(self.allocator);
         self.active_region_nodes.deinit(self.allocator);
+        self.dims.deinit();
         self.arena.deinit();
         self.* = undefined;
-    }
-
-    pub fn dupeFreeDims(self: *Self, free_dims: []const ?u32) GraphError![]const ?u32 {
-        if (free_dims.len == 0) return &.{};
-        const out: []?u32 = self.arenaAlloc().alloc(?u32, free_dims.len) catch return GraphError.OutOfMemory;
-        @memcpy(out, free_dims);
-        return out;
     }
 
     pub fn arenaAlloc(self: *Self) std.mem.Allocator {
@@ -688,110 +601,31 @@ pub const Graph = struct {
         return out;
     }
 
-    /// Deep-copy this graph into a fresh, independent `Graph` owned by `allocator`.
-    ///
-    /// Structure (values, nodes, regions, shapes, op attributes) is duplicated into
-    /// the clone's own arena; external bindings (weight `TensorId`s) are copied by
-    /// value, so the clone shares the source's weights rather than duplicating them.
-    /// Value ids are preserved (same indices), so a caller's retained value ids stay
-    /// valid against the clone. Used to compile a pristine authored template for a
-    /// concrete shape without mutating the template.
-    pub fn clone(self: *const Self, allocator: std.mem.Allocator) GraphError!Self {
-        var out = Self.init(allocator);
-        errdefer out.deinit();
-        const aa = out.arenaAlloc();
+    /// Declare axis `axis` of input `id` free, under `name`.
+    pub fn declareFree(self: *Self, id: ValueId, axis: usize, name: []const u8) (GraphError || dim_mod.Error)!void {
+        if (id >= self.values.items.len) return error.InvalidArgument;
+        const value = &self.values.items[id];
+        if (value.producer != null or value.external != null or axis >= value.shape.len) return error.InvalidArgument;
+        var shape = value.dims();
+        shape.axes[axis] = try self.dims.declare(name, value.shape[axis]);
+        value.formulas = try self.dupeFormulas(shape.slice());
+    }
 
-        for (self.values.items) |v| {
-            const sh: []const usize = if (v.shape.len == 0) &[_]usize{} else try out.dupeShape(v.shape);
-            out.values.append(allocator, .{
-                .dtype = v.dtype,
-                .shape = sh,
-                .dim_symbols = try dupeDimSymbols(aa, v.dim_symbols),
-                .name = if (v.name) |n| (aa.dupe(u8, n) catch return GraphError.OutOfMemory) else null,
-                .producer = v.producer,
-                .external = v.external,
-                .external_is_param = v.external_is_param,
-            }) catch return GraphError.OutOfMemory;
-        }
-        for (self.nodes.items) |n| {
-            out.nodes.append(allocator, try cloneNode(aa, n)) catch return GraphError.OutOfMemory;
-        }
-        out.outputs.appendSlice(allocator, self.outputs.items) catch return GraphError.OutOfMemory;
-        for (self.regions.items) |r| {
-            const nodes = allocator.alloc(Node, r.nodes.len) catch return GraphError.OutOfMemory;
-            errdefer allocator.free(nodes);
-            for (r.nodes, 0..) |rn, i| nodes[i] = try cloneNode(aa, rn);
-            const outs = allocator.dupe(ValueId, r.outputs) catch return GraphError.OutOfMemory;
-            errdefer allocator.free(outs);
-            out.regions.append(allocator, .{ .nodes = nodes, .outputs = outs }) catch return GraphError.OutOfMemory;
-        }
+    /// `Value.formulas` for these axes.
+    pub fn dupeFormulas(self: *Self, axes: []const Dim) error{OutOfMemory}![]const ?u32 {
+        for (axes) |d| {
+            if (d.formula != null) break;
+        } else return &.{};
+        const out = try self.arenaAlloc().alloc(?u32, axes.len);
+        for (axes, out) |d, *formula| formula.* = d.formula;
         return out;
     }
 
-    /// Symbol names are interned in the source graph's arena, so a clone that may
-    /// outlive it needs its own copies.
-    fn dupeDimSymbols(aa: std.mem.Allocator, syms: []const ?[]const u8) GraphError![]const ?[]const u8 {
-        if (syms.len == 0) return &.{};
-        const out = aa.alloc(?[]const u8, syms.len) catch return GraphError.OutOfMemory;
-        for (syms, 0..) |maybe_name, i| {
-            out[i] = if (maybe_name) |name| (aa.dupe(u8, name) catch return GraphError.OutOfMemory) else null;
-        }
-        return out;
-    }
-
-    fn cloneNode(aa: std.mem.Allocator, n: Node) GraphError!Node {
-        return .{
-            .op = try cloneOp(aa, n.op),
-            .inputs = aa.dupe(ValueId, n.inputs) catch return GraphError.OutOfMemory,
-            .output = n.output,
-            .extra_outputs = aa.dupe(ValueId, n.extra_outputs) catch return GraphError.OutOfMemory,
-        };
-    }
-
-    /// Copy an op, deep-copying the only attribute fields that hold slices
-    /// (everything else is POD and copies by value).
-    fn cloneOp(aa: std.mem.Allocator, op: Op) GraphError!Op {
-        const dup = struct {
-            fn f(a: std.mem.Allocator, s: []const usize) GraphError![]const usize {
-                const d = a.alloc(usize, s.len) catch return GraphError.OutOfMemory;
-                @memcpy(d, s);
-                return d;
-            }
-        }.f;
-        const dupSyms = struct {
-            fn f(a: std.mem.Allocator, s: []const ?u32) GraphError![]const ?u32 {
-                if (s.len == 0) return &.{};
-                const d = a.alloc(?u32, s.len) catch return GraphError.OutOfMemory;
-                @memcpy(d, s);
-                return d;
-            }
-        }.f;
-        // The four ops with slice attributes; everything else is copied by value. Same
-        // list as `symbolicAttr`, which is why both live next to each other.
-        return switch (op) {
-            .LayerNorm => |x| .{ .LayerNorm = .{
-                .eps = x.eps,
-                .normalized_shape = try dup(aa, x.normalized_shape),
-                .free_dims = try dupSyms(aa, x.free_dims),
-            } },
-            .RMSNorm => |x| .{ .RMSNorm = .{
-                .eps = x.eps,
-                .normalized_shape = try dup(aa, x.normalized_shape),
-                .free_dims = try dupSyms(aa, x.free_dims),
-            } },
-            .ViewReshape => |x| .{ .ViewReshape = .{
-                .new_shape = try dup(aa, x.new_shape),
-                .free_dims = try dupSyms(aa, x.free_dims),
-            } },
-            .ViewSliceND => |x| .{ .ViewSliceND = .{
-                .starts = try dup(aa, x.starts),
-                .lens = try dup(aa, x.lens),
-                .free_dims = try dupSyms(aa, x.free_dims),
-            } },
-            .ViewPermute => |x| .{ .ViewPermute = .{ .perm = try dup(aa, x.perm) } },
-            .Pad => |x| .{ .Pad = .{ .before = try dup(aa, x.before), .after = try dup(aa, x.after), .mode = x.mode } },
-            else => op,
-        };
+    /// `axes` in the graph's arena, their formulas checked to be this graph's.
+    fn dupeDims(self: *Self, axes: []const Dim) GraphError![]const Dim {
+        if (axes.len == 0 or axes.len > MAX_RANK) return GraphError.InvalidArgument;
+        for (axes) |d| if (d.formula) |f| if (f >= self.dims.exprs.items.len) return GraphError.InvalidArgument;
+        return self.arenaAlloc().dupe(Dim, axes);
     }
 
     pub fn addValue(self: *Self) GraphError!ValueId {
@@ -899,30 +733,23 @@ pub const Graph = struct {
         }
     }
 
-    /// The node that produced `value`, mutable, when it is in scope.
-    ///
-    /// The authoring `Builder` needs it to finish an op whose attribute it could only
-    /// resolve after the op existed. Null for a value with no producer, and for one
-    /// produced inside a region that is no longer open.
-    pub fn mutableNodeFor(self: *Self, value: ValueId) ?*Node {
-        const idx: usize = @intCast(value);
-        if (idx >= self.values.items.len) return null;
-        const producer = self.values.items[idx].producer orelse return null;
-        if (producer == std.math.maxInt(NodeId)) {
-            if (!self.active_region or self.active_region_nodes.items.len == 0) return null;
-            const last = &self.active_region_nodes.items[self.active_region_nodes.items.len - 1];
-            return if (last.output == value) last else null;
-        }
-        if (producer >= self.nodes.items.len) return null;
-        return &self.nodes.items[@intCast(producer)];
-    }
-
     /// The most recently appended node — the active region's last node while a
     /// region is open, otherwise the graph's last node. Lets the authoring
     /// `Builder` infer the node it just added. Null if none exists in scope.
     pub fn lastNode(self: *const Self) ?Node {
         const nodes = self.currentNodes();
         return if (nodes.len == 0) null else nodes[nodes.len - 1];
+    }
+
+    /// Whether any node takes `id` as an input.
+    pub fn isRead(self: *const Self, id: ValueId) bool {
+        for (self.regions.items) |region| if (reads(region.nodes, id)) return true;
+        return reads(self.nodes.items, id) or reads(self.active_region_nodes.items, id);
+    }
+
+    fn reads(nodes: []const Node, id: ValueId) bool {
+        for (nodes) |node| if (std.mem.indexOfScalar(ValueId, node.inputs, id) != null) return true;
+        return false;
     }
 
     /// The node list appends go to: the active region's while one is open.
@@ -1256,25 +1083,16 @@ pub const Graph = struct {
     }
 
     pub fn addViewReshape(self: *Self, a: ValueId, new_shape: []const usize) GraphError!ValueId {
-        return self.addViewReshapeSym(a, new_shape, &.{});
+        var buf: [MAX_RANK]Dim = undefined;
+        return self.addViewReshapeDims(a, try fixedDims(&buf, new_shape));
     }
 
-    /// Reshape with free axes: `free_dims[i]` is the dim expression giving axis `i`'s
-    /// runtime size, `new_shape[i]` being its authoring placeholder. `&.{}` for none.
-    pub fn addViewReshapeSym(
-        self: *Self,
-        a: ValueId,
-        new_shape: []const usize,
-        free_dims: []const ?u32,
-    ) GraphError!ValueId {
-        const sh: []const usize = try self.dupeShape(new_shape);
-        return self.addNodeInternal(
-            .{ .ViewReshape = .{ .new_shape = sh, .free_dims = try self.dupeFreeDims(free_dims) } },
-            &[_]ValueId{a},
-        );
+    /// Reshape to axes that may be free.
+    pub fn addViewReshapeDims(self: *Self, a: ValueId, new_shape: []const Dim) GraphError!ValueId {
+        return self.addNodeInternal(.{ .ViewReshape = .{ .new_shape = try self.dupeDims(new_shape) } }, &.{a});
     }
 
-    pub fn addViewSqueeze(self: *Self, a: ValueId, axis: ?i32) GraphError!ValueId {
+    pub fn addViewSqueeze(self: *Self, a: ValueId, axis: i32) GraphError!ValueId {
         return self.addNodeInternal(.{ .ViewSqueeze = .{ .axis = axis } }, &[_]ValueId{a});
     }
 
@@ -1296,25 +1114,24 @@ pub const Graph = struct {
     }
 
     pub fn addViewSliceND(self: *Self, a: ValueId, starts: []const usize, lens: []const usize) GraphError!ValueId {
-        return self.addViewSliceNDSym(a, starts, lens, &.{});
+        var start_buf: [MAX_RANK]Dim = undefined;
+        var len_buf: [MAX_RANK]Dim = undefined;
+        return self.addViewSliceDims(a, try fixedDims(&start_buf, starts), try fixedDims(&len_buf, lens));
     }
 
-    /// Slice with free extents. See `addViewReshapeSym`; only `lens` may be free, since a
-    /// slice's start is a position rather than an extent.
-    pub fn addViewSliceNDSym(
-        self: *Self,
-        a: ValueId,
-        starts: []const usize,
-        lens: []const usize,
-        free_dims: []const ?u32,
-    ) GraphError!ValueId {
-        if (starts.len == 0 or starts.len != lens.len or starts.len > MAX_RANK) return GraphError.InvalidArgument;
-        const starts_copy: []const usize = try self.dupeShape(starts);
-        const lens_copy: []const usize = try self.dupeShape(lens);
+    /// Slice by starts and lengths that may be free.
+    pub fn addViewSliceDims(self: *Self, a: ValueId, starts: []const Dim, lens: []const Dim) GraphError!ValueId {
+        if (starts.len != lens.len) return GraphError.InvalidArgument;
         return self.addNodeInternal(
-            .{ .ViewSliceND = .{ .starts = starts_copy, .lens = lens_copy, .free_dims = try self.dupeFreeDims(free_dims) } },
-            &[_]ValueId{a},
+            .{ .ViewSliceND = .{ .starts = try self.dupeDims(starts), .lens = try self.dupeDims(lens) } },
+            &.{a},
         );
+    }
+
+    fn fixedDims(buf: *[MAX_RANK]Dim, sizes: []const usize) GraphError![]const Dim {
+        if (sizes.len > MAX_RANK) return GraphError.InvalidArgument;
+        for (sizes, buf[0..sizes.len]) |size, *d| d.* = .fixed(size);
+        return buf[0..sizes.len];
     }
 
     pub fn addViewSlice2D(self: *Self, a: ValueId, start0: usize, len0: usize, start1: usize, len1: usize) GraphError!ValueId {

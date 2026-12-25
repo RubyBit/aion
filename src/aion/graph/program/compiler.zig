@@ -67,8 +67,8 @@ fn viewStep(op: graph_mod.Op, shape: []const usize, out: TensorId, src: TensorId
     var pad: types.PadMode = .zero;
     switch (op) {
         .ViewSliceND => |sl| for (0..rank) |i| {
-            base += sl.starts[i] * stride[i];
-            axes[i] = .{ .dim = sl.lens[i], .stride = stride[i], .extent = sl.lens[i] };
+            base += sl.starts[i].size * stride[i];
+            axes[i] = .{ .dim = sl.lens[i].size, .stride = stride[i], .extent = sl.lens[i].size };
         },
         .ViewPermute => |pm| for (pm.perm, 0..) |p, i| {
             axes[i] = .{ .dim = shape[p], .stride = stride[p], .extent = shape[p] };
@@ -157,16 +157,6 @@ fn alignedDim(shape: []const usize, output_rank: usize, output_axis: usize) usiz
 
 fn elemCount(shape: []const usize) CompileError!usize {
     return backend_utils.elemCount(shape) catch return CompileError.InvalidArgument;
-}
-
-fn convOutDim(in_len: usize, kernel: usize, stride: usize, dilation: usize, pad_before: usize, pad_after: usize) CompileError!usize {
-    if (kernel == 0 or stride == 0 or dilation == 0) return CompileError.InvalidArgument;
-    const eff_kernel_sub1: usize = std.math.mul(usize, dilation, kernel - 1) catch return CompileError.InvalidArgument;
-    const eff_kernel: usize = std.math.add(usize, eff_kernel_sub1, 1) catch return CompileError.InvalidArgument;
-    const padded: usize = std.math.add(usize, std.math.add(usize, in_len, pad_before) catch return CompileError.InvalidArgument, pad_after) catch return CompileError.InvalidArgument;
-    if (padded < eff_kernel) return CompileError.InvalidArgument;
-    const numer: usize = padded - eff_kernel;
-    return (numer / stride) + 1;
 }
 
 fn isScalarSupported(dtype: types.DType) bool {
@@ -324,7 +314,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const rank: usize = @as(usize, out.rank);
             const l_in: usize = x.shape[rank - 2];
             const c_in: usize = x.shape[rank - 1];
-            const k: usize = w.shape[0];
             const c_in_g: usize = w.shape[1];
             const c_out: usize = w.shape[2];
 
@@ -332,8 +321,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(c_out % s.groups == 0);
             try compileRequire(c_in_g * s.groups == c_in);
 
-            const l_out: usize = try convOutDim(l_in, k, s.stride, s.dilation, s.pad_left, s.pad_right);
-            try compileRequire(out.shape[rank - 2] == l_out);
             try compileRequire(out.shape[rank - 1] == c_out);
 
             if (s.pad_mode == .reflect) {
@@ -356,8 +343,7 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
         .Pool2D => |s| {
             const x = try mgr.getConst(s.x);
             const out = try mgr.getConst(s.out);
-            const shape = try s.opts.output(x.shape);
-            if (!std.mem.eql(usize, &shape, out.shape) or x.dtype != out.dtype or (x.dtype != .f32 and x.dtype != .f16)) return CompileError.InvalidArgument;
+            if (x.dtype != out.dtype or (x.dtype != .f32 and x.dtype != .f16)) return CompileError.InvalidArgument;
         },
         .Conv2D => |s| {
             const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
@@ -375,8 +361,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const w_in: usize = x.shape[rank - 2];
             const c_in: usize = x.shape[rank - 1];
 
-            const k_h: usize = w.shape[0];
-            const k_w: usize = w.shape[1];
             const c_in_g: usize = w.shape[2];
             const c_out: usize = w.shape[3];
 
@@ -384,10 +368,6 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             try compileRequire(c_out % s.groups == 0);
             try compileRequire(c_in_g * s.groups == c_in);
 
-            const h_out: usize = try convOutDim(h_in, k_h, s.stride_h, s.dilation_h, s.pad_top, s.pad_bottom);
-            const w_out: usize = try convOutDim(w_in, k_w, s.stride_w, s.dilation_w, s.pad_left, s.pad_right);
-            try compileRequire(out.shape[rank - 3] == h_out);
-            try compileRequire(out.shape[rank - 2] == w_out);
             try compileRequire(out.shape[rank - 1] == c_out);
 
             if (s.pad_mode == .reflect) {
@@ -1564,7 +1544,9 @@ fn lowerNode(
                 const rows = if (whole[2] == out_shape[2]) out else try ctx.allocTensor(out_dt, &whole);
                 try appendStepChecked(allocator, mgr, steps, .{ .GatherRows = .{ .out = rows, .table = data, .indices = indices } });
                 if (rows != out) {
-                    const cut: graph_mod.Op = .{ .ViewSliceND = .{ .starts = &.{ 0, 0, 0 }, .lens = out_shape } };
+                    const starts: [3]graph_mod.Dim = @splat(.fixed(0));
+                    const lens = [3]graph_mod.Dim{ .fixed(out_shape[0]), .fixed(out_shape[1]), .fixed(out_shape[2]) };
+                    const cut: graph_mod.Op = .{ .ViewSliceND = .{ .starts = &starts, .lens = &lens } };
                     try appendStepChecked(allocator, mgr, steps, .{ .View = try viewStep(cut, &whole, out, rows) });
                 }
             } else if (batched_shaped and !quantized) {

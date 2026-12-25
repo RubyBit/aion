@@ -489,7 +489,7 @@ test "api.nn: a free axis survives a layer's reshape" {
 
         // The symbol reached a value two ops downstream of the input purely by
         // propagation — a gather and then whatever the layer does.
-        try std.testing.expectEqualStrings("seq", (try fx.bld.dimAt(X, 1)).symbol);
+        try std.testing.expectEqual(fx.bld.dimNamed("seq").?, (try fx.bld.dims(X)).axes[1]);
 
         // A reader layer: no K/V projections, so `project` returns Q alone.
         const proj = try fx.ctx.fromF32(&[_]usize{ model_dim, model_dim }, &proj_vals);
@@ -508,7 +508,7 @@ test "api.nn: a free axis survives a layer's reshape" {
         try std.testing.expect(projected.v == null);
 
         // The point of the whole exercise: axis 1 of the reshaped Q is still free.
-        try std.testing.expectEqualStrings("seq", (try fx.bld.dimAt(projected.q, 1)).symbol);
+        try std.testing.expectEqual(fx.bld.dimNamed("seq").?, (try fx.bld.dims(projected.q)).axes[1]);
 
         const Y = try fx.bld.name(projected.q, "q");
         try fx.ctx.exportModel(file, &fx.bld, &[_]api.NamedTensorRef{.{ .name = "q", .tensor = Y }}, .{

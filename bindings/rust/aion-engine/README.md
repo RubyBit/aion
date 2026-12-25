@@ -16,6 +16,9 @@ let y = session.output("y")?;
 println!("{:?}", &*y.view::<f32>()?);
 ```
 
+- **Loading.** `Context::load` maps a file; `Context::load_bytes` takes its contents, from
+  `include_bytes!` or a `Vec<u8>`. `Model::inputs` and `Model::outputs` give each one's
+  shape, a free axis by name.
 - **Threads.** `Context` and `Model` are shared freely between threads. A
   `Session` is one request: sessions of one model run in parallel and share its
   weights and compiled programs. `ContextBuilder::lanes` sets how many runs the

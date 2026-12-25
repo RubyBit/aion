@@ -39,9 +39,11 @@
 //! weight under a name already taken is an error, while binding the same
 //! [`Weight`] (or a clone of it) again returns the value it already has.
 
+mod dim;
 mod ops;
 mod weight;
 
+pub use dim::Dim;
 pub use ops::{Attention, Conv1d, Conv2d, PadMode, Pool2d, PoolKind, Rope, Stft, Window};
 pub use weight::Weight;
 
@@ -52,7 +54,7 @@ use crate::tensor::DType;
 use aion_engine_sys as sys;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{CString, c_char};
+use std::ffi::CString;
 use std::path::Path;
 use std::ptr::NonNull;
 
@@ -123,32 +125,6 @@ pub struct Value<'b> {
 impl std::fmt::Debug for Value<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Value({})", self.id)
-    }
-}
-
-/// One axis of a shape: a fixed size, or a dim symbol some input declared
-/// [`dynamic`](Value::dynamic), whose size is chosen per run.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Dim {
-    Fixed(usize),
-    Symbol(String),
-}
-
-impl From<usize> for Dim {
-    fn from(n: usize) -> Dim {
-        Dim::Fixed(n)
-    }
-}
-
-impl From<&str> for Dim {
-    fn from(name: &str) -> Dim {
-        Dim::Symbol(name.to_owned())
-    }
-}
-
-impl From<String> for Dim {
-    fn from(name: String) -> Dim {
-        Dim::Symbol(name)
     }
 }
 
@@ -621,21 +597,15 @@ impl<'b> Value<'b> {
         Ok(dims)
     }
 
-    /// The shape as authored: a dynamic axis as its symbol. Pass it on to
-    /// [`reshape`](Value::reshape) and [`slice`](Value::slice) and an axis
-    /// that varies per run stays that way.
-    pub fn dims(&self) -> Result<Vec<Dim>> {
-        let shape = self.shape()?;
-        let p = self.b.ptr.as_ptr();
-        let mut dims = Vec::with_capacity(shape.len());
-        for (axis, &size) in shape.iter().enumerate() {
-            // SAFETY: a live builder; `read_name` passes a buffer of `cap` bytes.
-            let symbol = read_name(|buf, cap, len| unsafe {
-                sys::aion_builder_value_dim_symbol(p, self.id, axis, buf, cap, len)
-            })?;
-            dims.push(if symbol.is_empty() { Dim::Fixed(size) } else { Dim::Symbol(symbol) });
-        }
-        Ok(dims)
+    /// The length of each axis, which on a dynamic one is not a size. Build shapes for
+    /// [`reshape`](Value::reshape) and [`slice`](Value::slice) out of these and an
+    /// axis that varies per run stays that way.
+    pub fn dims(&self) -> Result<Vec<Dim<'b>>> {
+        let rank = self.shape()?.len();
+        let mut raw = vec![sys::AionDim { size: 0, formula: 0 }; rank];
+        // SAFETY: a live builder; `raw` holds `rank` lengths.
+        check(unsafe { sys::aion_builder_value_dims(self.b.ptr.as_ptr(), self.id, raw.as_mut_ptr(), rank) })?;
+        Ok(raw.into_iter().map(|d| Dim::new(self.b, d)).collect())
     }
 
     pub fn dtype(&self) -> Result<DType> {
@@ -644,47 +614,5 @@ impl<'b> Value<'b> {
         // SAFETY: a live builder; `d` a valid out-parameter.
         check(unsafe { sys::aion_builder_value_dtype(self.b.ptr.as_ptr(), self.id, &mut d) })?;
         DType::from_c(d).ok_or_else(|| Error::new(Status::Unsupported, "dtype", "a dtype this crate does not know"))
-    }
-}
-
-/// A shape for a view operation: sizes, plus the symbols of its dynamic axes,
-/// kept alive for the call.
-pub(crate) struct ViewDims {
-    sizes: Vec<usize>,
-    _names: Vec<Option<CString>>,
-    symbols: Vec<*const c_char>,
-}
-
-impl ViewDims {
-    fn symbols(&self) -> *const *const c_char {
-        if self.symbols.iter().all(|p| p.is_null()) { std::ptr::null() } else { self.symbols.as_ptr() }
-    }
-}
-
-impl Builder {
-    /// Sizes for `dims`, a symbol at the size it was declared with.
-    fn view_dims(&self, call: &str, dims: Vec<Dim>) -> Option<ViewDims> {
-        let mut sizes = Vec::with_capacity(dims.len());
-        let mut names = Vec::with_capacity(dims.len());
-        for d in dims {
-            match d {
-                Dim::Fixed(n) => {
-                    sizes.push(n);
-                    names.push(None);
-                }
-                Dim::Symbol(s) => {
-                    let c = self.c_str(call, &s)?;
-                    let mut size = 0;
-                    // SAFETY: a live builder, a NUL-terminated name.
-                    if !self.ok(unsafe { sys::aion_builder_symbol_size(self.ptr.as_ptr(), c.as_ptr(), &mut size) }) {
-                        return None;
-                    }
-                    sizes.push(size);
-                    names.push(Some(c));
-                }
-            }
-        }
-        let symbols = names.iter().map(|n| n.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())).collect();
-        Some(ViewDims { sizes, _names: names, symbols })
     }
 }

@@ -118,13 +118,22 @@ impl LoadOptions {
     }
 }
 
+/// The length of one axis of a model's input or output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Axis {
+    Fixed(usize),
+    /// Differs from run to run: a name whose size a run's inputs give, or for an output
+    /// a formula over those names, such as `(T + 1) // 2`.
+    Free(String),
+}
+
 /// One of a model's inputs or outputs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct TensorInfo {
     pub name: String,
     pub dtype: DType,
-    pub rank: usize,
+    pub shape: Vec<Axis>,
     /// For an output: recurrent state (a KV cache, a stream's carry) that each
     /// run writes back into one of the inputs, which a caller rarely reads.
     /// Always false for an input.
@@ -165,6 +174,26 @@ impl std::fmt::Debug for Model {
     }
 }
 
+type RankOf = unsafe extern "C" fn(*const sys::AionModel, usize, *mut usize) -> sys::AionStatus;
+type DimsOf = unsafe extern "C" fn(*const sys::AionModel, usize, *mut sys::AionDim, usize) -> sys::AionStatus;
+
+/// The shape of input or output `index`, whichever the two functions read.
+fn shape(model: NonNull<sys::AionModel>, index: usize, rank_of: RankOf, dims_of: DimsOf) -> Result<Vec<Axis>> {
+    let m = model.as_ptr();
+    let mut rank = 0;
+    // SAFETY (all calls below): a live model and its own lengths; `dims` holds `rank` of
+    // them; `read_name` passes `cap` bytes.
+    check(unsafe { rank_of(m, index, &mut rank) })?;
+    let mut dims = vec![sys::AionDim { size: 0, formula: 0 }; rank];
+    check(unsafe { dims_of(m, index, dims.as_mut_ptr(), rank) })?;
+    dims.into_iter()
+        .map(|d| match d.formula {
+            0 => Ok(Axis::Fixed(d.size)),
+            _ => read_name(|buf, cap, len| unsafe { sys::aion_model_dim_text(m, d, buf, cap, len) }).map(Axis::Free),
+        })
+        .collect()
+}
+
 impl Model {
     pub(crate) fn new(ctx: Context, ptr: *mut sys::AionModel) -> Result<Model> {
         const CALL: &str = "load";
@@ -176,20 +205,18 @@ impl Model {
         for i in 0..unsafe { sys::aion_model_input_count(m) } {
             let name = read_name(|buf, cap, len| unsafe { sys::aion_model_input_name(m, i, buf, cap, len) })?;
             let mut dtype = sys::AionDType(0);
-            let mut rank = 0;
             check(unsafe { sys::aion_model_input_dtype(m, i, &mut dtype) })?;
-            check(unsafe { sys::aion_model_input_rank(m, i, &mut rank) })?;
-            inner.inputs.push(TensorInfo { name, dtype: known(dtype)?, rank, state: false });
+            let shape = shape(ptr, i, sys::aion_model_input_rank, sys::aion_model_input_dims)?;
+            inner.inputs.push(TensorInfo { name, dtype: known(dtype)?, shape, state: false });
         }
         for i in 0..unsafe { sys::aion_model_output_count(m) } {
             let name = read_name(|buf, cap, len| unsafe { sys::aion_model_output_name(m, i, buf, cap, len) })?;
             let mut dtype = sys::AionDType(0);
-            let mut rank = 0;
             let mut state = 0u8;
             check(unsafe { sys::aion_model_output_dtype(m, i, &mut dtype) })?;
-            check(unsafe { sys::aion_model_output_rank(m, i, &mut rank) })?;
             check(unsafe { sys::aion_model_output_is_state(m, i, &mut state) })?;
-            inner.outputs.push(TensorInfo { name, dtype: known(dtype)?, rank, state: state != 0 });
+            let shape = shape(ptr, i, sys::aion_model_output_rank, sys::aion_model_output_dims)?;
+            inner.outputs.push(TensorInfo { name, dtype: known(dtype)?, shape, state: state != 0 });
         }
         Ok(Model { inner: Arc::new(inner) })
     }

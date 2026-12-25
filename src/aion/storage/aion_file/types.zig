@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const graph_mod = @import("../../graph/graph.zig");
+const dim_mod = @import("../../graph/dim.zig");
 const diagnostic = @import("../../diagnostic.zig");
 const backend_types = @import("../../backend/types.zig");
 
@@ -24,8 +25,10 @@ pub const magic_bytes: [4]u8 = .{ 'A', 'I', 'O', 'N' };
 /// v18: no `RelPosMHA` op (relative-position attention is `Attention` with a `rel`
 /// term), `Attention` takes `rel` and `bias`, and node operation tags renumbered
 /// without gaps.
+/// v19: a slice's starts can be formulas, a norm's shape is plain sizes, a squeeze names
+/// its axis, a formula comes after the ones it reads, and every op writes its payload.
 /// Only this version is accepted.
-pub const current_version: u32 = 18;
+pub const current_version: u32 = 19;
 /// File offset every tensor payload starts at a multiple of (zero padding before it).
 /// A tensor's host bytes are 64-byte aligned, and a mapping starts on a page.
 pub const payload_alignment: usize = 64;
@@ -65,24 +68,8 @@ pub const SectionFlags = struct {
     pub const required: u32 = 1 << 0;
 };
 
-pub const ShapeTerm = union(enum) {
-    constant: u64,
-    expr: u32,
-};
-
-pub const BinaryDimExpr = struct {
-    lhs: ShapeTerm,
-    rhs: ShapeTerm,
-};
-
-pub const DimExpr = union(enum) {
-    symbol: u32,
-    add: BinaryDimExpr,
-    sub: BinaryDimExpr,
-    mul: BinaryDimExpr,
-    floor_div: BinaryDimExpr,
-    max: BinaryDimExpr,
-};
+pub const Dim = dim_mod.Dim;
+pub const DimExpr = dim_mod.Expr;
 
 pub const DimSymbol = struct {
     name: []const u8,
@@ -138,9 +125,10 @@ pub const ValueSource = enum(u8) {
 
 pub const ValueRecord = struct {
     dtype: DType,
-    rank: u8,
     source: ValueSource,
-    shape_terms: []const ShapeTerm,
+    /// Its axes. Only an input's or a weight's are read to run the model, where the rest
+    /// are inferred: a produced value's are for whoever asks what a model gives.
+    dims: []const Dim,
     initializer_index: ?u32 = null,
 };
 
@@ -206,7 +194,7 @@ pub const InputRole = struct {
 /// The graph's own op, which is what a package stores.
 ///
 /// There is deliberately no second op type. The two used to differ in integer widths, in
-/// whether a free axis was a `ShapeTerm` or a size plus a symbol, and in whether a Loop's
+/// how a free axis was held, and in whether a Loop's
 /// extra outputs sat on the op or the node — twelve of thirty-two arms — and each
 /// difference cost a 32-arm conversion in both directions. `graph.Op` absorbed all three,
 /// so `parse` and `write` are the only places that know an op field by name, which is
@@ -305,24 +293,26 @@ pub const Package = struct {
     }
 
     pub fn validate(self: *const Self) PackageError!void {
-        for (self.values, 0..) |value, idx| {
-            if (value.rank == 0 or value.rank > max_rank) return PackageError.InvalidFormat;
-            if (value.shape_terms.len != 0 and value.shape_terms.len != value.rank) return PackageError.InvalidFormat;
-            switch (value.source) {
-                .public_input => {
-                    if (value.shape_terms.len != value.rank) return PackageError.InvalidFormat;
-                    if (value.initializer_index != null) return PackageError.InvalidFormat;
-                },
-                .initializer => {
-                    if (value.shape_terms.len != value.rank) return PackageError.InvalidFormat;
-                    if (value.initializer_index == null or value.initializer_index.? >= self.initializers.len) return PackageError.InvalidFormat;
-                },
-                .produced => {
-                    if (value.initializer_index != null) return PackageError.InvalidFormat;
-                },
+        for (self.dim_exprs, 0..) |expr, i| {
+            if (!expr.valid(i, self.dim_symbols.len)) return PackageError.InvalidFormat;
+        }
+        for (self.values) |value| {
+            try validateDims(self, value.dims);
+            if ((value.initializer_index != null) != (value.source == .initializer)) return PackageError.InvalidFormat;
+            if (value.initializer_index) |i| if (i >= self.initializers.len) return PackageError.InvalidFormat;
+            for (value.dims) |d| {
+                const formula = d.formula orelse {
+                    if (d.size == 0) return PackageError.InvalidFormat;
+                    continue;
+                };
+                // Binding an input gives its free axis's symbol a size; a weight has none.
+                const allowed = switch (value.source) {
+                    .public_input => self.dim_exprs[formula] == .symbol,
+                    .initializer => false,
+                    .produced => true,
+                };
+                if (!allowed) return PackageError.InvalidFormat;
             }
-            for (value.shape_terms) |term| try validateShapeTerm(self, term);
-            _ = idx;
         }
 
         try validateUniqueSignatureNames(self.inputs, self.outputs);
@@ -382,21 +372,9 @@ pub fn validate(pkg: *const Package) PackageError!void {
     try pkg.validate();
 }
 
-/// An op attribute's free axes: one slot per axis (or none at all), each naming a dim
-/// expression the package declares.
-fn validateAttrFreeDims(pkg: *const Package, rank: usize, free_dims: []const ?u32) PackageError!void {
-    if (free_dims.len == 0) return;
-    if (free_dims.len != rank) return PackageError.InvalidFormat;
-    for (free_dims) |free_dim| {
-        if (free_dim) |expr| if (expr >= pkg.dim_exprs.len) return PackageError.InvalidFormat;
-    }
-}
-
-fn validateShapeTerm(pkg: *const Package, term: ShapeTerm) PackageError!void {
-    switch (term) {
-        .constant => |value| if (value == 0) return PackageError.InvalidFormat,
-        .expr => |expr_idx| if (expr_idx >= pkg.dim_exprs.len) return PackageError.InvalidFormat,
-    }
+fn validateDims(pkg: *const Package, dims: []const Dim) PackageError!void {
+    if (dims.len == 0 or dims.len > max_rank) return PackageError.InvalidFormat;
+    for (dims) |d| if (d.formula) |f| if (f >= pkg.dim_exprs.len) return PackageError.InvalidFormat;
 }
 
 fn validateInitializer(init: Initializer) PackageError!void {
@@ -457,9 +435,9 @@ fn validateIoAliases(pkg: *const Package) PackageError!void {
         // A state output is written back into its input, so the two must agree.
         const in_name = pkg.inputs[input_idx].name;
         const out_name = pkg.outputs[output_idx].name;
-        if (input_value.dtype != output_value.dtype or input_value.rank != output_value.rank) {
+        if (input_value.dtype != output_value.dtype or input_value.dims.len != output_value.dims.len) {
             return refuse("StateMismatch", "state output \"{s}\" is {s} of rank {d}, but its input \"{s}\" is {s} of rank {d}", .{
-                out_name, @tagName(output_value.dtype), output_value.rank, in_name, @tagName(input_value.dtype), input_value.rank,
+                out_name, @tagName(output_value.dtype), output_value.dims.len, in_name, @tagName(input_value.dtype), input_value.dims.len,
             });
         }
 
@@ -509,12 +487,12 @@ fn validateInputRoles(pkg: *const Package) PackageError!void {
                     return refuse("RoleNeedsState", "input \"{s}\" has the role {s}, which needs a state output written back into it", .{ name, kind });
                 }
                 if (role.kind == .sequence_cache) {
-                    if (role.axis == input_role_no_axis or role.axis >= value.rank) {
-                        return refuse("RoleAxis", "input \"{s}\" has the role {s} along axis {d}, but has rank {d}", .{ name, kind, role.axis, value.rank });
+                    if (role.axis == input_role_no_axis or role.axis >= value.dims.len) {
+                        return refuse("RoleAxis", "input \"{s}\" has the role {s} along axis {d}, but has rank {d}", .{ name, kind, role.axis, value.dims.len });
                     }
                     if (role.capacity_symbol != invalid_index) {
                         if (role.capacity_symbol >= pkg.dim_symbols.len) return PackageError.InvalidFormat;
-                        if (value.shape_terms[role.axis] != .expr) {
+                        if (value.dims[role.axis].formula == null) {
                             return refuse("CacheCapacityFixed", "input \"{s}\" sizes its cache by a dim symbol, but axis {d} is not dynamic", .{ name, role.axis });
                         }
                     }
@@ -542,8 +520,8 @@ fn validateInputRoles(pkg: *const Package) PackageError!void {
                     return refuse("RoleDType", "input \"{s}\" has the role {s}, which takes i32, not {s}", .{ name, kind, @tagName(value.dtype) });
                 }
                 if (role.kind == .positions or role.kind == .tokens) {
-                    if (role.axis == input_role_no_axis or role.axis >= value.rank) {
-                        return refuse("RoleAxis", "input \"{s}\" has the role {s} along axis {d}, but has rank {d}", .{ name, kind, role.axis, value.rank });
+                    if (role.axis == input_role_no_axis or role.axis >= value.dims.len) {
+                        return refuse("RoleAxis", "input \"{s}\" has the role {s} along axis {d}, but has rank {d}", .{ name, kind, role.axis, value.dims.len });
                     }
                 }
                 if (role.capacity_symbol != invalid_index or role.retained_history_tokens != 0) {
@@ -611,14 +589,7 @@ fn validateNodeRefs(pkg: *const Package, node: NodeRecord, producer_counts: *[]u
 
 fn validateNode(pkg: *const Package, node: NodeRecord) PackageError!void {
     switch (node.op) {
-        .LayerNorm => |ln| {
-            if (ln.normalized_shape.len == 0 or ln.normalized_shape.len > max_rank) return PackageError.InvalidFormat;
-            try validateAttrFreeDims(pkg, ln.normalized_shape.len, ln.free_dims);
-        },
-        .RMSNorm => |ln| {
-            if (ln.normalized_shape.len == 0 or ln.normalized_shape.len > max_rank) return PackageError.InvalidFormat;
-            try validateAttrFreeDims(pkg, ln.normalized_shape.len, ln.free_dims);
-        },
+        inline .LayerNorm, .RMSNorm => |ln| if (ln.normalized_shape.len == 0 or ln.normalized_shape.len > max_rank) return PackageError.InvalidFormat,
         .Attention => |attn| {
             if (node.inputs.len != attn.inputCount()) return PackageError.InvalidFormat;
             if (!(attn.scale > 0.0) or !std.math.isFinite(attn.scale)) return PackageError.InvalidFormat;
@@ -638,13 +609,11 @@ fn validateNode(pkg: *const Package, node: NodeRecord) PackageError!void {
             if (lp.cond_carry) |c| if (c >= ncar) return PackageError.InvalidFormat;
             for (node.extra_outputs) |e| if (e >= pkg.values.len) return PackageError.InvalidFormat;
         },
-        .ViewReshape => |vr| {
-            if (vr.new_shape.len == 0 or vr.new_shape.len > max_rank) return PackageError.InvalidFormat;
-            try validateAttrFreeDims(pkg, vr.new_shape.len, vr.free_dims);
-        },
+        .ViewReshape => |vr| try validateDims(pkg, vr.new_shape),
         .ViewSliceND => |sl| {
-            if (sl.starts.len == 0 or sl.starts.len != sl.lens.len or sl.starts.len > max_rank) return PackageError.InvalidFormat;
-            try validateAttrFreeDims(pkg, sl.lens.len, sl.free_dims);
+            if (sl.starts.len != sl.lens.len) return PackageError.InvalidFormat;
+            try validateDims(pkg, sl.starts);
+            try validateDims(pkg, sl.lens);
         },
         .ViewPermute => |pm| if (pm.perm.len == 0 or pm.perm.len > max_rank) return PackageError.InvalidFormat,
         .Pad => |pd| if (pd.before.len == 0 or pd.before.len != pd.after.len or pd.before.len > max_rank) return PackageError.InvalidFormat,
@@ -662,7 +631,7 @@ pub fn freeInitializers(allocator: std.mem.Allocator, initializers: []Initialize
 }
 
 pub fn freeValues(allocator: std.mem.Allocator, values: []ValueRecord) void {
-    for (values) |value| allocator.free(value.shape_terms);
+    for (values) |value| allocator.free(value.dims);
     allocator.free(values);
 }
 
@@ -709,14 +678,13 @@ pub fn freeDimSymbols(allocator: std.mem.Allocator, symbols: []DimSymbol) void {
 }
 
 pub fn deinitNodeOp(allocator: std.mem.Allocator, op: NodeOp) void {
-    var mutable = op;
-    if (graph_mod.symbolicAttr(&mutable)) |attr| {
-        allocator.free(attr.sizes);
-        if (attr.free_dims.len != 0) allocator.free(@constCast(attr.free_dims));
-    }
-    // Size arrays that are never symbolic.
     switch (op) {
-        .ViewSliceND => |sl| allocator.free(sl.starts),
+        inline .LayerNorm, .RMSNorm => |ln| allocator.free(ln.normalized_shape),
+        .ViewReshape => |vr| allocator.free(vr.new_shape),
+        .ViewSliceND => |sl| {
+            allocator.free(sl.starts);
+            allocator.free(sl.lens);
+        },
         .ViewPermute => |pm| allocator.free(pm.perm),
         .Pad => |pd| {
             allocator.free(pd.before);

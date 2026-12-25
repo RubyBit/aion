@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from collections.abc import Callable
-from typing import Any, NewType, TypeAlias
+from typing import Any, NamedTuple, NewType, TypeAlias
 
-from ..enums import AionDType, AionOp
+from ..enums import AionDimOp, AionDType, AionOp
 from ..types import AttentionWindow
 from ._raw import ffi, lib
 from .handles import (
@@ -61,15 +61,16 @@ class Rope1DAttrs:
     rope_proportion: float
 
 
-@dataclass(frozen=True)
-class ViewDims:
-    concrete: tuple[int, ...]
-    symbols: tuple[str | None, ...]
+class DimValue(NamedTuple):
+    """An `AionDim`: a `formula` of 0 is a fixed length."""
+
+    size: int
+    formula: int = 0
 
 
 @dataclass(frozen=True)
 class ReshapeAttrs:
-    dims: ViewDims
+    shape: tuple[DimValue, ...]
 
 
 @dataclass(frozen=True)
@@ -137,8 +138,8 @@ class OptionalAxisAttrs:
 
 @dataclass(frozen=True)
 class SliceAttrs:
-    starts: tuple[int, ...]
-    lens: ViewDims
+    starts: tuple[DimValue, ...]
+    lens: tuple[DimValue, ...]
 
 
 @dataclass(frozen=True)
@@ -199,24 +200,6 @@ def _string(value: str):
     return ffi.new("char[]", value.encode("utf-8"))
 
 
-def _view_dims(dims: ViewDims):
-    concrete = ffi.new("size_t[]", dims.concrete)
-    if not any(symbol is not None for symbol in dims.symbols):
-        return concrete, ffi.NULL, [concrete]
-    keepalive: list[object] = [concrete]
-    pointers: list[object] = []
-    for symbol in dims.symbols:
-        if symbol is None:
-            pointers.append(ffi.NULL)
-        else:
-            c_symbol = _string(symbol)
-            keepalive.append(c_symbol)
-            pointers.append(c_symbol)
-    symbols = ffi.new("char*[]", pointers)
-    keepalive.append(symbols)
-    return concrete, symbols, keepalive
-
-
 def create_builder(ctx: ContextHandle) -> BuilderHandle:
     out = ffi.new("AionBuilder**")
     status = lib.aion_builder_create(ctx.raw, out)
@@ -250,35 +233,42 @@ def builder_value_dtype(
     return AionDType(int(out[0]))
 
 
-def builder_value_dim_symbol(
-    builder: BuilderHandle, value: ValueId, axis: int
-) -> str | None:
-    """The dim symbol on `axis`, or None when that axis has a fixed size."""
+def builder_value_dims(
+    builder: BuilderHandle, value: ValueId
+) -> tuple[DimValue, ...]:
+    out_rank = ffi.new("size_t*")
+    raise_for_status(lib.aion_builder_value_rank(builder.raw, int(value), out_rank))
+    rank = int(out_rank[0])
+    out = ffi.new("AionDim[]", rank)
+    raise_for_status(lib.aion_builder_value_dims(builder.raw, int(value), out, rank))
+    return tuple(_dim_value(dim) for dim in out)
+
+
+def builder_dim_named(builder: BuilderHandle, name: str) -> DimValue:
+    out = ffi.new("AionDim*")
+    raise_for_status(lib.aion_builder_dim_named(builder.raw, _string(name), out))
+    return _dim_value(out)
+
+
+def builder_dim_op(
+    builder: BuilderHandle, op: AionDimOp, lhs: DimValue, rhs: DimValue
+) -> DimValue:
+    out = ffi.new("AionDim*")
+    raise_for_status(lib.aion_builder_dim_op(builder.raw, int(op), lhs, rhs, out))
+    return _dim_value(out)
+
+
+def builder_dim_text(builder: BuilderHandle, dim: DimValue) -> str:
     out_len = ffi.new("size_t*")
-    buf = ffi.new("char[]", 128)
-    status = lib.aion_builder_value_dim_symbol(
-        builder.raw, int(value), int(axis), buf, 128, out_len
-    )
-    raise_for_status(status)
-    if int(out_len[0]) == 0:
-        return None
-    if int(out_len[0]) >= 128:
-        buf = ffi.new("char[]", int(out_len[0]) + 1)
-        status = lib.aion_builder_value_dim_symbol(
-            builder.raw, int(value), int(axis), buf, int(out_len[0]) + 1, out_len
-        )
-        raise_for_status(status)
+    raise_for_status(lib.aion_builder_dim_text(builder.raw, dim, ffi.NULL, 0, out_len))
+    cap = int(out_len[0]) + 1
+    buf = ffi.new("char[]", cap)
+    raise_for_status(lib.aion_builder_dim_text(builder.raw, dim, buf, cap, out_len))
     return ffi.string(buf).decode("utf-8")
 
 
-def builder_symbol_size(
-    builder: BuilderHandle, name: str
-) -> int:
-    """The authoring placeholder size a dim symbol was declared with."""
-    out = ffi.new("size_t*")
-    status = lib.aion_builder_symbol_size(builder.raw, name.encode("utf-8"), out)
-    raise_for_status(status)
-    return int(out[0])
+def _dim_value(dim: Any) -> DimValue:
+    return DimValue(int(dim.size), int(dim.formula))
 
 
 def builder_input(
@@ -444,11 +434,10 @@ def emit_op(
         spec.attr.rope1d.scale_factor = float(attrs.scale_factor)
         spec.attr.rope1d.rope_proportion = float(attrs.rope_proportion)
     elif isinstance(attrs, ReshapeAttrs):
-        shape, symbols, keep = _view_dims(attrs.dims)
-        keepalive.extend(keep)
+        shape = ffi.new("AionDim[]", attrs.shape)
+        keepalive.append(shape)
         spec.attr.reshape.shape = shape
-        spec.attr.reshape.shape_len = len(attrs.dims.concrete)
-        spec.attr.reshape.shape_symbols = symbols
+        spec.attr.reshape.shape_len = len(attrs.shape)
     elif isinstance(attrs, CastAttrs):
         spec.attr.cast.to_dtype = int(attrs.dtype)
     elif isinstance(attrs, ReduceAttrs):
@@ -494,13 +483,12 @@ def emit_op(
         spec.attr.squeeze.axis = 0 if attrs.axis is None else int(attrs.axis)
         spec.attr.squeeze.has_axis = 0 if attrs.axis is None else 1
     elif isinstance(attrs, SliceAttrs):
-        starts = ffi.new("size_t[]", attrs.starts)
-        lens, symbols, keep = _view_dims(attrs.lens)
-        keepalive.extend([starts, *keep])
+        starts = ffi.new("AionDim[]", attrs.starts)
+        lens = ffi.new("AionDim[]", attrs.lens)
+        keepalive.extend([starts, lens])
         spec.attr.slice.starts = starts
         spec.attr.slice.lens = lens
         spec.attr.slice.len = len(attrs.starts)
-        spec.attr.slice.len_symbols = symbols
     elif isinstance(attrs, PermuteAttrs):
         perm = ffi.new("size_t[]", attrs.perm)
         keepalive.append(perm)
@@ -706,6 +694,7 @@ __all__ = [
     "Conv1DAttrs",
     "Conv2DAttrs",
     "Pool2DAttrs",
+    "DimValue",
     "ElemwiseAttrs",
     "GatherAttrs",
     "MatmulAttrs",
@@ -720,12 +709,14 @@ __all__ = [
     "StftAttrs",
     "UnaryAttrs",
     "ValueId",
-    "ViewDims",
     "builder_add_dim_symbol",
     "builder_add_input_role",
     "builder_add_metadata",
     "builder_add_output_alias",
     "builder_begin_region",
+    "builder_dim_named",
+    "builder_dim_op",
+    "builder_dim_text",
     "builder_end_region",
     "builder_if",
     "builder_input",
@@ -733,6 +724,7 @@ __all__ = [
     "builder_mark_output",
     "builder_name",
     "builder_param",
+    "builder_value_dims",
     "builder_value_dtype",
     "builder_value_shape",
     "compile_builder",

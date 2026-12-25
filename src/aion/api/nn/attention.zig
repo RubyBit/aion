@@ -9,7 +9,7 @@ const linear = @import("linear.zig");
 const Builder = layer.Builder;
 const TensorRef = layer.TensorRef;
 const Tensor = layer.Tensor;
-const Dim = layer.Dim;
+const Dim = layer.Builder.Dim;
 const DType = layer.DType;
 const Error = layer.Error;
 const Linear = linear.Linear;
@@ -45,7 +45,7 @@ pub const AxialRoPE = struct {
         const width = head_dim / positions.len;
         var parts: [4]TensorRef = undefined;
         for (positions, 0..) |pos, i| {
-            parts[i] = try bld.rope1d(try layer.sliceLast(bld, x, i * width, width), pos, self.base_frequency, 1.0, 1.0);
+            parts[i] = try bld.rope1d(try bld.sliceLastDim(x, i * width, width), pos, self.base_frequency, 1.0, 1.0);
         }
         return bld.concat(parts[0..positions.len], -1);
     }
@@ -226,15 +226,15 @@ pub const Attention = struct {
         const v = if (self.v_proj) |p| try layer.at(p, "v_proj").forward(bld, x) else null;
 
         // Batch and sequence carry over as authored, so a free axis stays free.
-        const dims = try layer.Dims.of(bld, q);
-        if (dims.len < 2) return Error.InvalidArgument;
-        const batch = dims.buf[0];
-        const seq: Dim = if (dims.len >= 3) dims.buf[1] else .{ .size = 1 };
-        const kv_shape = [_]Dim{ batch, seq, .{ .size = self.kv_heads }, .{ .size = self.head_dim } };
+        const dims = try bld.dims(q);
+        if (dims.rank < 2) return Error.InvalidArgument;
+        const batch = dims.axes[0];
+        const seq: Dim = if (dims.rank >= 3) dims.axes[1] else .fixed(1);
+        const kv_shape = [_]Dim{ batch, seq, .fixed(self.kv_heads), .fixed(self.head_dim) };
         return .{
-            .q = try layer.reshape(bld, q, &.{ batch, seq, .{ .size = self.heads }, .{ .size = self.head_dim } }),
-            .k = if (k) |t| try layer.reshape(bld, t, &kv_shape) else null,
-            .v = if (v) |t| try layer.reshape(bld, t, &kv_shape) else null,
+            .q = try bld.reshapeDims(q, &.{ batch, seq, .fixed(self.heads), .fixed(self.head_dim) }),
+            .k = if (k) |t| try bld.reshapeDims(t, &kv_shape) else null,
+            .v = if (v) |t| try bld.reshapeDims(t, &kv_shape) else null,
         };
     }
 
@@ -255,10 +255,10 @@ pub const Attention = struct {
         defer layer.leave(bld, scope);
         const out = try bld.attention(q, k, v, .{ .query_positions = query_positions, .kv_lengths = kv_lengths }, self.scale, self.window, self.attn_logits_soft_cap);
         // Heads merge back into one feature axis; batch and time carry over.
-        const dims = try layer.Dims.of(bld, out);
+        const dims = try bld.dims(out);
         const shape = try layer.shapeOf(bld, out);
-        if (dims.len != 4) return Error.InvalidArgument;
-        const flat = try layer.reshape(bld, out, &.{ dims.buf[0], dims.buf[1], .{ .size = shape[2] * shape[3] } });
+        if (dims.rank != 4) return Error.InvalidArgument;
+        const flat = try bld.reshapeDims(out, &.{ dims.axes[0], dims.axes[1], .fixed(shape[2] * shape[3]) });
         return layer.at(self.o_proj, "o_proj").forward(bld, flat);
     }
 };
@@ -305,13 +305,13 @@ pub const RelPosSelfAttention = struct {
         const h, const d = try self.heads();
         const scope = try layer.enter(bld, self.name);
         defer layer.leave(bld, scope);
-        const xd = try layer.Dims.of(bld, x);
-        if (xd.len < 2) return Error.InvalidArgument;
-        const head_shape = [_]Dim{ xd.buf[0], xd.buf[1], .{ .size = h }, .{ .size = d } };
+        const xd = try bld.dims(x);
+        if (xd.rank < 2) return Error.InvalidArgument;
+        const head_shape = [_]Dim{ xd.axes[0], xd.axes[1], .fixed(h), .fixed(d) };
         return .{
-            .q = try layer.reshape(bld, try layer.at(self.q_proj, "q_proj").forward(bld, x), &head_shape),
-            .k = try layer.reshape(bld, try layer.at(self.k_proj, "k_proj").forward(bld, x), &head_shape),
-            .v = try layer.reshape(bld, try layer.at(self.v_proj, "v_proj").forward(bld, x), &head_shape),
+            .q = try bld.reshapeDims(try layer.at(self.q_proj, "q_proj").forward(bld, x), &head_shape),
+            .k = try bld.reshapeDims(try layer.at(self.k_proj, "k_proj").forward(bld, x), &head_shape),
+            .v = try bld.reshapeDims(try layer.at(self.v_proj, "v_proj").forward(bld, x), &head_shape),
         };
     }
 
@@ -327,18 +327,18 @@ pub const RelPosSelfAttention = struct {
         // [batch, heads, query, P]: every query against every relative offset.
         const rel = try bld.matmul(try bld.permute(q_v, &.{ 0, 2, 1, 3 }), try layer.weight(bld, self.pos_emb, "pos_emb", null), 1.0);
         const bias: ?TensorRef = if (mask) |m| blk: {
-            const md = try layer.Dims.of(bld, m);
-            if (md.len != 2) return Error.InvalidArgument;
-            break :blk try layer.reshape(bld, m, &.{ .{ .size = 1 }, .{ .size = 1 }, md.buf[0], md.buf[1] });
+            const md = try bld.dims(m);
+            if (md.rank != 2) return Error.InvalidArgument;
+            break :blk try bld.reshapeDims(m, &.{ .fixed(1), .fixed(1), md.axes[0], md.axes[1] });
         } else null;
         const out = try bld.attention(q_u, k, v, .{
             .rel = rel,
             .rel_zero_index = self.relative_zero_index orelse (self.pos_emb.shape[2] / 2),
             .bias = bias,
         }, self.scale, self.window, self.attn_logits_soft_cap);
-        const od = try layer.Dims.of(bld, out);
-        if (od.len < 2) return Error.InvalidArgument;
-        const flat = try layer.reshape(bld, out, &.{ od.buf[0], od.buf[1], .{ .size = h * d } });
+        const od = try bld.dims(out);
+        if (od.rank < 2) return Error.InvalidArgument;
+        const flat = try bld.reshapeDims(out, &.{ od.axes[0], od.axes[1], .fixed(h * d) });
         return layer.at(self.o_proj, "o_proj").forward(bld, flat);
     }
 

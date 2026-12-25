@@ -17,7 +17,7 @@ const section_slot_count = types.section_slot_count;
 const PackageError = types.PackageError;
 const SectionType = types.SectionType;
 const SectionFlags = types.SectionFlags;
-const ShapeTerm = types.ShapeTerm;
+const Dim = types.Dim;
 const DimExpr = types.DimExpr;
 const DimSymbol = types.DimSymbol;
 const Initializer = types.Initializer;
@@ -47,7 +47,7 @@ const freeDimSymbols = types.freeDimSymbols;
 
 /// Parse a `.aion` file and return a `Package`. Everything but the tensor payloads
 /// (and quantized params) is copied out; those stay views of `bytes`, which must
-/// outlive every read of them — a mapped file (`MappedPackage`) is what loading uses.
+/// outlive every read of them.
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) PackageError!Package {
     var pkg: Package = undefined;
     var graph_meta: GraphMeta = undefined;
@@ -310,8 +310,8 @@ fn parseDimExprsSection(allocator: std.mem.Allocator, bytes: []const u8) Package
         const kind = try readIntCursor(bytes, &cursor, u8);
         _ = try readBytes(bytes, &cursor, 3);
         const aux = try readIntCursor(bytes, &cursor, u32);
-        const lhs = try readShapeTerm(bytes, &cursor);
-        const rhs = try readShapeTerm(bytes, &cursor);
+        const lhs = try readDim(bytes, &cursor);
+        const rhs = try readDim(bytes, &cursor);
         slot.* = switch (kind) {
             0 => .{ .symbol = aux },
             1 => .{ .add = .{ .lhs = lhs, .rhs = rhs } },
@@ -387,19 +387,15 @@ fn parseValuesSection(allocator: std.mem.Allocator, bytes: []const u8) PackageEr
     errdefer allocator.free(out);
     for (out) |*slot| {
         const dtype = std.enums.fromInt(DType, try readIntCursor(bytes, &cursor, u8)) orelse return PackageError.InvalidFormat;
-        const rank = try readIntCursor(bytes, &cursor, u8);
         const source = std.enums.fromInt(ValueSource, try readIntCursor(bytes, &cursor, u8)) orelse return PackageError.InvalidFormat;
-        _ = try readIntCursor(bytes, &cursor, u8);
+        _ = try readIntCursor(bytes, &cursor, u16);
         const init_index_raw = try readIntCursor(bytes, &cursor, u32);
-        const shape_term_count = std.math.cast(usize, try readIntCursor(bytes, &cursor, u32)) orelse return PackageError.InvalidFormat;
-        const shape_terms = allocator.alloc(ShapeTerm, shape_term_count) catch return PackageError.OutOfMemory;
-        errdefer allocator.free(shape_terms);
-        for (shape_terms) |*term| term.* = try readShapeTerm(bytes, &cursor);
+        const dims = try readDims(allocator, bytes, &cursor);
+        errdefer allocator.free(dims);
         slot.* = .{
             .dtype = dtype,
-            .rank = rank,
             .source = source,
-            .shape_terms = shape_terms,
+            .dims = dims,
             .initializer_index = if (init_index_raw == invalid_index) null else init_index_raw,
         };
     }
@@ -548,8 +544,7 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             const ceil_raw = try readIntCursor(bytes, &cursor, u8);
             if (ceil_raw > 1) return PackageError.InvalidFormat;
             opts.ceil_mode = ceil_raw != 0;
-            // aion 0.0.6 and earlier only pooled by max, and wrote no kind.
-            if (cursor < bytes.len) opts.kind = try readEnumCursor(bytes, &cursor, @TypeOf(opts.kind));
+            opts.kind = try readEnumCursor(bytes, &cursor, @TypeOf(opts.kind));
             break :blk .{ .Pool2D = opts };
         },
         .Conv2D => .{ .Conv2D = .{
@@ -564,16 +559,10 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             .pad_mode = try readEnumCursor(bytes, &cursor, PadMode),
             .groups = try readSizeCursor(bytes, &cursor),
         } },
-        .LayerNorm => blk: {
-            const eps = try readIntCursor(bytes, &cursor, f32);
-            const attr = try readSymbolicAttr(allocator, bytes, &cursor);
-            break :blk .{ .LayerNorm = .{ .eps = eps, .normalized_shape = attr.sizes, .free_dims = attr.free_dims } };
-        },
-        .RMSNorm => blk: {
-            const eps = try readIntCursor(bytes, &cursor, f32);
-            const attr = try readSymbolicAttr(allocator, bytes, &cursor);
-            break :blk .{ .RMSNorm = .{ .eps = eps, .normalized_shape = attr.sizes, .free_dims = attr.free_dims } };
-        },
+        inline .LayerNorm, .RMSNorm => |tag| @unionInit(NodeOp, @tagName(tag), .{
+            .eps = try readIntCursor(bytes, &cursor, f32),
+            .normalized_shape = try readSizeArray(allocator, bytes, &cursor),
+        }),
         .Attention => blk: {
             const scale = try readIntCursor(bytes, &cursor, f32);
             const window = try readWindow(bytes, &cursor);
@@ -605,8 +594,7 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             .center = (try readIntCursor(bytes, &cursor, u8)) != 0,
         } },
         .ArgMax => .{ .ArgMax = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
-        // aion 0.0.6 and earlier only scattered one row, and wrote no payload.
-        .Scatter => .{ .Scatter = if (bytes.len == 0) .{ .axis = 0, .batch_dims = 0 } else .{
+        .Scatter => .{ .Scatter = .{
             .axis = try readIntCursor(bytes, &cursor, i32),
             .batch_dims = try readSizeCursor(bytes, &cursor),
         } },
@@ -625,11 +613,8 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
         } },
         .SequenceAppend => .SequenceAppend,
         .Cast => .{ .Cast = .{ .to_dtype = try readEnumCursor(bytes, &cursor, DType) } },
-        .ViewReshape => blk: {
-            const attr = try readSymbolicAttr(allocator, bytes, &cursor);
-            break :blk .{ .ViewReshape = .{ .new_shape = attr.sizes, .free_dims = attr.free_dims } };
-        },
-        .ViewSqueeze => .{ .ViewSqueeze = .{ .axis = if ((try readIntCursor(bytes, &cursor, u8)) != 0) try readIntCursor(bytes, &cursor, i32) else null } },
+        .ViewReshape => .{ .ViewReshape = .{ .new_shape = try readDims(allocator, bytes, &cursor) } },
+        .ViewSqueeze => .{ .ViewSqueeze = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
         .ViewUnsqueeze => .{ .ViewUnsqueeze = .{ .axis = try readIntCursor(bytes, &cursor, i32) } },
         .ViewPermute => .{ .ViewPermute = .{ .perm = try readSizeArray(allocator, bytes, &cursor) } },
         .Pad => blk: {
@@ -640,9 +625,9 @@ fn parseNodeOp(allocator: std.mem.Allocator, kind: NodeOpKind, bytes: []const u8
             break :blk .{ .Pad = .{ .before = before, .after = after, .mode = try readEnumCursor(bytes, &cursor, PadMode) } };
         },
         .ViewSliceND => blk: {
-            const starts = try readSizeArray(allocator, bytes, &cursor);
-            const attr = try readSymbolicAttr(allocator, bytes, &cursor);
-            break :blk .{ .ViewSliceND = .{ .starts = starts, .lens = attr.sizes, .free_dims = attr.free_dims } };
+            const starts = try readDims(allocator, bytes, &cursor);
+            errdefer allocator.free(starts);
+            break :blk .{ .ViewSliceND = .{ .starts = starts, .lens = try readDims(allocator, bytes, &cursor) } };
         },
     };
     if (cursor != bytes.len) return PackageError.InvalidFormat;
@@ -776,41 +761,12 @@ fn parseGraphMetaSection(bytes: []const u8) PackageError!GraphMeta {
     return meta;
 }
 
-/// An op's shape attribute, read as the (sizes, symbols) pair `graph.Op` carries.
-///
-/// The file stores each axis as a `ShapeTerm`: a constant, or an expression index for a
-/// free axis. A free axis therefore has no recorded size, and its placeholder is 0 —
-/// `Template.specialize` overwrites it before inference (see `graph.Op`'s `symbols`).
-/// `free_dims` comes back empty when every axis is fixed, which is the common case.
-fn readSymbolicAttr(allocator: std.mem.Allocator, bytes: []const u8, cursor: *usize) PackageError!struct {
-    sizes: []const usize,
-    free_dims: []const ?u32,
-} {
+fn readDims(allocator: std.mem.Allocator, bytes: []const u8, cursor: *usize) PackageError![]Dim {
     const count = std.math.cast(usize, try readIntCursor(bytes, cursor, u32)) orelse return PackageError.InvalidFormat;
-    const sizes = allocator.alloc(usize, count) catch return PackageError.OutOfMemory;
-    errdefer allocator.free(sizes);
-    const free_dims = allocator.alloc(?u32, count) catch return PackageError.OutOfMemory;
-    errdefer allocator.free(free_dims);
-
-    var any_free = false;
-    for (sizes, free_dims) |*size, *free_dim| {
-        switch (try readShapeTerm(bytes, cursor)) {
-            .constant => |c| {
-                size.* = std.math.cast(usize, c) orelse return PackageError.InvalidFormat;
-                free_dim.* = null;
-            },
-            .expr => |e| {
-                size.* = 0;
-                free_dim.* = e;
-                any_free = true;
-            },
-        }
-    }
-    if (!any_free) {
-        allocator.free(free_dims);
-        return .{ .sizes = sizes, .free_dims = &.{} };
-    }
-    return .{ .sizes = sizes, .free_dims = free_dims };
+    const out = allocator.alloc(Dim, count) catch return PackageError.OutOfMemory;
+    errdefer allocator.free(out);
+    for (out) |*d| d.* = try readDim(bytes, cursor);
+    return out;
 }
 
 /// A size stored as u64 and held as `usize`, which is what the graph's ops use.
@@ -834,13 +790,14 @@ fn readSizeArray(allocator: std.mem.Allocator, bytes: []const u8, cursor: *usize
     return out;
 }
 
-fn readShapeTerm(bytes: []const u8, cursor: *usize) PackageError!ShapeTerm {
+/// A fixed length's size, or a free one's formula.
+fn readDim(bytes: []const u8, cursor: *usize) PackageError!Dim {
     const kind = try readIntCursor(bytes, cursor, u8);
     _ = try readBytes(bytes, cursor, 7);
     const payload = try readIntCursor(bytes, cursor, u64);
     return switch (kind) {
-        0 => .{ .constant = payload },
-        1 => .{ .expr = std.math.cast(u32, payload) orelse return PackageError.InvalidFormat },
+        0 => .fixed(std.math.cast(usize, payload) orelse return PackageError.InvalidFormat),
+        1 => .{ .size = 0, .formula = std.math.cast(u32, payload) orelse return PackageError.InvalidFormat },
         else => return PackageError.InvalidFormat,
     };
 }
@@ -878,20 +835,4 @@ fn readIntCursor(bytes: []const u8, cursor: *usize, comptime T: type) PackageErr
 fn sliceAt(bytes: []const u8, start: usize, len: usize) PackageError![]const u8 {
     if (start > bytes.len or len > bytes.len - start) return PackageError.InvalidFormat;
     return bytes[start .. start + len];
-}
-
-test "a scatter without a payload, as aion 0.0.6 wrote it, writes a row" {
-    const parsed = try parseNodeOp(std.testing.allocator, .Scatter, &.{});
-    try std.testing.expectEqual(0, parsed.op.Scatter.axis);
-    try std.testing.expectEqual(0, parsed.op.Scatter.batch_dims);
-}
-
-test "a pool node without a kind, as aion 0.0.6 wrote it, pools by max" {
-    var bytes: [10 * 8 + 1]u8 = @splat(0);
-    // Kernel, stride and dilation of one; no padding, no ceil mode.
-    for (0..6) |i| bytes[i * 8] = 1;
-    const parsed = try parseNodeOp(std.testing.allocator, .Pool2D, &bytes);
-    try std.testing.expectEqual(.max, parsed.op.Pool2D.kind);
-    const avg = try parseNodeOp(std.testing.allocator, .Pool2D, &(bytes ++ .{1}));
-    try std.testing.expectEqual(.avg, avg.op.Pool2D.kind);
 }

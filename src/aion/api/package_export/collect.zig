@@ -120,21 +120,8 @@ pub fn collectInputRoles(
     return out;
 }
 
-const max_rank: usize = 8;
-
-fn setAttrSymbols(op: *package_file.NodeOp, symbols: []const ?u32) void {
-    switch (op.*) {
-        .LayerNorm => |*a| a.free_dims = symbols,
-        .RMSNorm => |*a| a.free_dims = symbols,
-        .ViewReshape => |*a| a.free_dims = symbols,
-        .ViewSliceND => |*a| a.free_dims = symbols,
-        else => {},
-    }
-}
-
 /// Copy a graph's nodes into owned records. The op type is the graph's own, so this is a
-/// deep copy of the slice attributes plus the view symbols the Builder recorded — not a
-/// conversion.
+/// deep copy of the slice attributes, not a conversion.
 fn collectNodeSlice(allocator: std.mem.Allocator, nodes: []const graph_mod.Node) ![]package_file.NodeRecord {
     const out = try allocator.alloc(package_file.NodeRecord, nodes.len);
     errdefer allocator.free(out);
@@ -161,14 +148,14 @@ fn collectNodeSlice(allocator: std.mem.Allocator, nodes: []const graph_mod.Node)
 /// that does not outlive the export).
 fn cloneOpOwned(allocator: std.mem.Allocator, op: graph_mod.Op) !package_file.NodeOp {
     var out = op;
-    if (graph_mod.symbolicAttr(&out)) |attr| {
-        const sizes = try allocator.dupe(usize, attr.sizes);
-        const symbols: []const ?u32 = if (attr.free_dims.len == 0) &.{} else try allocator.dupe(?u32, attr.free_dims);
-        setAttrSizes(&out, sizes);
-        setAttrSymbols(&out, symbols);
-    }
     switch (out) {
-        .ViewSliceND => |*sl| sl.starts = try allocator.dupe(usize, sl.starts),
+        inline .LayerNorm, .RMSNorm => |*ln| ln.normalized_shape = try allocator.dupe(usize, ln.normalized_shape),
+        .ViewReshape => |*vr| vr.new_shape = try allocator.dupe(graph_mod.Dim, vr.new_shape),
+        .ViewSliceND => |*sl| {
+            sl.starts = try allocator.dupe(graph_mod.Dim, sl.starts);
+            errdefer allocator.free(sl.starts);
+            sl.lens = try allocator.dupe(graph_mod.Dim, sl.lens);
+        },
         .ViewPermute => |*pm| pm.perm = try allocator.dupe(usize, pm.perm),
         .Pad => |*pd| {
             pd.before = try allocator.dupe(usize, pd.before);
@@ -178,16 +165,6 @@ fn cloneOpOwned(allocator: std.mem.Allocator, op: graph_mod.Op) !package_file.No
         else => {},
     }
     return out;
-}
-
-fn setAttrSizes(op: *package_file.NodeOp, sizes: []const usize) void {
-    switch (op.*) {
-        .LayerNorm => |*a| a.normalized_shape = sizes,
-        .RMSNorm => |*a| a.normalized_shape = sizes,
-        .ViewReshape => |*a| a.new_shape = sizes,
-        .ViewSliceND => |*a| a.lens = sizes,
-        else => {},
-    }
 }
 
 pub fn collectNodes(allocator: std.mem.Allocator, graph: *graph_mod.Graph) ![]package_file.NodeRecord {
@@ -229,7 +206,7 @@ fn findNamedValueByValueId(named_values: []const package_file.NamedValue, value:
 }
 
 pub fn freeValues(allocator: std.mem.Allocator, values: []package_file.ValueRecord) void {
-    for (values) |value| allocator.free(value.shape_terms);
+    for (values) |value| allocator.free(value.dims);
     allocator.free(values);
 }
 

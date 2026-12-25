@@ -202,7 +202,7 @@ fn newModelHandle(ctx: *AionContext, model: api.Model, out_model: *?*AionModel) 
 
 fn mapError(err: anyerror) AionStatus {
     return switch (err) {
-        error.InvalidArgument, error.InvalidGraph, error.RankMismatch, error.ShapeMismatch, error.DTypeMismatch, error.EmptyDimension, error.InvalidKernel, error.InvalidStride, error.InvalidDilation, error.InvalidPadding, error.ShapeOverflow, error.EmptyOutput => .AION_INVALID_ARGUMENT,
+        error.InvalidArgument, error.InvalidGraph, error.RankMismatch, error.ShapeMismatch, error.DTypeMismatch, error.EmptyDimension, error.InvalidKernel, error.InvalidStride, error.InvalidDilation, error.InvalidPadding, error.InvalidLength, error.EmptyOutput => .AION_INVALID_ARGUMENT,
         error.OutOfMemory => .AION_OUT_OF_MEMORY,
         error.Unsupported => .AION_UNSUPPORTED,
         error.UnsupportedVersion => .AION_UNSUPPORTED,
@@ -859,6 +859,51 @@ fn modelLoadPathAbsolute(
     return loadModelImpl(ctx_opt, path, true, opts, out_model);
 }
 
+/// Load the package in `bytes`, used in place where it can be. `release(owner)` runs
+/// exactly once whatever comes of the call; without one the bytes outlive the model.
+pub export fn aion_model_load_bytes(
+    ctx_opt: ?*AionContext,
+    bytes: ?[*]const u8,
+    len: usize,
+    release: ?api.Release,
+    owner: ?*anyopaque,
+    opts_opt: ?*const AionLoadModelOptions,
+    out_model: ?*?*AionModel,
+) callconv(.c) AionStatus {
+    beginCall("model_load_bytes");
+    return endCall(modelLoadBytes(ctx_opt, bytes, len, release orelse keepBytes, owner, opts_opt, out_model));
+}
+
+fn keepBytes(_: ?*anyopaque) callconv(.c) void {}
+
+fn modelLoadBytes(
+    ctx_opt: ?*AionContext,
+    bytes: ?[*]const u8,
+    len: usize,
+    release: api.Release,
+    owner: ?*anyopaque,
+    opts_opt: ?*const AionLoadModelOptions,
+    out_model: ?*?*AionModel,
+) AionStatus {
+    if (out_model) |out| out.* = null;
+    if (ctx_opt == null or bytes == null or out_model == null) {
+        release(owner);
+        return .AION_INVALID_ARGUMENT;
+    }
+    const opts = loadOptionsFromC(opts_opt) orelse {
+        release(owner);
+        return .AION_INVALID_ARGUMENT;
+    };
+    const ctx = ctx_opt.?;
+    ctx.enter();
+    defer ctx.leave();
+    const model = ctx.ctx.loadModelBytes(bytes.?[0..len], owner, release, opts) catch |e| {
+        setLastError(e);
+        return mapError(e);
+    };
+    return newModelHandle(ctx, model, out_model.?);
+}
+
 /// Drop the caller's reference. The model goes once its sessions are gone too.
 pub export fn aion_model_destroy(m_opt: ?*AionModel) callconv(.c) void {
     const m: *AionModel = m_opt orelse return;
@@ -952,8 +997,40 @@ fn modelInputRank(m_opt: ?*const AionModel, index: usize, out_rank: ?*usize) Aio
     if (out_rank == null) return .AION_INVALID_ARGUMENT;
     const sigs = m.model.inputNames();
     if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
-    out_rank.?.* = @as(usize, sigs[index].rank);
+    out_rank.?.* = sigs[index].dims.len;
     return .AION_OK;
+}
+
+/// The lengths of an input's axes. A free one's size is 0: a run gives it one.
+pub export fn aion_model_input_dims(m_opt: ?*const AionModel, index: usize, out_dims: [*c]AionDim, out_rank: usize) callconv(.c) AionStatus {
+    beginCall("model_input_dims");
+    const m: *const AionModel = m_opt orelse return endCall(.AION_INVALID_ARGUMENT);
+    return endCall(modelDims(m.model.inputNames(), index, out_dims, out_rank));
+}
+
+/// The lengths of an output's axes, a free one as a formula over the inputs'.
+pub export fn aion_model_output_dims(m_opt: ?*const AionModel, index: usize, out_dims: [*c]AionDim, out_rank: usize) callconv(.c) AionStatus {
+    beginCall("model_output_dims");
+    const m: *const AionModel = m_opt orelse return endCall(.AION_INVALID_ARGUMENT);
+    return endCall(modelDims(m.model.outputNames(), index, out_dims, out_rank));
+}
+
+fn modelDims(sigs: []const api.SignatureInfo, index: usize, out_dims: [*c]AionDim, out_rank: usize) AionStatus {
+    if (out_dims == null) return .AION_INVALID_ARGUMENT;
+    if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
+    const dims = sigs[index].dims;
+    if (out_rank != dims.len) return fail(.AION_INVALID_ARGUMENT, "out_rank {d}, but the rank is {d}", .{ out_rank, dims.len });
+    for (dims, out_dims[0..out_rank]) |d, *out| {
+        out.* = .of(d);
+        if (d.formula != null) out.size = 0;
+    }
+    return .AION_OK;
+}
+
+pub export fn aion_model_dim_text(m_opt: ?*const AionModel, dim: AionDim, buf: [*c]u8, cap: usize, out_len: ?*usize) callconv(.c) AionStatus {
+    beginCall("model_dim_text");
+    const m: *const AionModel = m_opt orelse return endCall(.AION_INVALID_ARGUMENT);
+    return endCall(dimText(&m.model, dim, buf, cap, out_len));
 }
 
 pub export fn aion_model_output_dtype(m_opt: ?*const AionModel, index: usize, out_dtype: ?*AionDType) callconv(.c) AionStatus {
@@ -980,7 +1057,7 @@ fn modelOutputRank(m_opt: ?*const AionModel, index: usize, out_rank: ?*usize) Ai
     if (out_rank == null) return .AION_INVALID_ARGUMENT;
     const sigs = m.model.outputNames();
     if (index >= sigs.len) return fail(.AION_INVALID_ARGUMENT, "index {d}, but there are {d}", .{ index, sigs.len });
-    out_rank.?.* = @as(usize, sigs[index].rank);
+    out_rank.?.* = sigs[index].dims.len;
     return .AION_OK;
 }
 
@@ -1410,10 +1487,10 @@ pub const AionOpAttr = extern union {
     rope1d: extern struct { base_frequency: f32, scale_factor: f32, rope_proportion: f32 },
     reduce: extern struct { op: AionReduceOp, axis: i32, has_axis: u8 },
     concat: extern struct { axis: i32 },
-    reshape: extern struct { shape: [*c]const usize, shape_len: usize, shape_symbols: [*c]const [*c]const u8 },
+    reshape: extern struct { shape: [*c]const AionDim, shape_len: usize },
     squeeze: extern struct { axis: i32, has_axis: u8 },
     unsqueeze: extern struct { axis: i32 },
-    slice: extern struct { starts: [*c]const usize, lens: [*c]const usize, len: usize, len_symbols: [*c]const [*c]const u8 },
+    slice: extern struct { starts: [*c]const AionDim, lens: [*c]const AionDim, len: usize },
     stft: extern struct { n_fft: usize, hop_length: usize, center: u8 },
     cast: extern struct { to_dtype: AionDType },
     argmax: extern struct { axis: i32 },
@@ -1512,12 +1589,6 @@ fn padModeFromC(m: AionPadMode) types.PadMode {
         .AION_PAD_ZERO => .zero,
         .AION_PAD_REFLECT => .reflect,
     };
-}
-
-/// A C string pointer (possibly null) from a symbol array -> optional slice.
-fn cStrOrNull(s: [*c]const u8) ?[]const u8 {
-    if (s == null) return null;
-    return std.mem.span(@as([*:0]const u8, @ptrCast(s)));
 }
 
 fn roleKindFromC(k: AionInputRoleKind) pkg_types.InputRoleKind {
@@ -1643,8 +1714,8 @@ const LentWeight = struct {
     managed: *DLManagedTensorVersioned,
     armed: bool = true,
 
-    fn release(ctx: *anyopaque) void {
-        const self: *LentWeight = @ptrCast(@alignCast(ctx));
+    fn release(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *LentWeight = @ptrCast(@alignCast(ctx.?));
         if (self.armed) releaseManaged(self.managed);
         library_allocator.destroy(self);
     }
@@ -2007,72 +2078,120 @@ fn builderValueShape(b_opt: ?*const AionBuilder, value: AionValueId, out_dims: [
     return .AION_OK;
 }
 
-/// The dim symbol on `value`'s `axis`, if that axis is free.
-///
-/// Writes the NUL-terminated name into `buf` (truncated to `cap`) and its full
-/// length into `out_len`, like the other string readers. An axis with a fixed size
-/// yields an empty name and length 0 — a normal answer, not an error.
-///
-/// This is how a binding builds a shape that keeps its input's free axes without
-/// re-tracking symbols on its own side: ask, then pass the answer back to a view op.
-pub export fn aion_builder_value_dim_symbol(
-    b_opt: ?*const AionBuilder,
-    value: AionValueId,
-    axis: usize,
-    buf: [*c]u8,
-    cap: usize,
-    out_len: ?*usize,
-) callconv(.c) AionStatus {
-    beginCall("builder_value_dim_symbol");
-    return endCall(builderValueDimSymbol(b_opt, value, axis, buf, cap, out_len));
+/// One axis's length. `formula` is 0 for a fixed one, else one more than the index of
+/// the builder's formula for it, so a zeroed struct with a size is a fixed length.
+pub const AionDim = extern struct {
+    size: usize,
+    formula: u32,
+
+    fn of(d: Dim) AionDim {
+        return .{ .size = d.size, .formula = if (d.formula) |f| f + 1 else 0 };
+    }
+
+    fn dim(self: AionDim) Dim {
+        return .{ .size = self.size, .formula = if (self.formula == 0) null else self.formula - 1 };
+    }
+};
+
+const Dim = api.Dim;
+
+fn dimsFromC(buf: *[8]Dim, in_dims: [*c]const AionDim, len: usize) api.Builder.Error![]const Dim {
+    if (in_dims == null or len > buf.len) return api.Builder.Error.InvalidArgument;
+    for (in_dims[0..len], buf[0..len]) |d, *out| out.* = d.dim();
+    return buf[0..len];
 }
 
-fn builderValueDimSymbol(
-    b_opt: ?*const AionBuilder,
-    value: AionValueId,
-    axis: usize,
-    buf: [*c]u8,
-    cap: usize,
-    out_len: ?*usize,
-) AionStatus {
+pub const AionDimOp = enum(c_int) {
+    AION_DIM_ADD = 0,
+    AION_DIM_SUB = 1,
+    AION_DIM_MUL = 2,
+    AION_DIM_FLOOR_DIV = 3,
+    AION_DIM_MAX = 4,
+};
+
+/// The lengths of `value`'s axes: a binding rebuilds a shape out of these, and an axis
+/// that is free stays so.
+pub export fn aion_builder_value_dims(b_opt: ?*const AionBuilder, value: AionValueId, out_dims: [*c]AionDim, out_rank: usize) callconv(.c) AionStatus {
+    beginCall("builder_value_dims");
+    return endCall(builderValueDims(b_opt, value, out_dims, out_rank));
+}
+
+fn builderValueDims(b_opt: ?*const AionBuilder, value: AionValueId, out_dims: [*c]AionDim, out_rank: usize) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
     const owner = b.owner;
     owner.enter();
     defer owner.leave();
-    const dim = b.builder.dimAt(vref(value), axis) catch return .AION_INVALID_ARGUMENT;
-    copyStringToBuf(switch (dim) {
-        .size => "",
-        .symbol => |s| s,
-    }, buf, cap, out_len);
+    if (out_dims == null) return .AION_INVALID_ARGUMENT;
+    const dims = b.builder.dims(vref(value)) catch return .AION_INVALID_ARGUMENT;
+    if (out_rank != dims.rank) return fail(.AION_INVALID_ARGUMENT, "out_rank {d}, but the rank is {d}", .{ out_rank, dims.rank });
+    for (dims.slice(), out_dims[0..out_rank]) |d, *out| out.* = .of(d);
     return .AION_OK;
 }
 
-/// The authoring placeholder size of a declared dim symbol.
-///
-/// A free axis still needs a concrete size to author with; this is where a caller
-/// that wants to build a symbolic view dim gets one, so the placeholder is only
-/// ever recorded in one place — the builder that took the declaration.
-pub export fn aion_builder_symbol_size(
-    b_opt: ?*const AionBuilder,
-    name: ?[*:0]const u8,
-    out_size: ?*usize,
-) callconv(.c) AionStatus {
-    beginCall("builder_symbol_size");
-    return endCall(builderSymbolSize(b_opt, name, out_size));
+/// The free length some input declared as `name`.
+pub export fn aion_builder_dim_named(b_opt: ?*const AionBuilder, name: ?[*:0]const u8, out_dim: ?*AionDim) callconv(.c) AionStatus {
+    beginCall("builder_dim_named");
+    return endCall(builderDimNamed(b_opt, name, out_dim));
 }
 
-fn builderSymbolSize(
-    b_opt: ?*const AionBuilder,
-    name: ?[*:0]const u8,
-    out_size: ?*usize,
-) AionStatus {
+fn builderDimNamed(b_opt: ?*const AionBuilder, name: ?[*:0]const u8, out_dim: ?*AionDim) AionStatus {
     const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
     const owner = b.owner;
     owner.enter();
     defer owner.leave();
-    if (name == null or out_size == null) return .AION_INVALID_ARGUMENT;
-    // Undeclared is a caller error, same as it is on the Zig side.
-    out_size.?.* = b.builder.symbolSize(std.mem.span(name.?)) orelse return .AION_INVALID_ARGUMENT;
+    const out = out_dim orelse return .AION_INVALID_ARGUMENT;
+    const text = std.mem.span(name orelse return .AION_INVALID_ARGUMENT);
+    out.* = .of(b.builder.dimNamed(text) orelse return fail(.AION_INVALID_ARGUMENT, "no input declares a dynamic axis \"{s}\"", .{text}));
+    return .AION_OK;
+}
+
+pub export fn aion_builder_dim_op(b_opt: ?*AionBuilder, op: AionDimOp, lhs: AionDim, rhs: AionDim, out_dim: ?*AionDim) callconv(.c) AionStatus {
+    beginCall("builder_dim_op");
+    return endCall(builderDimOp(b_opt, op, lhs, rhs, out_dim));
+}
+
+fn builderDimOp(b_opt: ?*AionBuilder, op: AionDimOp, lhs: AionDim, rhs: AionDim, out_dim: ?*AionDim) AionStatus {
+    const b: *AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
+    const out = out_dim orelse return .AION_INVALID_ARGUMENT;
+    out.* = .of(b.builder.dimOp(switch (op) {
+        .AION_DIM_ADD => .add,
+        .AION_DIM_SUB => .sub,
+        .AION_DIM_MUL => .mul,
+        .AION_DIM_FLOOR_DIV => .floor_div,
+        .AION_DIM_MAX => .max,
+    }, lhs.dim(), rhs.dim()) catch |e| {
+        setLastError(e);
+        return mapError(e);
+    });
+    return .AION_OK;
+}
+
+/// `dim` the way it would be typed, `(T + 1) // 2`, read like the other strings.
+pub export fn aion_builder_dim_text(b_opt: ?*const AionBuilder, dim: AionDim, buf: [*c]u8, cap: usize, out_len: ?*usize) callconv(.c) AionStatus {
+    beginCall("builder_dim_text");
+    return endCall(builderDimText(b_opt, dim, buf, cap, out_len));
+}
+
+fn builderDimText(b_opt: ?*const AionBuilder, dim: AionDim, buf: [*c]u8, cap: usize, out_len: ?*usize) AionStatus {
+    const b: *const AionBuilder = b_opt orelse return .AION_INVALID_ARGUMENT;
+    const owner = b.owner;
+    owner.enter();
+    defer owner.leave();
+    return dimText(&b.builder, dim, buf, cap, out_len);
+}
+
+/// `dim` as text, from the builder or the model whose formulas it is over.
+fn dimText(source: anytype, dim: AionDim, buf: [*c]u8, cap: usize, out_len: ?*usize) AionStatus {
+    var text: std.Io.Writer.Allocating = .init(library_allocator);
+    defer text.deinit();
+    source.writeDim(dim.dim(), &text.writer) catch |e| {
+        setLastError(e);
+        return mapError(e);
+    };
+    copyStringToBuf(text.written(), buf, cap, out_len);
     return .AION_OK;
 }
 
@@ -2226,16 +2345,8 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
         },
         .AION_OP_RESHAPE => blk: {
             try need(n, 1, spec.inputs);
-            if (spec.attr.reshape.shape == null) return api.Builder.Error.InvalidArgument;
-            const shp = spec.attr.reshape.shape[0..spec.attr.reshape.shape_len];
-            const syms = spec.attr.reshape.shape_symbols;
-            if (syms != null) {
-                if (shp.len > 8) return api.Builder.Error.InvalidArgument;
-                var buf: [8]?[]const u8 = undefined;
-                for (0..shp.len) |i| buf[i] = cStrOrNull(syms[i]);
-                break :blk try bld.reshapeSym(in(spec, 0), shp, buf[0..shp.len]);
-            }
-            break :blk try bld.reshape(in(spec, 0), shp);
+            var buf: [8]Dim = undefined;
+            break :blk try bld.reshapeDims(in(spec, 0), try dimsFromC(&buf, spec.attr.reshape.shape, spec.attr.reshape.shape_len));
         },
         .AION_OP_SQUEEZE => blk: {
             try need(n, 1, spec.inputs);
@@ -2260,18 +2371,10 @@ fn builderOpImpl(b: *AionBuilder, spec: *const AionOpSpec) api.Builder.Error!Aio
         },
         .AION_OP_SLICE => blk: {
             try need(n, 1, spec.inputs);
-            if (spec.attr.slice.starts == null or spec.attr.slice.lens == null) return api.Builder.Error.InvalidArgument;
-            const len = spec.attr.slice.len;
-            const starts = spec.attr.slice.starts[0..len];
-            const lens = spec.attr.slice.lens[0..len];
-            const syms = spec.attr.slice.len_symbols;
-            if (syms != null) {
-                if (len > 8) return api.Builder.Error.InvalidArgument;
-                var buf: [8]?[]const u8 = undefined;
-                for (0..len) |i| buf[i] = cStrOrNull(syms[i]);
-                break :blk try bld.sliceSym(in(spec, 0), starts, lens, buf[0..len]);
-            }
-            break :blk try bld.slice(in(spec, 0), starts, lens);
+            const a = spec.attr.slice;
+            var starts: [8]Dim = undefined;
+            var lens: [8]Dim = undefined;
+            break :blk try bld.sliceDims(in(spec, 0), try dimsFromC(&starts, a.starts, a.len), try dimsFromC(&lens, a.lens, a.len));
         },
         .AION_OP_RFFT => blk: {
             try need(n, 1, spec.inputs);

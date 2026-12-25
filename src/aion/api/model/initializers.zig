@@ -28,7 +28,7 @@ pub fn importParams(
         const init_idx: u32 = value.initializer_index orelse return error.InvalidArgument;
         if (init_idx >= package.initializers.len) return error.InvalidArgument;
         const init = package.initializers[init_idx];
-        const tid = try createInitializerTensor(allocator, store, package, value, init, mapping);
+        const tid = try createInitializerTensor(store, value, init, mapping);
         store.trackHolders(tid);
         out.set(@intCast(value_idx), tid);
     }
@@ -37,31 +37,19 @@ pub fn importParams(
 
 /// The store tensor for one initializer value, sized from its record.
 fn createInitializerTensor(
-    allocator: std.mem.Allocator,
     store: *types_mod.StorageManager,
-    package: *const types_mod.Package,
     value: package_file.ValueRecord,
     init: package_file.Initializer,
     mapping: *storage_mod.SharedBytes,
 ) api_errors.LoadError!types_mod.TensorId {
-    const shape = try resolveConstShape(allocator, package, value);
-    defer allocator.free(shape);
+    var buf: [manager_mod.max_rank]usize = undefined;
+    const shape = buf[0..value.dims.len];
+    for (value.dims, shape) |d, *size| size.* = d.size;
     const quant_axis: u8 = switch (init.encoding) {
         .plain => 0,
         .quantized => |q| try quantAxisToU8(q.quant_axis, shape.len),
     };
     return store.createSharedTensor(value.dtype, shape, init.data.bytes, mapping, .{ .quant_axis = quant_axis });
-}
-
-fn resolveConstShape(
-    allocator: std.mem.Allocator,
-    pkg: *const types_mod.Package,
-    value: package_file.ValueRecord,
-) api_errors.LoadError![]usize {
-    const zero_symbols = try allocator.alloc(?u64, pkg.dim_symbols.len);
-    defer allocator.free(zero_symbols);
-    @memset(zero_symbols, null);
-    return package_file.resolveShapeTerms(allocator, pkg, value.shape_terms, zero_symbols);
 }
 
 fn quantAxisToU8(raw: i32, rank: usize) error{InvalidArgument}!u8 {

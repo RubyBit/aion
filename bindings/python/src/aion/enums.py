@@ -86,6 +86,14 @@ class AionBinaryOp(IntEnum):
     AION_BINARY_MIN = 12
 
 
+class AionDimOp(IntEnum):
+    AION_DIM_ADD = 0
+    AION_DIM_SUB = 1
+    AION_DIM_MUL = 2
+    AION_DIM_FLOOR_DIV = 3
+    AION_DIM_MAX = 4
+
+
 class AionReduceOp(IntEnum):
     AION_REDUCE_SUM = 0
     AION_REDUCE_MEAN = 1

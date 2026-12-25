@@ -38,7 +38,7 @@ ffibuilder.cdef("""
 void aionpy_dlpack_capsule_destructor(void* capsule);
 DLManagedTensorVersioned* aionpy_owned_managed(const DLTensor* dl, uintptr_t key);
 void aionpy_owned_discard(DLManagedTensorVersioned* m);
-extern "Python" void aionpy_release_owner(uintptr_t key);
+extern "Python" void aionpy_release_owner(void* key);
 """)
 
 # The destructor of a DLPack capsule this binding exports (`_ffi/dlpack.py`): a
@@ -60,10 +60,10 @@ void aionpy_dlpack_capsule_destructor(void* capsule) {
    tensor with a real deleter: `key` names the Python object that keeps the memory
    alive (`_ffi/dlpack.py`), and the deleter lets it go, from whichever thread the
    core finishes on. So what the core borrows lives exactly as long as it needs. */
-static void aionpy_release_owner(uintptr_t key);
+static void aionpy_release_owner(void* key);
 
 static void aionpy_owned_delete(DLManagedTensorVersioned* m) {
-    aionpy_release_owner((uintptr_t)m->manager_ctx);
+    aionpy_release_owner(m->manager_ctx);
     free(m);
 }
 

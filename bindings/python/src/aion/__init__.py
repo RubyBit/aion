@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from collections.abc import Buffer
+
 from . import nn
 from .builder import Builder, TensorRef
 from .context import Context, get_default_context, reset_default_context
@@ -54,7 +56,7 @@ __version__ = "0.0.7"
 
 
 def load_model(
-    path: str,
+    source: str | Buffer,
     *,
     thread_count: int | None = None,
     lanes: int = 1,
@@ -69,6 +71,8 @@ def load_model(
     plan_cache_budget_bytes: int | None = None,
 ) -> Model:
     """Convenience helper for loading models (open sessions on the result).
+
+    - `source` is an ``.aion`` file's path, or a buffer that holds one (see `Model.load`).
 
     - If `device` is None/`"cpu"`: CPU. With `thread_count` and `lanes` left at
       their defaults, the process-wide default Context is used; otherwise a
@@ -93,7 +97,7 @@ def load_model(
     def _load(ctx: Context, dev: DeviceLike = None) -> Model:
         return Model.load(
             ctx,
-            path,
+            source,
             device=dev,
             cache_capacity=cache_capacity,
             growable=growable,

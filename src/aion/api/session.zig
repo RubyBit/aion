@@ -132,7 +132,7 @@ pub const Session = struct {
         if (any_policy) try store.configureCache(.{ .ram_budget_bytes = std.math.maxInt(usize) });
 
         var total_rank: usize = 0;
-        for (model.input_signatures) |sig| total_rank += sig.rank;
+        for (model.input_signatures) |sig| total_rank += sig.dims.len;
 
         var self: Self = .{
             .allocator = allocator,
@@ -187,7 +187,7 @@ pub const Session = struct {
     /// geometry.
     fn createSlot(store: *StorageManager, sig: types_mod.SignatureInfo) api_errors.ApiError!TensorId {
         const shape: [manager_mod.max_rank]usize = @splat(1);
-        return store.createTensor(sig.dtype, shape[0..@max(sig.rank, 1)], .{ .host_data = false });
+        return store.createTensor(sig.dtype, shape[0..@max(sig.dims.len, 1)], .{ .host_data = false });
     }
 
     fn freeArrays(self: *Self) void {
@@ -267,12 +267,12 @@ pub const Session = struct {
                     "ForeignTensor"
                 else if (t.dtype != sig.dtype)
                     "InputDTypeMismatch"
-                else if (t.shape.len != sig.rank)
+                else if (t.shape.len != sig.dims.len)
                     "InputRankMismatch"
                 else
                     null;
                 if (code) |c| {
-                    diag.recordInput(.{ .code = c, .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_dtype = @tagName(t.dtype), .got_shape = t.shape });
+                    diag.recordInput(.{ .code = c, .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_dtype = @tagName(t.dtype), .got_shape = t.shape });
                     if (std.mem.eql(u8, c, "ForeignTensor")) diag.appendDetail("; the tensor belongs to another context", .{});
                     return error.InvalidArgument;
                 }
@@ -287,12 +287,12 @@ pub const Session = struct {
                 }
                 const code: ?[]const u8 = if (want == null or !view.elem.convertsTo(want.?))
                     "InputDTypeMismatch"
-                else if (view.shape.len != sig.rank)
+                else if (view.shape.len != sig.dims.len)
                     "InputRankMismatch"
                 else
                     null;
                 if (code) |c| {
-                    diag.recordInput(.{ .code = c, .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_dtype = @tagName(view.elem), .got_shape = view.shape });
+                    diag.recordInput(.{ .code = c, .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_dtype = @tagName(view.elem), .got_shape = view.shape });
                     return error.InvalidArgument;
                 }
                 const elem = want.?;
@@ -311,7 +311,7 @@ pub const Session = struct {
                 const meta = try self.store.getConst(id);
                 const t: Tensor = .{ .store = self.store, .id = id, .dtype = sig.dtype, .shape = meta.shape };
                 if (!lendable) t.writeView(self.allocator, view) catch {
-                    diag.recordInput(.{ .code = "InputValueOutOfRange", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_dtype = @tagName(view.elem), .got_shape = view.shape });
+                    diag.recordInput(.{ .code = "InputValueOutOfRange", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_dtype = @tagName(view.elem), .got_shape = view.shape });
                     diag.appendDetail("; a value does not fit {s}", .{@tagName(sig.dtype)});
                     return error.InvalidArgument;
                 };
@@ -337,11 +337,11 @@ pub const Session = struct {
             const index = try self.inputIndex(input.name);
             const sig = m.input_signatures[index];
             if (self.given[index] != null) {
-                diag.recordInput(.{ .code = "InputGivenTwice", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank });
+                diag.recordInput(.{ .code = "InputGivenTwice", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len });
                 return error.InvalidArgument;
             }
             if (self.isState(index)) {
-                diag.recordInput(.{ .code = "StateInput", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank });
+                diag.recordInput(.{ .code = "StateInput", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len });
                 diag.appendDetail("; it is recurrent state, which the session carries: set its starting value with set_state", .{});
                 return error.InvalidArgument;
             }
@@ -366,7 +366,7 @@ pub const Session = struct {
         const sig = self.model.input_signatures[index];
         if (!self.isState(index)) {
             const diag = diagnostic.current();
-            diag.recordInput(.{ .code = "NotState", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank });
+            diag.recordInput(.{ .code = "NotState", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len });
             diag.appendDetail("; it is not recurrent state: give it to run", .{});
             return error.InvalidArgument;
         }
@@ -726,14 +726,14 @@ pub const Session = struct {
 
         var small: [8]i32 = undefined;
         if (m.role_write_index_index) |wi| {
-            if (m.input_signatures[wi].rank != 1) return error.InvalidArgument;
+            if (m.input_signatures[wi].dims.len != 1) return error.InvalidArgument;
             const vals = if (batch <= small.len) small[0..batch] else try self.allocator.alloc(i32, batch);
             defer if (batch > small.len) self.allocator.free(vals);
             @memset(vals, pos);
             try self.feedControl(wi, &[_]usize{batch}, vals);
         }
         if (m.role_visible_end_index) |vi| {
-            if (m.input_signatures[vi].rank != 1) return error.InvalidArgument;
+            if (m.input_signatures[vi].dims.len != 1) return error.InvalidArgument;
             const vals = if (batch <= small.len) small[0..batch] else try self.allocator.alloc(i32, batch);
             defer if (batch > small.len) self.allocator.free(vals);
             @memset(vals, end);
@@ -742,13 +742,13 @@ pub const Session = struct {
         if (m.role_positions_index) |pi| {
             const sig = m.input_signatures[pi];
             const n: usize = @intCast(new_tokens);
-            const rows: usize = if (sig.rank == 2) batch else if (sig.rank == 1) 1 else return error.InvalidArgument;
+            const rows: usize = if (sig.dims.len == 2) batch else if (sig.dims.len == 1) 1 else return error.InvalidArgument;
             const vals = try self.allocator.alloc(i32, rows * n);
             defer self.allocator.free(vals);
             for (0..rows) |r| {
                 for (0..n) |s| vals[r * n + s] = pos + @as(i32, @intCast(s));
             }
-            if (sig.rank == 2) {
+            if (sig.dims.len == 2) {
                 try self.feedControl(pi, &[_]usize{ rows, n }, vals);
             } else {
                 try self.feedControl(pi, &[_]usize{n}, vals);
@@ -808,7 +808,7 @@ pub const Session = struct {
         if (!m.auto_init_inputs) {
             for (m.input_signatures, 0..) |sig, i| {
                 if (self.knownShape(i) != null) continue;
-                diagnostic.current().recordInput(.{ .code = "InputMissing", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank });
+                diagnostic.current().recordInput(.{ .code = "InputMissing", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len });
                 return error.InvalidArgument;
             }
         }
@@ -817,13 +817,13 @@ pub const Session = struct {
         const diag = diagnostic.current();
         for (m.input_signatures, 0..) |sig, i| {
             const shape = self.knownShape(i) orelse continue;
-            if (shape.len != sig.rank) {
-                diag.recordInput(.{ .code = "InputRankMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_shape = shape });
+            if (shape.len != sig.dims.len) {
+                diag.recordInput(.{ .code = "InputRankMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_shape = shape });
                 return error.InvalidArgument;
             }
             for (shape, 0..) |dim, d| {
-                signatures.bindInputDimExprs(m.template.dim_exprs, m.template.inputShapeTerms(i)[d], @intCast(dim), self.symbol_bindings) catch {
-                    diag.recordInput(.{ .code = "InputShapeMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_shape = shape, .axis = d });
+                signatures.bindInputDim(m.template, m.template.inputDims(i)[d], @intCast(dim), self.symbol_bindings) catch {
+                    diag.recordInput(.{ .code = "InputShapeMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_shape = shape, .axis = d });
                     diag.appendDetail(" with the shape this model was compiled for, or with another input", .{});
                     return error.InvalidArgument;
                 };
@@ -835,12 +835,12 @@ pub const Session = struct {
 
         for (m.input_signatures, 0..) |sig, i| {
             if (self.knownShape(i) != null) continue;
-            const shape = package_file.resolveShapeTermsExprs(self.allocator, m.template.dim_exprs, m.template.inputShapeTerms(i), self.symbol_bindings) catch {
-                diag.recordInput(.{ .code = "InputNotSized", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank });
+            var buf: [manager_mod.max_rank]usize = undefined;
+            const shape = self.boundShape(i, &buf) orelse {
+                diag.recordInput(.{ .code = "InputNotSized", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len });
                 diag.appendDetail("; no input the run was given determines its size: give it", .{});
                 return error.InvalidArgument;
             };
-            defer self.allocator.free(shape);
             if (self.isState(i)) {
                 self.values[i] = try self.store.createTensorMetadata(sig.dtype, shape, .{});
             } else {
@@ -1068,10 +1068,23 @@ pub const Session = struct {
     fn specializationDim(self: *const Self, index: usize, d: usize) error{InvalidArgument}!usize {
         const src = self.source(index) orelse return error.InvalidArgument;
         if (!self.isState(index) or d != sequence_cache.time_axis or !self.stateResizable(index)) return src.shape[d];
-        if (self.model.template.inputShapeTerms(index)[d] == .constant) return src.shape[d];
+        if (self.model.template.inputDims(index)[d].formula == null) return src.shape[d];
         const meta = self.store.getConst(self.model.inputSlot(index)) catch return error.InvalidArgument;
         if (meta.rank != src.shape.len) return error.InvalidArgument;
         return meta.shape[d];
+    }
+
+    /// Input `index`'s shape by the symbols bound so far, or null if one is not.
+    fn boundShape(self: *const Self, index: usize, buf: *[manager_mod.max_rank]usize) ?[]const usize {
+        const template = self.model.template;
+        const dims = template.inputDims(index);
+        for (dims, buf[0..dims.len]) |d, *size| {
+            size.* = if (template.inputSymbol(d)) |symbol|
+                std.math.cast(usize, self.symbol_bindings[symbol] orelse return null) orelse return null
+            else
+                d.size;
+        }
+        return buf[0..dims.len];
     }
 
     fn resolveBindings(self: *Self) error{InvalidArgument}!void {
@@ -1081,17 +1094,17 @@ pub const Session = struct {
         var cursor: usize = 0;
         for (m.input_signatures, 0..) |sig, i| {
             const t = self.source(i) orelse {
-                diag.recordInput(.{ .code = "InputMissing", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank });
+                diag.recordInput(.{ .code = "InputMissing", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len });
                 return error.InvalidArgument;
             };
-            const terms = m.template.inputShapeTerms(i);
+            const dims = m.template.inputDims(i);
             for (0..t.shape.len) |d| {
                 const dim = self.specializationDim(i, d) catch {
-                    diag.recordInput(.{ .code = "InputShapeMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_dtype = @tagName(t.dtype), .got_shape = t.shape, .axis = d });
+                    diag.recordInput(.{ .code = "InputShapeMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_dtype = @tagName(t.dtype), .got_shape = t.shape, .axis = d });
                     return error.InvalidArgument;
                 };
-                signatures.bindInputDimExprs(m.template.dim_exprs, terms[d], @intCast(dim), self.symbol_bindings) catch {
-                    diag.recordInput(.{ .code = "InputShapeMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.rank, .got_dtype = @tagName(t.dtype), .got_shape = t.shape, .axis = d });
+                signatures.bindInputDim(m.template, dims[d], @intCast(dim), self.symbol_bindings) catch {
+                    diag.recordInput(.{ .code = "InputShapeMismatch", .name = sig.name, .want_dtype = @tagName(sig.dtype), .want_rank = sig.dims.len, .got_dtype = @tagName(t.dtype), .got_shape = t.shape, .axis = d });
                     diag.appendDetail(" with the shape this model was compiled for", .{});
                     return error.InvalidArgument;
                 };

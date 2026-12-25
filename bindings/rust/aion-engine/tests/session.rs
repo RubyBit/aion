@@ -2,7 +2,7 @@
 
 mod common;
 
-use aion_engine::{Context, DType, Input, LoadOptions, Model, Status};
+use aion_engine::{Axis, Context, DType, Input, LoadOptions, Model, Status};
 
 const W: usize = 4;
 
@@ -19,10 +19,52 @@ fn row(scale: f32) -> Vec<f32> {
 fn model_describes_its_inputs_and_outputs() {
     let ctx = Context::cpu(1).unwrap();
     let m = model("describes", &ctx);
-    let inputs: Vec<_> = m.inputs().iter().map(|i| (i.name.as_str(), i.dtype, i.rank, i.state)).collect();
-    assert_eq!(inputs, [("x", DType::F32, 2, false), ("state_in", DType::F32, 2, false)]);
+    let inputs: Vec<_> = m.inputs().iter().map(|i| (i.name.as_str(), i.dtype, i.shape.clone(), i.state)).collect();
+    let shape = vec![Axis::Fixed(1), Axis::Fixed(W)];
+    assert_eq!(inputs, [("x", DType::F32, shape.clone(), false), ("state_in", DType::F32, shape, false)]);
     let outputs: Vec<_> = m.outputs().iter().map(|o| (o.name.as_str(), o.state)).collect();
     assert_eq!(outputs, [("y", false), ("state_out", true)]);
+}
+
+#[test]
+fn loads_from_memory_and_drops_the_bytes_once() {
+    #[repr(align(64))]
+    struct Aligned([u8; 1 << 16]);
+    struct Package {
+        room: Box<Aligned>,
+        range: std::ops::Range<usize>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl AsRef<[u8]> for Package {
+        fn as_ref(&self) -> &[u8] {
+            &self.room.0[self.range.clone()]
+        }
+    }
+    impl Drop for Package {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let ctx = Context::cpu(1).unwrap();
+    let file = std::fs::read(common::accumulator(&common::scratch("bytes"), W)).unwrap();
+    for start in [0, 1] {
+        let dropped = std::sync::Arc::default();
+        let mut room = Box::new(Aligned([0; 1 << 16]));
+        let range = start..start + file.len();
+        room.0[range.clone()].copy_from_slice(&file);
+        let package = Package { room, range, dropped: std::sync::Arc::clone(&dropped) };
+        let m = ctx.load_bytes(package, LoadOptions::default()).unwrap();
+        let count = || dropped.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(count(), start, "aligned bytes are used in place, others copied");
+        let mut s = m.session().unwrap();
+        drop(m);
+        s.run(&[("x", x(&row(1.0)))]).unwrap();
+        assert_eq!(s.output("y").unwrap().to_vec::<f32>().unwrap(), row(2.0));
+        drop(s);
+        assert_eq!(count(), 1);
+    }
+    assert!(ctx.load_bytes(b"not a model".as_slice(), LoadOptions::default()).is_err());
 }
 
 fn x(data: &[f32]) -> Input<'_> {

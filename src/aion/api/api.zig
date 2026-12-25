@@ -32,7 +32,11 @@ pub const CompileOptions = @import("context.zig").CompileOptions;
 pub const OptPolicy = @import("../graph/opt.zig").Policy;
 pub const OptPass = @import("../graph/opt.zig").Pass;
 pub const Target = @import("../graph/target.zig").Target;
+pub const Dim = @import("../graph/dim.zig").Dim;
 pub const DimSymbol = @import("builder.zig").DimSymbol;
+pub const SignatureInfo = @import("model.zig").SignatureInfo;
+/// Hands memory lent to aion (`Context.borrow`, `Context.loadModelBytes`) back.
+pub const Release = @import("../storage/storage.zig").SharedBytes.Release;
 pub const ExportMetadata = @import("context.zig").ExportMetadata;
 pub const OutputAlias = @import("context.zig").OutputAlias;
 pub const InputRoleDecl = @import("context.zig").InputRoleDecl;

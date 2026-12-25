@@ -3,7 +3,7 @@
 use crate::error::{Error, Result, check};
 use crate::model::{LoadOptions, Model};
 use aion_engine_sys as sys;
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -74,6 +74,43 @@ impl Context {
         let mut out = std::ptr::null_mut();
         // SAFETY: a live context, a NUL-terminated path, valid out-parameters.
         let status = unsafe { sys::aion_model_load_path_absolute(self.as_ptr(), path.as_ptr(), &opts, &mut out) };
+        check(status)?;
+        Model::new(self.clone(), out)
+    }
+
+    /// Load the `.aion` package that `bytes` holds: a `Vec<u8>`, a memory map, or a
+    /// model built into the program (`include_bytes!`, a `&'static [u8]`).
+    ///
+    /// Bytes aligned to 64 are used in place, and dropped once the model and its
+    /// sessions are; others are copied and dropped before this returns. Prefer
+    /// [`load`](Context::load) for a model that is a file: it takes less memory.
+    pub fn load_bytes<B>(&self, bytes: B, options: LoadOptions) -> Result<Model>
+    where
+        B: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        unsafe extern "C" fn release<B>(owner: *mut c_void) {
+            // SAFETY: the box leaked below, which aion gives back once.
+            drop(unsafe { Box::from_raw(owner.cast::<B>()) });
+        }
+        // Boxed before it is read: moving a `B` may move the bytes it holds.
+        let owner = Box::into_raw(Box::new(bytes));
+        // SAFETY: just leaked, and shared until `release`.
+        let data = unsafe { &*owner }.as_ref();
+        let opts = options.to_c();
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a live context; `data` lives until `release`, which aion calls exactly
+        // once, from any thread, whether or not the call succeeds.
+        let status = unsafe {
+            sys::aion_model_load_bytes(
+                self.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                Some(release::<B>),
+                owner.cast(),
+                &opts,
+                &mut out,
+            )
+        };
         check(status)?;
         Model::new(self.clone(), out)
     }

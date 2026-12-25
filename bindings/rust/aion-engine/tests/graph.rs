@@ -2,7 +2,7 @@
 
 mod common;
 
-use aion_engine::graph::{Builder, Dim, PadMode, Role, Weight};
+use aion_engine::graph::{Builder, PadMode, Role, Weight};
 use aion_engine::{CacheCapacity, Context, DType, Device, Input, LoadOptions, Model, Status};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -347,10 +347,13 @@ fn a_dynamic_axis_stays_dynamic_through_views_and_serves_any_size() {
     let b = Builder::new(&ctx).unwrap();
     let x = b.input("x", DType::F32, &[1, 4, 8]).dynamic(1, "seq");
     let d = x.dims().unwrap();
-    assert_eq!(d, [Dim::Fixed(1), Dim::Symbol("seq".into()), Dim::Fixed(8)]);
-    let heads = x.reshape([d[0].clone(), d[1].clone(), Dim::Fixed(2), Dim::Fixed(4)]);
+    assert_eq!(format!("{d:?}"), "[1, seq, 8]");
+    let heads = x.reshape([d[0], d[1], 2.into(), 4.into()]);
     assert_eq!(heads.shape().unwrap(), [1, 4, 2, 4]);
-    assert_eq!(heads.dims().unwrap()[1], Dim::Symbol("seq".into()));
+    assert_eq!(heads.dims().unwrap()[1], d[1]);
+    // Merging two axes, and the last step.
+    b.output("merged", heads.reshape([d[1] * 2, 4.into()]));
+    b.output("last", x.slice([0.into(), d[1] - 1, 0.into()], [1, 1, 8]));
     b.output("heads", heads * 2.0);
     let path = common::scratch("graph_dynamic").join("m.aion");
     b.export(&path).unwrap();
@@ -361,7 +364,27 @@ fn a_dynamic_axis_stays_dynamic_through_views_and_serves_any_size() {
         let (shape, y) = run(&model, &[("x", Input::new(&[1, seq, 8], &xs).unwrap())], "heads");
         assert_eq!(shape, [1, seq, 2, 4]);
         assert_eq!(y, xs.iter().map(|v| v * 2.0).collect::<Vec<_>>());
+        let (shape, y) = run(&model, &[("x", Input::new(&[1, seq, 8], &xs).unwrap())], "merged");
+        assert_eq!((shape, y), (vec![seq * 2, 4], xs.clone()));
+        let (shape, y) = run(&model, &[("x", Input::new(&[1, seq, 8], &xs).unwrap())], "last");
+        assert_eq!((shape, &y[..]), (vec![1, 1, 8], &xs[(seq - 1) * 8..]));
     }
+}
+
+#[test]
+fn a_length_without_a_value_fails_the_builder() {
+    let ctx = ctx();
+    let b = Builder::new(&ctx).unwrap();
+    let x = b.input("x", DType::F32, &[1, 4]).dynamic(1, "seq");
+    let seq = x.dims().unwrap()[1];
+    assert_eq!((3 + seq * 2 - 1).to_string(), "seq * 2 + 2");
+    let _ = seq - 5;
+    assert!(b.check().is_err());
+
+    let (one, other) = (Builder::new(&ctx).unwrap(), Builder::new(&ctx).unwrap());
+    let seq = one.input("x", DType::F32, &[4]).dynamic(0, "seq").dims().unwrap()[0];
+    other.input("x", DType::F32, &[4]).reshape([seq, 1.into()]);
+    assert!(other.check().unwrap_err().message.contains("another Builder"));
 }
 
 #[test]

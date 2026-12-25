@@ -15,8 +15,7 @@ pub fn exec(
 ) Error!void {
     const meta = try store.meta(s.x);
     const out = try store.meta(s.out);
-    const shape = s.opts.output(meta.shape) catch return error.InvalidArgument;
-    if (!std.mem.eql(usize, &shape, out.shape) or out.dtype != meta.dtype) return error.InvalidArgument;
+    if (meta.shape.len != 4 or out.shape.len != 4 or out.dtype != meta.dtype) return error.InvalidArgument;
     switch (meta.dtype) {
         .f32 => try run(f32, pool, thread_count, s, store, meta, out),
         .f16 => try run(f16, pool, thread_count, s, store, meta, out),

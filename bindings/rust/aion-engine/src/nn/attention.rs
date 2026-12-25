@@ -222,9 +222,9 @@ impl Attention {
             // As authored, so a batch or time axis the caller left free stays
             // free through the reshape.
             let Ok(dims) = q.dims() else { return (b.dead(), None, None) };
-            let batch = dims.first().cloned().unwrap_or(Dim::Fixed(1));
-            let seq = if dims.len() >= 3 { dims[1].clone() } else { Dim::Fixed(1) };
-            let heads = |n: usize| [batch.clone(), seq.clone(), Dim::Fixed(n), Dim::Fixed(self.head_dim)];
+            let batch = dims.first().copied().unwrap_or(Dim::from(1));
+            let seq = if dims.len() >= 3 { dims[1] } else { Dim::from(1) };
+            let heads = |n: usize| [batch, seq, n.into(), self.head_dim.into()];
             (
                 q.reshape(heads(self.heads)),
                 k.map(|k| k.reshape(heads(self.kv_heads))),
@@ -258,10 +258,9 @@ impl Attention {
                 ..graph::Attention::new(self.scale)
             };
             let attn = q.attention(k, v, opts);
-            let (Ok(dims), Ok(shape)) = (attn.dims(), attn.shape()) else { return b.dead() };
-            let [d0, d1, ..] = &dims[..] else { return b.dead() };
-            let [_, _, heads, head_dim] = shape[..] else { return b.dead() };
-            let merged = attn.reshape([d0.clone(), d1.clone(), Dim::Fixed(heads * head_dim)]);
+            let Ok(dims) = attn.dims() else { return b.dead() };
+            let [batch, seq, heads, head_dim] = dims[..] else { return b.dead() };
+            let merged = attn.reshape([batch, seq, heads * head_dim]);
             field(b, self.o_proj.name(), "o_proj", || self.o_proj.forward(merged))
         })
     }
@@ -373,8 +372,8 @@ impl RelPosSelfAttention {
         let Some([heads, head_dim, _]) = self.table(b) else { return dead };
         scoped(b, self.name.as_deref(), || {
             let Ok(dims) = x.dims() else { return dead };
-            let [d0, d1, ..] = &dims[..] else { return dead };
-            let head_shape = || [d0.clone(), d1.clone(), Dim::Fixed(heads), Dim::Fixed(head_dim)];
+            let [batch, seq, ..] = dims[..] else { return dead };
+            let head_shape = || [batch, seq, heads.into(), head_dim.into()];
             let q = field(b, self.q_proj.name(), "q_proj", || self.q_proj.forward(x)).reshape(head_shape());
             let k = field(b, self.k_proj.name(), "k_proj", || self.k_proj.forward(x)).reshape(head_shape());
             let v = field(b, self.v_proj.name(), "v_proj", || self.v_proj.forward(x)).reshape(head_shape());
@@ -400,8 +399,8 @@ impl RelPosSelfAttention {
                 None => None,
                 Some(m) => {
                     let Ok(dims) = m.dims() else { return b.dead() };
-                    let [rows, cols] = &dims[..] else { return b.dead() };
-                    Some(m.reshape([Dim::Fixed(1), Dim::Fixed(1), rows.clone(), cols.clone()]))
+                    let [rows, cols] = dims[..] else { return b.dead() };
+                    Some(m.reshape([1.into(), 1.into(), rows, cols]))
                 }
             };
             let opts = graph::Attention {
@@ -414,8 +413,8 @@ impl RelPosSelfAttention {
             };
             let out = q_u.attention(k, v, opts);
             let Ok(dims) = out.dims() else { return b.dead() };
-            let [d0, d1, ..] = &dims[..] else { return b.dead() };
-            let merged = out.reshape([d0.clone(), d1.clone(), Dim::Fixed(heads * head_dim)]);
+            let [batch, seq, ..] = dims[..] else { return b.dead() };
+            let merged = out.reshape([batch, seq, (heads * head_dim).into()]);
             field(b, self.o_proj.name(), "o_proj", || self.o_proj.forward(merged))
         })
     }

@@ -4,6 +4,7 @@ const std = @import("std");
 const package_file = @import("../../storage/aion_file.zig");
 const manager_mod = @import("../../storage/manager.zig");
 const types_mod = @import("types.zig");
+const Template = @import("../../graph/template.zig").Template;
 const api_errors = @import("../errors.zig");
 
 pub fn buildSignatures(
@@ -20,7 +21,7 @@ pub fn buildSignatures(
             .name = sig.name,
             .value = sig.value,
             .dtype = value.dtype,
-            .rank = value.rank,
+            .dims = value.dims,
         };
     }
     return out;
@@ -48,41 +49,20 @@ pub fn buildIoAliasInfo(
     return out;
 }
 
+/// Take `actual` as the size of an input's axis `dim`: the size a fixed axis has, and one
+/// for a free axis's symbol that agrees with what it was already given.
 pub fn bindInputDim(
-    pkg: *const types_mod.Package,
-    term: package_file.ShapeTerm,
+    template: Template,
+    dim: package_file.Dim,
     actual: u64,
     symbol_values: []?u64,
 ) error{InvalidArgument}!void {
-    return bindInputDimExprs(pkg.dim_exprs, term, actual, symbol_values);
-}
-
-/// Like `bindInputDim`, but takes the `dim_exprs` table directly instead of a
-/// `Package`, so the execution runtime can bind input dimensions to symbols without
-/// depending on the on-disk package representation.
-pub fn bindInputDimExprs(
-    dim_exprs: []const package_file.DimExpr,
-    term: package_file.ShapeTerm,
-    actual: u64,
-    symbol_values: []?u64,
-) error{InvalidArgument}!void {
-    switch (term) {
-        .constant => |want| if (want != actual) return error.InvalidArgument,
-        .expr => |expr_idx| {
-            if (expr_idx >= dim_exprs.len) return error.InvalidArgument;
-            switch (dim_exprs[expr_idx]) {
-                .symbol => |sym_idx| {
-                    if (sym_idx >= symbol_values.len) return error.InvalidArgument;
-                    if (symbol_values[sym_idx]) |current| {
-                        if (current != actual) return error.InvalidArgument;
-                    } else {
-                        symbol_values[sym_idx] = actual;
-                    }
-                },
-                else => return error.InvalidArgument,
-            }
-        },
-    }
+    const want: u64 = if (template.inputSymbol(dim)) |symbol| bound: {
+        const slot = &symbol_values[symbol];
+        if (slot.* == null) slot.* = actual;
+        break :bound slot.*.?;
+    } else dim.size;
+    if (want != actual) return error.InvalidArgument;
 }
 
 pub fn sameU64(a: []const u64, b: []const u64) bool {

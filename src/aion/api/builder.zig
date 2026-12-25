@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const graph_mod = @import("../graph/graph.zig");
+const dim_mod = @import("../graph/dim.zig");
 const infer_mod = @import("../graph/infer.zig");
 const types = @import("../backend/types.zig");
 
@@ -24,15 +25,6 @@ pub const TensorRef = struct {
 pub const NamedTensorRef = struct {
     name: []const u8,
     tensor: TensorRef,
-};
-
-/// Declares that an input tensor's axis is a free (variable) dimension named
-/// `name`. Reusing a name across axes/inputs constrains them to the same runtime
-/// size. Declared on the builder via `symbolicDim`; read by `compile`/`export`.
-pub const DimSymbol = struct {
-    tensor: TensorRef,
-    axis: usize,
-    name: []const u8,
 };
 
 /// Graph-hidden model builder.
@@ -59,9 +51,6 @@ pub const Builder = struct {
     // Op counter used while no scope is open.
     root_counter: usize = 0,
 
-    // Symbolic (variable) input dimensions declared via `symbolicDim`.
-    dim_symbols: std.ArrayList(DimSymbol) = .empty,
-
     // Every bound parameter, and where it came from. This is what distinguishes a
     // model weight from a constant the Builder had to invent, structurally rather
     // than by inspecting names.
@@ -87,15 +76,6 @@ pub const Builder = struct {
     zero_vecs: std.hash_map.Auto(usize, ValueId) = .empty,
     one_vecs: std.hash_map.Auto(usize, ValueId) = .empty,
     scalars: std.hash_map.Auto(u32, ValueId) = .empty,
-
-    // Symbolic dims used in view-op attributes (reshape new_shape / slice lens).
-    // `tensor` is the view op's *output* value; `axis` indexes the attr dim; the
-    // concrete attr value at that axis is the authoring placeholder. Emitted as a
-    // dim-symbol expr term at export (the symbol must also be an input dim symbol).
-    /// Declared dim-symbol names, deduplicated. An op's free axis stores an INDEX into
-    /// this, which is also the index of its `dim_expr` once the graph is collected — so a
-    /// symbolic attribute needs no side table to travel with it.
-    symbol_names: std.ArrayList([]const u8) = .empty,
 
     const Self = @This();
 
@@ -187,8 +167,6 @@ pub const Builder = struct {
             .scope_path = .empty,
             .scope_counters = .empty,
             .root_counter = 0,
-            .dim_symbols = .empty,
-            .symbol_names = .empty,
         };
     }
 
@@ -213,129 +191,61 @@ pub const Builder = struct {
         self.scalars.deinit(self.allocator);
         self.scope_path.deinit(self.allocator);
         self.scope_counters.deinit(self.allocator);
-        self.dim_symbols.deinit(self.allocator);
-        self.symbol_names.deinit(self.allocator);
         self.graph.deinit();
         self.* = undefined;
     }
 
-    /// Declare input `t`'s axis `axis` as a free (variable) dimension named
-    /// `sym_name`. One `compile`/`export` then serves any size on that axis;
-    /// reuse a name to tie axes to the same runtime size.
+    /// Declare input `t`'s axis `axis` free, under `name`. One `compile` or `export`
+    /// then serves any size on it; axes that share a name share their size. This comes
+    /// before anything reads `t`, whose length would otherwise be taken as fixed.
     pub fn symbolicDim(self: *Self, t: TensorRef, axis: usize, sym_name: []const u8) Error!void {
-        const name_copy: []u8 = self.graph.arenaAlloc().alloc(u8, sym_name.len) catch return Error.OutOfMemory;
-        @memcpy(name_copy, sym_name);
-        _ = try self.internSymbol(name_copy);
-        self.dim_symbols.append(self.allocator, .{ .tensor = t, .axis = axis, .name = name_copy }) catch return Error.OutOfMemory;
-        // Also record it on the value itself, which is what carries the symbol down
-        // the graph: inference propagates a value's symbols to everything derived
-        // from it, so a layer can read a free axis off its input (`dimAt`) instead
-        // of having to be told about it in its own configuration.
-        try self.setValueDimSymbol(t, axis, name_copy);
-    }
-
-    /// Attach `name` to `t`'s axis. The name must already live in the graph arena.
-    fn setValueDimSymbol(self: *Self, t: TensorRef, axis: usize, sym_name: []const u8) Error!void {
-        const idx: usize = @intCast(t.value);
-        if (idx >= self.graph.values.items.len) return Error.InvalidArgument;
-        var v = self.graph.values.items[idx];
-        if (axis >= v.shape.len) return Error.InvalidArgument;
-
-        if (v.dim_symbols.len != v.shape.len) {
-            const syms = self.graph.arenaAlloc().alloc(?[]const u8, v.shape.len) catch return Error.OutOfMemory;
-            @memset(syms, null);
-            for (v.dim_symbols, 0..) |existing, i| syms[i] = existing;
-            v.dim_symbols = syms;
+        if (self.graph.isRead(t.value)) {
+            diagnostic.current().recordRule("input", "InvalidArgument", "name the free axis \"{s}\" before using its input", .{sym_name});
+            return Error.InvalidArgument;
         }
-        // Safe: allocated above, or grown from a shorter slice this Builder owns.
-        const writable: []?[]const u8 = @constCast(v.dim_symbols);
-        writable[axis] = sym_name;
-        self.graph.values.items[idx] = v;
+        return self.graph.declareFree(t.value, axis, sym_name) catch |err| {
+            if (err == error.InvalidLength) diagnostic.current().recordRule("input", "InvalidLength", "the axes named \"{s}\" are declared at different sizes", .{sym_name});
+            return err;
+        };
     }
 
-    /// One axis of a shape: a fixed size, or a free axis named by a dim symbol.
-    ///
-    /// Read a value's axes with `dimAt` and pass them to `reshapeDims`, so a layer
-    /// that has to rebuild a shape (splitting a projection into heads, say) keeps
-    /// whatever freedom its input had without needing to know which axes those are.
-    pub const Dim = union(enum) {
-        size: usize,
-        symbol: []const u8,
-    };
+    /// One axis's length: a fixed size, or a formula over the lengths inputs declared
+    /// free. Every op derives its output's from its inputs', so a layer that rebuilds a
+    /// shape out of `dims` keeps whatever freedom its input had.
+    pub const Dim = graph_mod.Dim;
+    pub const Shape = graph_mod.Shape;
+    pub const DimOp = dim_mod.Table.Op;
 
-    /// `t`'s axis as a `Dim`: symbolic if that axis was declared free (directly or
-    /// by inheriting from a value it was derived from), otherwise its fixed size.
-    pub fn dimAt(self: *const Self, t: TensorRef, axis: usize) Error!Dim {
-        const idx: usize = @intCast(t.value);
-        if (idx >= self.graph.values.items.len) return Error.InvalidArgument;
-        const v = self.graph.values.items[idx];
-        if (axis >= v.shape.len) return Error.InvalidArgument;
-        if (axis < v.dim_symbols.len) {
-            if (v.dim_symbols[axis]) |sym| return .{ .symbol = sym };
-        }
-        return .{ .size = v.shape[axis] };
+    /// The lengths of `t`'s axes.
+    pub fn dims(self: *const Self, t: TensorRef) Error!Shape {
+        if (self.knownShape(t) == null) return Error.InvalidArgument;
+        return self.graph.values.items[t.value].dims();
     }
 
-    /// The authoring placeholder size for a declared dim symbol, or null if no
-    /// input declared it. Symbolic axes still need a concrete size to author with;
-    /// this is where a `Dim.symbol` gets one, so a caller never has to supply both.
-    pub fn symbolSize(self: *const Self, sym_name: []const u8) ?usize {
-        for (self.dim_symbols.items) |spec| {
-            if (!std.mem.eql(u8, spec.name, sym_name)) continue;
-            const idx: usize = @intCast(spec.tensor.value);
-            if (idx >= self.graph.values.items.len) continue;
-            const v = self.graph.values.items[idx];
-            if (spec.axis < v.shape.len) return v.shape[spec.axis];
-        }
-        return null;
+    /// The free length declared as `name`, or null if no input declared it.
+    pub fn dimNamed(self: *const Self, sym_name: []const u8) ?Dim {
+        return self.graph.dims.symbol(sym_name);
     }
 
-    /// The symbolic input dimensions declared so far (read by `compile`/`export`).
-    pub fn dimSymbols(self: *const Self) []const DimSymbol {
-        return self.dim_symbols.items;
+    /// Arithmetic on lengths, for a view whose shape follows from another: merging two
+    /// free axes is a `mul`, the last step of a free axis starts at a `sub` of 1.
+    pub fn dimOp(self: *Self, op: DimOp, a: Dim, b: Dim) Error!Dim {
+        try self.ownDim(a);
+        try self.ownDim(b);
+        return self.graph.dims.apply(op, a, b) catch |err| {
+            if (err == error.InvalidLength) diagnostic.current().recordRule("dim", "InvalidLength", "{t} of the lengths {d} and {d} is not a length", .{ op, a.size, b.size });
+            return err;
+        };
     }
 
-    /// The index of `name` in the interned list, adding it if new. Declaration order, so
-    /// it matches the `dim_exprs` table the collector emits.
-    fn internSymbol(self: *Self, sym_name: []const u8) Error!u32 {
-        if (self.symbolIndex(sym_name)) |idx| return idx;
-        const idx: u32 = @intCast(self.symbol_names.items.len);
-        self.symbol_names.append(self.allocator, sym_name) catch return Error.OutOfMemory;
-        return idx;
+    /// Write `d` the way it would be typed: `12`, `T`, `(T + 1) // 2`.
+    pub fn writeDim(self: *const Self, d: Dim, w: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
+        try self.ownDim(d);
+        return dim_mod.write(d, self.graph.dims.exprs.items, self.graph.dims.symbols.items, w);
     }
 
-    pub fn symbolIndex(self: *const Self, sym_name: []const u8) ?u32 {
-        for (self.symbol_names.items, 0..) |existing, idx| {
-            if (std.mem.eql(u8, existing, sym_name)) return @intCast(idx);
-        }
-        return null;
-    }
-
-    pub fn symbolNames(self: *const Self) []const []const u8 {
-        return self.symbol_names.items;
-    }
-
-    /// Resolve an attribute's per-axis symbol NAMES to the dim-expression indices an op
-    /// stores, and propagate each name onto the output value.
-    ///
-    ///
-    /// A view's sizes come from its attribute, so inference cannot re-derive which of them
-    /// are free and leaves the value's symbols alone (`.keep`). Recording them on the
-    /// value is what keeps the chain unbroken across a reshape.
-    fn attrSymbols(self: *Self, out: TensorRef, names: []const ?[]const u8, dst: []?u32) Error!void {
-        for (names, 0..) |maybe_name, axis| {
-            const sym_name = maybe_name orelse {
-                dst[axis] = null;
-                continue;
-            };
-            // Only a name some input axis already declared: a view cannot introduce a free
-            // dim out of nothing, because nothing would bind it at run time.
-            const sym_idx = self.symbolIndex(sym_name) orelse return Error.InvalidArgument;
-            dst[axis] = sym_idx;
-            // `names` may come from a language binding's temporary C buffers.
-            // Always attach the graph-owned interned spelling to the value.
-            try self.setValueDimSymbol(out, axis, self.symbol_names.items[sym_idx]);
-        }
+    fn ownDim(self: *const Self, d: Dim) Error!void {
+        if (d.formula) |f| if (f >= self.graph.dims.exprs.items.len) return Error.InvalidArgument;
     }
 
     pub fn hasActiveScope(self: *const Self) bool {
@@ -414,25 +324,6 @@ pub const Builder = struct {
 
     pub fn innerGraph(self: *Self) *graph_mod.Graph {
         return &self.graph;
-    }
-
-    /// Transfer ownership of the underlying graph to the caller, replacing it with a
-    /// fresh empty graph so the Builder remains safe to `deinit`. Used by
-    /// `ctx.compile` to hand the graph to the compiled `Model` without a round trip.
-    /// The Builder should not be used to add more ops after this.
-    /// A standalone copy of the authored graph, for a consumer that takes ownership.
-    ///
-    /// `compile` hands the model a copy rather than the builder's own graph so that
-    /// authoring survives compilation: you can compile a second time, compile a
-    /// different set of outputs, or evaluate one value to look at it, and keep
-    /// building afterwards. Moving the graph out instead left the builder silently
-    /// empty — every op after a `compile` landed in a fresh graph that shared
-    /// nothing with what came before.
-    ///
-    /// Cheap next to compiling: this copies node/value metadata into a new arena and
-    /// no tensor data (external bindings are ids, copied by value).
-    pub fn cloneGraph(self: *const Self) Error!graph_mod.Graph {
-        return self.graph.clone(self.allocator);
     }
 
     /// Return the known shape for a value, if available.
@@ -1133,73 +1024,24 @@ pub const Builder = struct {
         return .{ .value = out };
     }
 
-    /// Reshape where some target dims are symbolic. `new_shape[i]` is the concrete
-    /// authoring placeholder; `symbols[i]`, if non-null, names a dim symbol that
-    /// axis takes at runtime (emitted as a symbolic term at export).
-    pub fn reshapeSym(self: *Self, a: TensorRef, new_shape: []const usize, symbols: []const ?[]const u8) Error!TensorRef {
-        if (symbols.len != new_shape.len) return Error.InvalidArgument;
-        var idx_buf: [graph_mod.Graph.MAX_RANK]?u32 = @splat(null);
-        if (new_shape.len > idx_buf.len) return Error.InvalidArgument;
-        const out: ValueId = try self.graph.addViewReshapeSym(a.value, new_shape, idx_buf[0..new_shape.len]);
-        const ref: TensorRef = .{ .value = out };
-        // Name (and so infer) first: attaching a symbol to an axis reads the value's
-        // shape, which the placeholder sizes have not produced yet.
+    /// Reshape to lengths that may be free. See `dims` and `dimOp`.
+    pub fn reshapeDims(self: *Self, a: TensorRef, new_shape: []const Dim) Error!TensorRef {
+        const out: ValueId = try self.graph.addViewReshapeDims(a.value, new_shape);
         try self.autoNameIfUnnamed(out, "reshape");
-        try self.attrSymbols(ref, symbols, idx_buf[0..new_shape.len]);
-        try self.setViewFreeDims(out, idx_buf[0..new_shape.len]);
-        return ref;
+        return .{ .value = out };
     }
 
-    /// Copy the resolved expression indices into the op the graph now owns.
-    fn setViewFreeDims(self: *Self, out: ValueId, free_dims: []const ?u32) Error!void {
-        const node = self.graph.mutableNodeFor(out) orelse return Error.InvalidArgument;
-        const attr = graph_mod.symbolicAttr(&node.op) orelse return Error.InvalidArgument;
-        if (attr.free_dims.len != free_dims.len) return Error.InvalidArgument;
-        @memcpy(@constCast(attr.free_dims), free_dims);
-    }
-
-    /// Reshape to a mix of fixed and free axes.
-    ///
-    /// Unlike `reshapeSym` this needs no placeholder sizes: a `.symbol` dim resolves
-    /// its authoring size from the input that declared it. That is what lets a layer
-    /// write `&.{ try bld.dimAt(x, 0), try bld.dimAt(x, 1), .{ .size = heads }, ... }`
-    /// and stay correct whether or not the caller made those axes free.
-    pub fn reshapeDims(self: *Self, a: TensorRef, dims: []const Dim) Error!TensorRef {
-        var shape: [graph_mod.Graph.MAX_RANK]usize = undefined;
-        var symbols: [graph_mod.Graph.MAX_RANK]?[]const u8 = undefined;
-        try self.resolveDims(dims, &shape, &symbols);
-        return self.reshapeSym(a, shape[0..dims.len], symbols[0..dims.len]);
-    }
-
-    /// Slice to a mix of fixed and free lengths. See `reshapeDims`.
-    pub fn sliceDims(self: *Self, a: TensorRef, starts: []const usize, lens: []const Dim) Error!TensorRef {
-        var shape: [graph_mod.Graph.MAX_RANK]usize = undefined;
-        var symbols: [graph_mod.Graph.MAX_RANK]?[]const u8 = undefined;
-        try self.resolveDims(lens, &shape, &symbols);
-        return self.sliceSym(a, starts, shape[0..lens.len], symbols[0..lens.len]);
-    }
-
-    /// Split `dims` into the concrete sizes to author with and the symbol names to
-    /// record. A symbol no input declared is rejected here rather than at export,
-    /// where the offending call is no longer in view.
-    fn resolveDims(self: *const Self, dims: []const Dim, shape: []usize, symbols: []?[]const u8) Error!void {
-        if (dims.len == 0 or dims.len > graph_mod.Graph.MAX_RANK) return Error.InvalidArgument;
-        for (dims, 0..) |dim, i| {
-            switch (dim) {
-                .size => |n| {
-                    shape[i] = n;
-                    symbols[i] = null;
-                },
-                .symbol => |sym| {
-                    shape[i] = self.symbolSize(sym) orelse return Error.InvalidArgument;
-                    symbols[i] = sym;
-                },
-            }
-        }
-    }
-
+    /// Without axis `axis`, or without every axis fixed at 1. A free axis stays whatever
+    /// size it has here, since a run may give it another.
     pub fn squeeze(self: *Self, a: TensorRef, axis: ?i32) Error!TensorRef {
-        const out: ValueId = try self.graph.addViewSqueeze(a.value, axis);
+        const out: ValueId = if (axis) |ax| try self.graph.addViewSqueeze(a.value, ax) else blk: {
+            var shape: Shape = .{};
+            for ((try self.dims(a)).slice()) |d| {
+                if (d.formula != null or d.size != 1) try shape.append(d);
+            }
+            if (shape.rank == 0) try shape.append(.fixed(1));
+            break :blk try self.graph.addViewReshapeDims(a.value, shape.slice());
+        };
         try self.autoNameIfUnnamed(out, "squeeze");
         return .{ .value = out };
     }
@@ -1248,41 +1090,22 @@ pub const Builder = struct {
         return .{ .value = out };
     }
 
-    /// Slice where some lengths are symbolic. `lens[i]` is the concrete authoring
-    /// placeholder; `symbols[i]`, if non-null, names a dim symbol that length
-    /// takes at runtime (emitted as a symbolic term at export).
-    pub fn sliceSym(self: *Self, a: TensorRef, starts: []const usize, lens: []const usize, symbols: []const ?[]const u8) Error!TensorRef {
-        if (symbols.len != lens.len) return Error.InvalidArgument;
-        var idx_buf: [graph_mod.Graph.MAX_RANK]?u32 = @splat(null);
-        if (lens.len > idx_buf.len) return Error.InvalidArgument;
-        const out: ValueId = try self.graph.addViewSliceNDSym(a.value, starts, lens, idx_buf[0..lens.len]);
-        const ref: TensorRef = .{ .value = out };
+    /// Slice by starts and lengths that may be free. See `dims` and `dimOp`.
+    pub fn sliceDims(self: *Self, a: TensorRef, starts: []const Dim, lens: []const Dim) Error!TensorRef {
+        const out: ValueId = try self.graph.addViewSliceDims(a.value, starts, lens);
         try self.autoNameIfUnnamed(out, "slice");
-        try self.attrSymbols(ref, symbols, idx_buf[0..lens.len]);
-        try self.setViewFreeDims(out, idx_buf[0..lens.len]);
-        return ref;
+        return .{ .value = out };
     }
 
-    /// Take `len` elements starting at `start` along the last axis, keeping every
-    /// leading axis whole.
-    ///
-    /// This is how a fused projection is split back into its parts (QKV, gate/up),
-    /// which otherwise means building full `starts`/`lens` arrays at each call site.
+    /// `len` elements from `start` along the last axis, every other axis whole: how a
+    /// fused projection is split back into its parts (QKV, gate and up).
     pub fn sliceLastDim(self: *Self, a: TensorRef, start: usize, len: usize) Error!TensorRef {
-        const shape: []const usize = self.knownShape(a) orelse return Error.InvalidArgument;
-        if (shape.len == 0 or shape.len > graph_mod.Graph.MAX_RANK) return Error.InvalidArgument;
-
-        var starts: [graph_mod.Graph.MAX_RANK]usize = @splat(0);
-        var lens: [graph_mod.Graph.MAX_RANK]usize = @splat(0);
-        for (shape, 0..) |d, i| lens[i] = d;
-
-        const last: usize = shape.len - 1;
-        const end: usize = std.math.add(usize, start, len) catch return Error.InvalidArgument;
-        if (end > shape[last]) return Error.InvalidArgument;
-        starts[last] = start;
-        lens[last] = len;
-
-        return self.slice(a, starts[0..shape.len], lens[0..shape.len]);
+        var lens = try self.dims(a);
+        var starts: Shape = .{ .rank = lens.rank };
+        @memset(starts.axes[0..starts.rank], .fixed(0));
+        starts.axes[starts.rank - 1] = .fixed(start);
+        lens.axes[lens.rank - 1] = .fixed(len);
+        return self.sliceDims(a, starts.slice(), lens.slice());
     }
 
     pub fn slice2d(self: *Self, a: TensorRef, start0: usize, len0: usize, start1: usize, len1: usize) Error!TensorRef {

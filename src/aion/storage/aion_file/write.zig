@@ -16,8 +16,7 @@ const invalid_index = types.invalid_index;
 const PackageError = types.PackageError;
 const SectionType = types.SectionType;
 const SectionFlags = types.SectionFlags;
-const ShapeTerm = types.ShapeTerm;
-const BinaryDimExpr = types.BinaryDimExpr;
+const Dim = types.Dim;
 const DimExpr = types.DimExpr;
 const DimSymbol = types.DimSymbol;
 const Initializer = types.Initializer;
@@ -187,8 +186,8 @@ fn encodeDimExprsSection(allocator: std.mem.Allocator, exprs: []const DimExpr) P
                 try appendInt(&out, allocator, u8, 0);
                 try out.appendNTimes(allocator, 0, 3);
                 try appendInt(&out, allocator, u32, sym_idx);
-                try appendShapeTerm(&out, allocator, .{ .constant = 1 });
-                try appendShapeTerm(&out, allocator, .{ .constant = 1 });
+                try appendDim(&out, allocator, .fixed(1));
+                try appendDim(&out, allocator, .fixed(1));
             },
             .add => |bin| try appendBinaryDimExpr(&out, allocator, 1, bin),
             .sub => |bin| try appendBinaryDimExpr(&out, allocator, 2, bin),
@@ -244,12 +243,10 @@ fn encodeValuesSection(allocator: std.mem.Allocator, values: []const ValueRecord
     try appendInt(&out, allocator, u32, @intCast(values.len));
     for (values) |value| {
         try appendInt(&out, allocator, u8, @backingInt(value.dtype));
-        try appendInt(&out, allocator, u8, value.rank);
         try appendInt(&out, allocator, u8, @backingInt(value.source));
-        try appendInt(&out, allocator, u8, 0);
+        try appendInt(&out, allocator, u16, 0);
         try appendInt(&out, allocator, u32, value.initializer_index orelse invalid_index);
-        try appendInt(&out, allocator, u32, @intCast(value.shape_terms.len));
-        for (value.shape_terms) |term| try appendShapeTerm(&out, allocator, term);
+        try appendDims(&out, allocator, value.dims);
     }
     return out.toOwnedSlice(allocator);
 }
@@ -342,13 +339,9 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendInt(out, allocator, u8, @backingInt(cv.pad_mode));
             try appendSize(out, allocator, cv.groups);
         },
-        .LayerNorm => |ln| {
+        inline .LayerNorm, .RMSNorm => |ln| {
             try appendInt(out, allocator, f32, ln.eps);
-            try appendSymbolicAttr(out, allocator, ln.normalized_shape, ln.free_dims);
-        },
-        .RMSNorm => |ln| {
-            try appendInt(out, allocator, f32, ln.eps);
-            try appendSymbolicAttr(out, allocator, ln.normalized_shape, ln.free_dims);
+            try appendSizeArray(out, allocator, ln.normalized_shape);
         },
         .Attention => |attn| {
             try appendInt(out, allocator, f32, attn.scale);
@@ -417,13 +410,8 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendInt(out, allocator, u32, @intCast(node.extra_outputs.len));
             for (node.extra_outputs) |e| try appendInt(out, allocator, u32, e);
         },
-        .ViewReshape => |vr| {
-            try appendSymbolicAttr(out, allocator, vr.new_shape, vr.free_dims);
-        },
-        .ViewSqueeze => |vs| {
-            try appendInt(out, allocator, u8, if (vs.axis != null) 1 else 0);
-            if (vs.axis) |axis| try appendInt(out, allocator, i32, axis);
-        },
+        .ViewReshape => |vr| try appendDims(out, allocator, vr.new_shape),
+        .ViewSqueeze => |vs| try appendInt(out, allocator, i32, vs.axis),
         .ViewUnsqueeze => |vu| {
             try appendInt(out, allocator, i32, vu.axis);
         },
@@ -434,8 +422,8 @@ fn encodeNodeOp(out: *std.ArrayList(u8), allocator: std.mem.Allocator, node: Nod
             try appendInt(out, allocator, u8, @backingInt(pd.mode));
         },
         .ViewSliceND => |sl| {
-            try appendSizeArray(out, allocator, sl.starts);
-            try appendSymbolicAttr(out, allocator, sl.lens, sl.free_dims);
+            try appendDims(out, allocator, sl.starts);
+            try appendDims(out, allocator, sl.lens);
         },
     }
 
@@ -525,47 +513,24 @@ fn appendNamedValues(out: *std.ArrayList(u8), allocator: std.mem.Allocator, inte
     }
 }
 
-fn appendBinaryDimExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, kind: u8, bin: BinaryDimExpr) PackageError!void {
+fn appendBinaryDimExpr(out: *std.ArrayList(u8), allocator: std.mem.Allocator, kind: u8, bin: @FieldType(DimExpr, "add")) PackageError!void {
     try appendInt(out, allocator, u8, kind);
     try out.appendNTimes(allocator, 0, 3);
     try appendInt(out, allocator, u32, 0);
-    try appendShapeTerm(out, allocator, bin.lhs);
-    try appendShapeTerm(out, allocator, bin.rhs);
+    try appendDim(out, allocator, bin.lhs);
+    try appendDim(out, allocator, bin.rhs);
 }
 
-fn appendShapeTerm(out: *std.ArrayList(u8), allocator: std.mem.Allocator, term: ShapeTerm) PackageError!void {
-    switch (term) {
-        .constant => |value| {
-            try appendInt(out, allocator, u8, 0);
-            try out.appendNTimes(allocator, 0, 7);
-            try appendInt(out, allocator, u64, value);
-        },
-        .expr => |expr_idx| {
-            try appendInt(out, allocator, u8, 1);
-            try out.appendNTimes(allocator, 0, 7);
-            try appendInt(out, allocator, u64, expr_idx);
-        },
-    }
+fn appendDims(out: *std.ArrayList(u8), allocator: std.mem.Allocator, dims: []const Dim) PackageError!void {
+    try appendInt(out, allocator, u32, @intCast(dims.len));
+    for (dims) |d| try appendDim(out, allocator, d);
 }
 
-/// An op's shape attribute, written back as the `ShapeTerm` list the file stores: a free
-/// axis becomes its expression index, a fixed one its size. The inverse of
-/// `parse.readSymbolicAttr`.
-fn appendSymbolicAttr(
-    out: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    sizes: []const usize,
-    free_dims: []const ?u32,
-) !void {
-    try appendInt(out, allocator, u32, @intCast(sizes.len));
-    for (sizes, 0..) |size, i| {
-        const free_dim: ?u32 = if (i < free_dims.len) free_dims[i] else null;
-        if (free_dim) |expr| {
-            try appendShapeTerm(out, allocator, .{ .expr = expr });
-        } else {
-            try appendShapeTerm(out, allocator, .{ .constant = @intCast(size) });
-        }
-    }
+/// The inverse of `parse.readDim`.
+fn appendDim(out: *std.ArrayList(u8), allocator: std.mem.Allocator, dim: Dim) PackageError!void {
+    try appendInt(out, allocator, u8, @intFromBool(dim.formula != null));
+    try out.appendNTimes(allocator, 0, 7);
+    try appendInt(out, allocator, u64, dim.formula orelse dim.size);
 }
 
 /// A `usize` field, stored as u64.

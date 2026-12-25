@@ -51,15 +51,24 @@ _DESTRUCTOR = int(ffi.cast("uintptr_t", ffi.addressof(lib, "aionpy_dlpack_capsul
 
 _READ_ONLY = 1  # DLPACK_FLAG_BITMASK_READ_ONLY
 
-# The views handed to the core with a deleter of ours (`HostView.transfer`), by key:
-# each stays here, keeping its memory alive, until the core lets it go.
+# What the core uses the memory of, by key: views handed over with a deleter of ours
+# (`HostView.transfer`) and packages loaded from memory (`lend`). Each stays here, keeping
+# its memory alive, until the core lets it go.
 _OWNED: dict[int, object] = {}
 _owned_keys = itertools.count(1)
 
 
 @ffi.def_extern()
-def aionpy_release_owner(key: int) -> None:
-    _OWNED.pop(int(key), None)
+def aionpy_release_owner(key: Any) -> None:
+    _OWNED.pop(int(ffi.cast("uintptr_t", key)), None)
+
+
+def lend(owner: object) -> tuple[Any, Any]:
+    """Keep `owner` alive until the core calls the release function returned, first,
+    with the argument returned, second."""
+    key = next(_owned_keys)
+    _OWNED[key] = owner
+    return lib.aionpy_release_owner, ffi.cast("void*", key)
 
 _DEVICE_NAMES = {2: "CUDA", 4: "OpenCL", 7: "Vulkan", 8: "Metal", 10: "ROCm", 15: "WebGPU"}
 

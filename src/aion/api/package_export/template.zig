@@ -20,7 +20,6 @@ const Builder = types_mod.Builder;
 const NamedTensorRef = types_mod.NamedTensorRef;
 const TensorId = types_mod.TensorId;
 const Template = template_mod.Template;
-const max_rank = types_mod.max_rank;
 
 /// A Builder graph's symbolic records, each slice individually owned so `buildPackage`
 /// can hand them straight to a `Package`.
@@ -78,8 +77,7 @@ pub const Parts = struct {
     }
 };
 
-/// Snapshot `builder`'s graph. Shapes become terms — a declared symbolic input axis
-/// becomes an `.expr`, everything else a `.constant` — so the result serves every input
+/// Snapshot `builder`'s graph, free lengths and all, so the result serves every input
 /// size the model is run at.
 pub const Options = struct {
     /// Fail rather than inventing a name for an unnamed public input. A file's input
@@ -97,8 +95,10 @@ pub fn collect(
     if (outputs.len == 0) return error.InvalidArgument;
     const graph = builder.innerGraph();
 
-    var symbols = try Symbols.collect(allocator, builder, graph);
-    errdefer symbols.deinit(allocator);
+    const dim_symbols = try collectDimSymbols(allocator, graph);
+    errdefer package_file.types.freeDimSymbols(allocator, dim_symbols);
+    const dim_exprs = try allocator.dupe(package_file.DimExpr, graph.dims.exprs.items);
+    errdefer allocator.free(dim_exprs);
 
     const values = try allocator.alloc(package_file.ValueRecord, graph.values.items.len);
     errdefer collect_mod.freeValues(allocator, values);
@@ -108,31 +108,15 @@ pub fn collect(
 
     for (graph.values.items, 0..) |value, idx| {
         const dtype = value.dtype orelse return error.InvalidArgument;
-        const rank: u8 = @intCast(value.shape.len);
-        if (value.producer != null) {
-            values[idx] = .{
-                .dtype = dtype,
-                .rank = rank,
-                .source = .produced,
-                .shape_terms = try allocator.alloc(package_file.ShapeTerm, 0),
-            };
-            continue;
-        }
-        if (value.external) |ext| {
-            params[idx] = @intCast(ext);
-            values[idx] = .{
-                .dtype = dtype,
-                .rank = rank,
-                .source = .initializer,
-                .shape_terms = try package_file.makeConstantShapeTerms(allocator, value.shape),
-            };
-            continue;
-        }
+        if (value.external) |ext| params[idx] = @intCast(ext);
+        const source: package_file.ValueSource = if (value.producer != null)
+            .produced
+        else if (value.external != null) .initializer else .public_input;
+        const shape = value.dims();
         values[idx] = .{
             .dtype = dtype,
-            .rank = rank,
-            .source = .public_input,
-            .shape_terms = try symbols.inputTerms(allocator, idx, value.shape),
+            .source = source,
+            .dims = try allocator.dupe(package_file.Dim, shape.slice()),
         };
     }
 
@@ -151,7 +135,6 @@ pub fn collect(
     const regions = try collect_mod.collectRegions(allocator, graph);
     errdefer collect_mod.freeRegions(allocator, regions);
 
-    const owned = symbols.toOwned(allocator);
     return .{
         .values = values,
         .params = params,
@@ -162,8 +145,8 @@ pub fn collect(
         .input_values = input_values,
         .output_values = output_values,
         .debug_names = debug_names,
-        .dim_symbols = owned.dim_symbols,
-        .dim_exprs = owned.dim_exprs,
+        .dim_symbols = dim_symbols,
+        .dim_exprs = dim_exprs,
     };
 }
 
@@ -173,88 +156,13 @@ fn valueIds(allocator: std.mem.Allocator, named: []const package_file.NamedValue
     return out;
 }
 
-/// The Builder's declared dim symbols, resolved into the tables a template refers to.
-///
-/// Two lookup tables come out of this: which input axes are free (`input_expr`) and which
-/// view-op attribute axes are (`view_expr`). Both are (value, axis) -> expr index.
-pub const Symbols = struct {
-    dim_symbols: []package_file.DimSymbol,
-    dim_exprs: []package_file.DimExpr,
-    input_expr: []?u32,
-
-    /// The Builder's declared symbols, copied, plus the (value, axis) -> expr table the
-    /// input value records need.
-    ///
-    /// A view op's free axes are NOT here: the op carries its own symbol indices, which
-    /// are indices into this same list because the Builder interns in declaration order.
-    /// That is the whole reason a side table stopped being necessary.
-    pub fn collect(allocator: std.mem.Allocator, builder: *Builder, graph: *graph_mod.Graph) !Symbols {
-        const names = builder.symbolNames();
-        const dim_symbols = try allocator.alloc(package_file.DimSymbol, names.len);
-        errdefer allocator.free(dim_symbols);
-        var named: usize = 0;
-        errdefer for (dim_symbols[0..named]) |sym| allocator.free(sym.name);
-        for (names, 0..) |sym_name, idx| {
-            dim_symbols[idx] = .{ .name = try allocator.dupe(u8, sym_name) };
-            named += 1;
-        }
-
-        const dim_exprs = try allocator.alloc(package_file.DimExpr, names.len);
-        errdefer allocator.free(dim_exprs);
-        for (dim_exprs, 0..) |*expr, idx| expr.* = .{ .symbol = @intCast(idx) };
-
-        const input_expr = try allocator.alloc(?u32, graph.values.items.len * max_rank);
-        errdefer allocator.free(input_expr);
-        @memset(input_expr, null);
-
-        for (builder.dimSymbols()) |spec| {
-            const value_idx: usize = @intCast(spec.tensor.value);
-            if (value_idx >= graph.values.items.len) return error.InvalidArgument;
-            const value = graph.values.items[value_idx];
-            if (value.producer != null or value.external != null) return error.InvalidArgument;
-            if (spec.axis >= value.shape.len) return error.InvalidArgument;
-            input_expr[value_idx * max_rank + spec.axis] =
-                builder.symbolIndex(spec.name) orelse return error.InvalidArgument;
-        }
-
-        return .{ .dim_symbols = dim_symbols, .dim_exprs = dim_exprs, .input_expr = input_expr };
+/// The names of the graph's free lengths, in the order its formulas number them.
+fn collectDimSymbols(allocator: std.mem.Allocator, graph: *const graph_mod.Graph) ![]package_file.DimSymbol {
+    const out = try allocator.alloc(package_file.DimSymbol, graph.dims.symbols.items.len);
+    errdefer allocator.free(out);
+    for (graph.dims.symbols.items, out, 0..) |symbol, *slot, i| {
+        errdefer for (out[0..i]) |done| allocator.free(done.name);
+        slot.* = .{ .name = try allocator.dupe(u8, symbol.name) };
     }
-
-    /// This value's shape as terms, with declared free axes as expressions.
-    pub fn inputTerms(
-        self: *const Symbols,
-        allocator: std.mem.Allocator,
-        value_idx: usize,
-        shape: []const usize,
-    ) ![]package_file.ShapeTerm {
-        const terms = try allocator.alloc(package_file.ShapeTerm, shape.len);
-        for (shape, 0..) |dim, axis| {
-            terms[axis] = if (self.input_expr[value_idx * max_rank + axis]) |expr|
-                .{ .expr = expr }
-            else
-                .{ .constant = @intCast(dim) };
-        }
-        return terms;
-    }
-
-    pub const Tables = struct {
-        dim_symbols: []package_file.DimSymbol,
-        dim_exprs: []package_file.DimExpr,
-    };
-
-    /// Hand over the symbol tables and drop the scratch lookup.
-    pub fn toOwned(self: *Symbols, allocator: std.mem.Allocator) Tables {
-        allocator.free(self.input_expr);
-        const out: Tables = .{ .dim_symbols = self.dim_symbols, .dim_exprs = self.dim_exprs };
-        self.* = undefined;
-        return out;
-    }
-
-    pub fn deinit(self: *Symbols, allocator: std.mem.Allocator) void {
-        for (self.dim_symbols) |sym| allocator.free(sym.name);
-        allocator.free(self.dim_symbols);
-        allocator.free(self.dim_exprs);
-        allocator.free(self.input_expr);
-        self.* = undefined;
-    }
-};
+    return out;
+}

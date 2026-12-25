@@ -55,9 +55,12 @@ pub const SharedBytes = struct {
         map: std.Io.File.MemoryMap,
         heap: []align(64) u8,
         /// Memory someone else owns; `release(ctx)` hands it back.
-        external: struct { ctx: *anyopaque, release: *const fn (ctx: *anyopaque) void },
+        external: struct { ctx: ?*anyopaque, release: Release },
     },
     refs: std.atomic.Value(usize),
+
+    /// Hands memory back to its owner. Callable from C, so a host passes its own.
+    pub const Release = *const fn (ctx: ?*anyopaque) callconv(.c) void;
 
     /// Take `map` over, holding one reference for the caller.
     pub fn adoptMap(gpa: std.mem.Allocator, map: std.Io.File.MemoryMap) StorageError!*SharedBytes {
@@ -71,7 +74,7 @@ pub const SharedBytes = struct {
 
     /// Take memory someone else owns over, holding one reference for the caller:
     /// `release(ctx)` runs once the last holder lets go.
-    pub fn adoptExternal(gpa: std.mem.Allocator, ctx: *anyopaque, release_fn: *const fn (ctx: *anyopaque) void) StorageError!*SharedBytes {
+    pub fn adoptExternal(gpa: std.mem.Allocator, ctx: ?*anyopaque, release_fn: Release) StorageError!*SharedBytes {
         return create(gpa, .{ .external = .{ .ctx = ctx, .release = release_fn } });
     }
 
@@ -137,13 +140,15 @@ pub const SharedBytes = struct {
 
     extern "kernel32" fn VirtualUnlock(address: *anyopaque, size: usize) callconv(.winapi) std.os.windows.BOOL;
 
-    /// The heap buffer back, when the caller holds the only reference to it; this
-    /// is then gone. Null for a mapping or a buffer someone else still holds.
-    fn reclaim(self: *SharedBytes) ?[]align(64) u8 {
+    /// The heap buffer back, when `bytes` is all of it and the caller holds the only
+    /// reference; this is then gone. Null for a mapping, a part of a buffer, or one
+    /// someone else still holds.
+    fn reclaim(self: *SharedBytes, bytes: []const u8) ?[]align(64) u8 {
         const heap = switch (self.source) {
             .heap => |h| h,
             .map, .external => return null,
         };
+        if (heap.ptr != bytes.ptr or heap.len != bytes.len) return null;
         if (self.refs.load(.acquire) != 1) return null;
         self.gpa.destroy(self);
         return heap;
@@ -334,7 +339,7 @@ pub const Tensor = struct {
     /// else holds them, else copied. A no-op for owned bytes.
     pub fn ensureWritable(self: *Self) StorageError!void {
         const s = self.shared orelse return;
-        if (s.reclaim()) |heap| {
+        if (s.reclaim(self.data)) |heap| {
             self.data = heap;
             self.owns_data = true;
             self.shared = null;

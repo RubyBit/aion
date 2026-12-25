@@ -268,11 +268,8 @@ class Attention(Module):
                 **opts,
             )
             # Heads merge back into one feature axis; batch and time carry over.
-            d = attn.dims
-            sizes = attn.shape
-            return self.o_proj(
-                b.reshape(attn, (d[0], d[1], sizes[2] * sizes[3]))
-            )
+            batch, seq, heads, head_dim = attn.dims
+            return self.o_proj(b.reshape(attn, (batch, seq, heads * head_dim)))
 
 
 class RelPosSelfAttention(Module):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-import os
+from collections.abc import Buffer
 from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Iterable, Mapping, TypeAlias, Union
@@ -18,7 +18,7 @@ from ._ffi.runtime import (
     model_dtype,
     model_name,
     model_output_is_state,
-    model_rank,
+    model_shape,
     reset_session_state,
     run_session,
     session_output_tensor,
@@ -41,9 +41,12 @@ InputValue: TypeAlias = Union["Tensor", ArrayLike]
 
 @dataclass(frozen=True)
 class TensorSpec:
+    """An input or output. A free axis of `shape` is a string: a name whose size each run's
+    inputs give, or for an output a formula over those names, as in ``(1, "(T + 1) // 2")``."""
+
     name: str
     dtype: AionDType
-    rank: int
+    shape: tuple[int | str, ...]
 
 
 class Model:
@@ -134,7 +137,7 @@ class Model:
     def load(
         cls,
         ctx: "Context",
-        path: str,
+        source: str | Buffer,
         *,
         device: DeviceLike = None,
         cache_capacity: int | None = None,
@@ -144,6 +147,11 @@ class Model:
         plan_cache_budget_bytes: int | None = None,
     ) -> "Model":
         """Load a model onto `device` (default CPU).
+
+        `source` is the path of an ``.aion`` file, or a buffer that holds one (bytes, a
+        memory map). A buffer aligned to 64 bytes is used in place, and must not change
+        while the model lives; any other is copied, as ``bytes`` always are. Prefer the
+        path for a model that is a file: it takes less memory.
 
         The GPU it targets must be registered on `ctx` (see `Context(gpus=...)`
         or `Context.gpu()`). The model's backend and weight layout follow the
@@ -167,10 +175,6 @@ class Model:
         A dropped shape is compiled again when it comes back.
         """
 
-        if not isinstance(path, str):
-            raise TypeError("path must be a str")
-
-        absolute = os.path.isabs(path)
         device_kind: int | None = None
         device_index = 0
         if device is not None and not _is_cpu(device):
@@ -178,8 +182,7 @@ class Model:
 
         handle = load_model(
             ctx.ptr,
-            path,
-            absolute=absolute,
+            source,
             device_kind=device_kind,
             device_index=device_index,
             cache_capacity=cache_capacity,
@@ -211,23 +214,23 @@ class Model:
 
     def input_specs(self) -> list[TensorSpec]:
         names = self.input_names()
-        return [TensorSpec(name=name, dtype=self.input_dtype(i), rank=self.input_rank(i)) for i, name in enumerate(names)]
+        return [TensorSpec(name=name, dtype=self.input_dtype(i), shape=self.input_shape(i)) for i, name in enumerate(names)]
 
     def output_specs(self) -> list[TensorSpec]:
         names = self.output_names()
-        return [TensorSpec(name=name, dtype=self.output_dtype(i), rank=self.output_rank(i)) for i, name in enumerate(names)]
+        return [TensorSpec(name=name, dtype=self.output_dtype(i), shape=self.output_shape(i)) for i, name in enumerate(names)]
 
     def input_dtype(self, index: int) -> AionDType:
         return model_dtype(self._require_handle(), "input", index)
 
-    def input_rank(self, index: int) -> int:
-        return model_rank(self._require_handle(), "input", index)
+    def input_shape(self, index: int) -> tuple[int | str, ...]:
+        return model_shape(self._require_handle(), "input", index)
 
     def output_dtype(self, index: int) -> AionDType:
         return model_dtype(self._require_handle(), "output", index)
 
-    def output_rank(self, index: int) -> int:
-        return model_rank(self._require_handle(), "output", index)
+    def output_shape(self, index: int) -> tuple[int | str, ...]:
+        return model_shape(self._require_handle(), "output", index)
 
     def output_is_state(self, index: int) -> bool:
         """Whether output `index` is io-aliased recurrent state (a `next_*` carry

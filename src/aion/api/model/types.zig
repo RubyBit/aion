@@ -22,7 +22,8 @@ pub const SignatureInfo = struct {
     name: []const u8,
     value: u32,
     dtype: DType,
-    rank: u8,
+    /// Its axes; `Model.writeDim` says what a free one is. The template owns them.
+    dims: []const package_file.Dim,
 };
 
 pub const IoAliasInfo = struct {

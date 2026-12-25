@@ -212,8 +212,21 @@ typedef struct AionLoadModelOptions {
     uint64_t plan_cache_budget_bytes;
 } AionLoadModelOptions;
 
+typedef struct AionDim {
+    size_t size;
+    uint32_t formula;
+} AionDim;
+
 AionStatus aion_model_load_path(AionContext* ctx, const char* path, const AionLoadModelOptions* opts, AionModel** out_model);
 AionStatus aion_model_load_path_absolute(AionContext* ctx, const char* absolute_path, const AionLoadModelOptions* opts, AionModel** out_model);
+AionStatus aion_model_load_bytes(
+    AionContext* ctx,
+    const uint8_t* bytes,
+    size_t len,
+    void (*release)(void* owner),
+    void* owner,
+    const AionLoadModelOptions* opts,
+    AionModel** out_model);
 void aion_model_destroy(AionModel* m);
 
 size_t aion_model_input_count(const AionModel* m);
@@ -226,6 +239,9 @@ AionStatus aion_model_input_dtype(const AionModel* m, size_t index, AionDType* o
 AionStatus aion_model_input_rank(const AionModel* m, size_t index, size_t* out_rank);
 AionStatus aion_model_output_dtype(const AionModel* m, size_t index, AionDType* out_dtype);
 AionStatus aion_model_output_rank(const AionModel* m, size_t index, size_t* out_rank);
+AionStatus aion_model_input_dims(const AionModel* m, size_t index, AionDim* out_dims, size_t out_rank);
+AionStatus aion_model_output_dims(const AionModel* m, size_t index, AionDim* out_dims, size_t out_rank);
+AionStatus aion_model_dim_text(const AionModel* m, AionDim dim, char* buf, size_t cap, size_t* out_len);
 AionStatus aion_model_output_is_state(const AionModel* m, size_t index, uint8_t* out_is_state);
 
 AionStatus aion_session_create(AionModel* m, AionSession** out_session);
@@ -284,6 +300,14 @@ typedef enum AionBinaryOp {
     AION_BINARY_MAX = 11,
     AION_BINARY_MIN = 12,
 } AionBinaryOp;
+
+typedef enum AionDimOp {
+    AION_DIM_ADD = 0,
+    AION_DIM_SUB = 1,
+    AION_DIM_MUL = 2,
+    AION_DIM_FLOOR_DIV = 3,
+    AION_DIM_MAX = 4,
+} AionDimOp;
 
 typedef enum AionReduceOp {
     AION_REDUCE_SUM = 0,
@@ -372,10 +396,10 @@ typedef union AionOpAttr {
     struct { float base_frequency; float scale_factor; float rope_proportion; } rope1d;
     struct { AionReduceOp op; int32_t axis; uint8_t has_axis; } reduce;
     struct { int32_t axis; } concat;
-    struct { const size_t* shape; size_t shape_len; const char* const* shape_symbols; } reshape;
+    struct { const AionDim* shape; size_t shape_len; } reshape;
     struct { int32_t axis; uint8_t has_axis; } squeeze;
     struct { int32_t axis; } unsqueeze;
-    struct { const size_t* starts; const size_t* lens; size_t len; const char* const* len_symbols; } slice;
+    struct { const AionDim* starts; const AionDim* lens; size_t len; } slice;
     struct { size_t n_fft; size_t hop_length; uint8_t center; } stft;
     struct { AionDType to_dtype; } cast;
     struct { int32_t axis; } argmax;
@@ -411,8 +435,10 @@ AionStatus aion_builder_has_param_named(const AionBuilder* b, const char* name, 
 AionStatus aion_builder_value_rank(const AionBuilder* b, AionValueId value, size_t* out_rank);
 AionStatus aion_builder_value_shape(const AionBuilder* b, AionValueId value, size_t* out_dims, size_t out_rank);
 AionStatus aion_builder_value_dtype(const AionBuilder* b, AionValueId value, AionDType* out_dtype);
-AionStatus aion_builder_value_dim_symbol(const AionBuilder* b, AionValueId value, size_t axis, char* buf, size_t cap, size_t* out_len);
-AionStatus aion_builder_symbol_size(const AionBuilder* b, const char* name, size_t* out_size);
+AionStatus aion_builder_value_dims(const AionBuilder* b, AionValueId value, AionDim* out_dims, size_t out_rank);
+AionStatus aion_builder_dim_named(const AionBuilder* b, const char* name, AionDim* out_dim);
+AionStatus aion_builder_dim_op(AionBuilder* b, AionDimOp op, AionDim lhs, AionDim rhs, AionDim* out_dim);
+AionStatus aion_builder_dim_text(const AionBuilder* b, AionDim dim, char* buf, size_t cap, size_t* out_len);
 
 AionStatus aion_builder_op(AionBuilder* b, const AionOpSpec* spec, AionValueId* out_value);
 

@@ -60,8 +60,8 @@ pub const GLU = struct {
         const scope = try layer.enter(bld, self.name);
         defer layer.leave(bld, scope);
         const both = try layer.at(self.proj, "proj").forward(bld, x);
-        const a = try layer.sliceLast(bld, both, 0, half);
-        const g = try layer.sliceLast(bld, both, half, half);
+        const a = try bld.sliceLastDim(both, 0, half);
+        const g = try bld.sliceLastDim(both, half, half);
         return bld.mul(try bld.unary(.sigmoid, g), a);
     }
 };

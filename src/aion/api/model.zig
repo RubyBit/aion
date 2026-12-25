@@ -21,6 +21,7 @@ const env_util = @import("../env.zig");
 
 const backend_mod = @import("../backend/backend.zig");
 const graph_mod = @import("../graph/graph.zig");
+const dim_mod = @import("../graph/dim.zig");
 const program_mod = @import("../graph/program.zig");
 const executable = @import("../runtime/executable.zig");
 const package_file = @import("../storage/aion_file.zig");
@@ -102,6 +103,13 @@ pub const TemplateOwner = union(enum) {
         return switch (self.*) {
             .package => |*p| p.debug_names,
             .parts => |*parts| parts.debug_names,
+        };
+    }
+
+    fn dimSymbols(self: *const TemplateOwner) []const package_file.DimSymbol {
+        return switch (self.*) {
+            .package => |*p| p.dim_symbols,
+            .parts => |*parts| parts.dim_symbols,
         };
     }
 
@@ -265,6 +273,12 @@ pub const Model = struct {
     /// state, sharing the weights and compiled programs. Destroy it before the model.
     pub fn createSession(self: *Self) api_errors.ApiError!Session {
         return Session.init(self);
+    }
+
+    /// Write an input's or output's axis the way it would be typed: `12`, `T`, `T // 2`.
+    pub fn writeDim(self: *const Self, d: package_file.Dim, w: *std.Io.Writer) (error{InvalidArgument} || std.Io.Writer.Error)!void {
+        if (d.formula) |f| if (f >= self.template.dim_exprs.len) return error.InvalidArgument;
+        return dim_mod.write(d, self.template.dim_exprs, self.template_owner.dimSymbols(), w);
     }
 
     pub fn inputNames(self: *const Self) []const SignatureInfo {
@@ -739,7 +753,7 @@ pub const Model = struct {
             const oi: usize = alias.output;
             if (ii >= input_signatures.len or oi >= output_signatures.len) continue;
             if (input_signatures[ii].dtype != output_signatures[oi].dtype) continue;
-            if (input_signatures[ii].rank != output_signatures[oi].rank) continue;
+            if (input_signatures[ii].dims.len != output_signatures[oi].dims.len) continue;
             valid_alias_count += 1;
         }
 
@@ -760,7 +774,7 @@ pub const Model = struct {
             const oi: usize = alias.output;
             if (ii >= input_signatures.len or oi >= output_signatures.len) continue;
             if (input_signatures[ii].dtype != output_signatures[oi].dtype) continue;
-            if (input_signatures[ii].rank != output_signatures[oi].rank) continue;
+            if (input_signatures[ii].dims.len != output_signatures[oi].dims.len) continue;
 
             if (input_alias_output_indices[ii] != types_mod.invalid_alias_index) return error.InvalidArgument;
             if (output_alias_input_indices[oi] != types_mod.invalid_alias_index) return error.InvalidArgument;
@@ -810,7 +824,7 @@ pub const Model = struct {
                     if (role.capacity_symbol == package_file.invalid_index) continue;
                     if (role.capacity_symbol >= dim_symbol_count) return error.InvalidArgument;
                     if (role.retained_history_tokens != 0) {
-                        if (input_signatures[i].rank != 4 or role.axis != 1) return error.InvalidArgument;
+                        if (input_signatures[i].dims.len != 4 or role.axis != 1) return error.InvalidArgument;
                         const history: usize = role.retained_history_tokens;
                         state_input_policies[i] = .{ .rolling = .{ .history_tokens = history } };
                         symbol_defaults[role.capacity_symbol] = std.math.add(usize, history, 1) catch return error.InvalidArgument;
@@ -823,7 +837,7 @@ pub const Model = struct {
                     const growable: ?types_mod.CacheGrowth = opts.cache.growable;
                     if (growable != null and
                         (role.flags & package_file.InputRoleFlags.allow_growable) != 0 and
-                        input_signatures[i].rank == 4 and role.axis == 1 and
+                        input_signatures[i].dims.len == 4 and role.axis == 1 and
                         appendPositionsAreExternal(template))
                     {
                         const g = growable.?;

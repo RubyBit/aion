@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const std = @import("std");
 
+const Dim = @import("graph/dim.zig").Dim;
+
 pub const Origin = struct { output: u32, operation: []const u8 };
 
 pub const Phase = enum(u32) { none, validation, lowering, execution };
@@ -150,10 +152,18 @@ pub const Diagnostic = struct {
                 const Payload = @TypeOf(payload);
                 if (@typeInfo(Payload) != .@"struct") return;
                 inline for (@typeInfo(Payload).@"struct".field_names) |field_name| {
-                    self.appendDetail("; {s}={any}", .{ field_name, @field(payload, field_name) });
+                    self.appendDetail("; {s}=", .{field_name});
+                    self.appendValue(@field(payload, field_name));
                 }
             },
         }
+    }
+
+    /// Lengths print as their sizes, like the shapes next to them.
+    fn appendValue(self: *Diagnostic, value: anytype) void {
+        if (@TypeOf(value) != []const Dim) return self.appendDetail("{any}", .{value});
+        for (value, 0..) |d, i| self.appendDetail("{s}{d}", .{ if (i == 0) "{ " else ", ", d.size });
+        self.appendDetail(" }}", .{});
     }
 };
 

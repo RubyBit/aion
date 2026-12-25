@@ -534,6 +534,21 @@ unsafe extern "C" {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct AionDim {
+    pub size: usize,
+    pub formula: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of AionDim"][::core::mem::size_of::<AionDim>() - 16usize];
+    ["Alignment of AionDim"][::core::mem::align_of::<AionDim>() - 8usize];
+    ["Offset of field: AionDim::size"][::core::mem::offset_of!(AionDim, size) - 0usize];
+    [
+        "Offset of field: AionDim::formula",
+    ][::core::mem::offset_of!(AionDim, formula) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct AionLoadModelOptions {
     pub device_kind: u32,
     pub device_index: u32,
@@ -611,6 +626,19 @@ unsafe extern "C" {
     ) -> AionStatus;
 }
 unsafe extern "C" {
+    pub fn aion_model_load_bytes(
+        ctx: *mut AionContext,
+        bytes: *const u8,
+        len: usize,
+        release: ::core::option::Option<
+            unsafe extern "C" fn(owner: *mut ::core::ffi::c_void),
+        >,
+        owner: *mut ::core::ffi::c_void,
+        opts: *const AionLoadModelOptions,
+        out_model: *mut *mut AionModel,
+    ) -> AionStatus;
+}
+unsafe extern "C" {
     pub fn aion_model_destroy(m: *mut AionModel);
 }
 unsafe extern "C" {
@@ -663,6 +691,31 @@ unsafe extern "C" {
         m: *const AionModel,
         index: usize,
         out_rank: *mut usize,
+    ) -> AionStatus;
+}
+unsafe extern "C" {
+    pub fn aion_model_input_dims(
+        m: *const AionModel,
+        index: usize,
+        out_dims: *mut AionDim,
+        out_rank: usize,
+    ) -> AionStatus;
+}
+unsafe extern "C" {
+    pub fn aion_model_output_dims(
+        m: *const AionModel,
+        index: usize,
+        out_dims: *mut AionDim,
+        out_rank: usize,
+    ) -> AionStatus;
+}
+unsafe extern "C" {
+    pub fn aion_model_dim_text(
+        m: *const AionModel,
+        dim: AionDim,
+        buf: *mut ::core::ffi::c_char,
+        cap: usize,
+        out_len: *mut usize,
     ) -> AionStatus;
 }
 unsafe extern "C" {
@@ -792,6 +845,16 @@ impl AionBinaryOp {
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub struct AionBinaryOp(pub ::core::ffi::c_uint);
+impl AionDimOp {
+    pub const AION_DIM_ADD: AionDimOp = AionDimOp(0);
+    pub const AION_DIM_SUB: AionDimOp = AionDimOp(1);
+    pub const AION_DIM_MUL: AionDimOp = AionDimOp(2);
+    pub const AION_DIM_FLOOR_DIV: AionDimOp = AionDimOp(3);
+    pub const AION_DIM_MAX: AionDimOp = AionDimOp(4);
+}
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct AionDimOp(pub ::core::ffi::c_uint);
 impl AionReduceOp {
     pub const AION_REDUCE_SUM: AionReduceOp = AionReduceOp(0);
     pub const AION_REDUCE_MEAN: AionReduceOp = AionReduceOp(1);
@@ -1264,15 +1327,14 @@ const _: () = {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_13 {
-    pub shape: *const usize,
+    pub shape: *const AionDim,
     pub shape_len: usize,
-    pub shape_symbols: *const *const ::core::ffi::c_char,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of AionOpAttr__bindgen_ty_13",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_13>() - 24usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_13>() - 16usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_13",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_13>() - 8usize];
@@ -1282,9 +1344,6 @@ const _: () = {
     [
         "Offset of field: AionOpAttr__bindgen_ty_13::shape_len",
     ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_13, shape_len) - 8usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_13::shape_symbols",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_13, shape_symbols) - 16usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1327,16 +1386,15 @@ const _: () = {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct AionOpAttr__bindgen_ty_16 {
-    pub starts: *const usize,
-    pub lens: *const usize,
+    pub starts: *const AionDim,
+    pub lens: *const AionDim,
     pub len: usize,
-    pub len_symbols: *const *const ::core::ffi::c_char,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of AionOpAttr__bindgen_ty_16",
-    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_16>() - 32usize];
+    ][::core::mem::size_of::<AionOpAttr__bindgen_ty_16>() - 24usize];
     [
         "Alignment of AionOpAttr__bindgen_ty_16",
     ][::core::mem::align_of::<AionOpAttr__bindgen_ty_16>() - 8usize];
@@ -1349,9 +1407,6 @@ const _: () = {
     [
         "Offset of field: AionOpAttr__bindgen_ty_16::len",
     ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, len) - 16usize];
-    [
-        "Offset of field: AionOpAttr__bindgen_ty_16::len_symbols",
-    ][::core::mem::offset_of!(AionOpAttr__bindgen_ty_16, len_symbols) - 24usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1692,20 +1747,36 @@ unsafe extern "C" {
     ) -> AionStatus;
 }
 unsafe extern "C" {
-    pub fn aion_builder_value_dim_symbol(
+    pub fn aion_builder_value_dims(
         b: *const AionBuilder,
         value: AionValueId,
-        axis: usize,
-        buf: *mut ::core::ffi::c_char,
-        cap: usize,
-        out_len: *mut usize,
+        out_dims: *mut AionDim,
+        out_rank: usize,
     ) -> AionStatus;
 }
 unsafe extern "C" {
-    pub fn aion_builder_symbol_size(
+    pub fn aion_builder_dim_named(
         b: *const AionBuilder,
         name: *const ::core::ffi::c_char,
-        out_size: *mut usize,
+        out_dim: *mut AionDim,
+    ) -> AionStatus;
+}
+unsafe extern "C" {
+    pub fn aion_builder_dim_op(
+        b: *mut AionBuilder,
+        op: AionDimOp,
+        lhs: AionDim,
+        rhs: AionDim,
+        out_dim: *mut AionDim,
+    ) -> AionStatus;
+}
+unsafe extern "C" {
+    pub fn aion_builder_dim_text(
+        b: *const AionBuilder,
+        dim: AionDim,
+        buf: *mut ::core::ffi::c_char,
+        cap: usize,
+        out_len: *mut usize,
     ) -> AionStatus;
 }
 unsafe extern "C" {

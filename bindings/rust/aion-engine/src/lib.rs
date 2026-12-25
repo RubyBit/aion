@@ -69,7 +69,7 @@ mod tensor;
 pub use context::{Context, ContextBuilder};
 pub use error::{Diagnostic, Error, Phase, Result, Status};
 pub use input::{Array, Input};
-pub use model::{CacheCapacity, Device, Growable, LoadOptions, Model, TensorInfo};
+pub use model::{Axis, CacheCapacity, Device, Growable, LoadOptions, Model, TensorInfo};
 pub use session::{Session, StatePolicy};
 pub use tensor::{DType, Element, Tensor, View};
 

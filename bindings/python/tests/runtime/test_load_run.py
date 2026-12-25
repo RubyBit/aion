@@ -2,6 +2,9 @@
 """Load a synthetic `.aion` package and run it through the Zig runtime."""
 from __future__ import annotations
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
@@ -122,3 +125,42 @@ def test_errors_name_the_failing_call_and_carry_a_diagnostic(tiny_model):
                 model_name(m.ptr, "input", 5)
             assert info.value.message == "model_input_name: index 5, but there are 1"
             assert info.value.diagnostic is None
+
+
+def test_specs_say_which_axes_are_free(tmp_path):
+    path = str(tmp_path / "free.aion")
+    with aion.Context(thread_count=1) as ctx:
+        with aion.Builder(ctx) as b:
+            x = b.input((1, 8, 2), dynamic={1: "T"}).rename("x")
+            y = b.conv1d(x, b.param(np.ones((1, 2, 2), np.float32)), stride=2)
+            b.export(path, {"y": y})
+        with aion.Model.load(ctx, path) as model:
+            assert [s.shape for s in model.input_specs()] == [(1, "T", 2)]
+            assert [s.shape for s in model.output_specs()] == [(1, "(T + 1) // 2", 2)]
+
+
+@pytest.mark.parametrize("aligned", [True, False])
+def test_load_from_memory(tiny_model, aligned):
+    data = tiny_model.path.read_bytes()
+    room = np.zeros(len(data) + 128, np.uint8)
+    start = -room.ctypes.data % 64 + (0 if aligned else 1)
+    room[start : start + len(data)] = np.frombuffer(data, np.uint8)
+    source = room[start : start + len(data)]
+    held = weakref.ref(source)
+    with aion.Context(thread_count=1) as ctx:
+        model = aion.Model.load(ctx, source)
+        del source
+        gc.collect()
+        # In place, the model keeps the buffer alive; a copy lets it go at once.
+        assert (held() is not None) == aligned
+        with model.session() as session, aion.Model.load(ctx, str(tiny_model.path)) as want, want.session() as expected:
+            name = model.input_names()[0]
+            got = session.run({name: tiny_model.x})
+            for key, value in expected.run({name: tiny_model.x}).items():
+                np.testing.assert_array_equal(np.asarray(got[key]), np.asarray(value))
+        model.close()
+        gc.collect()
+        assert held() is None
+
+        with pytest.raises(aion.AionError):
+            aion.Model.load(ctx, b"not a model")

@@ -2,13 +2,14 @@
 """Typed façade for context, model, and tensor C ABI operations."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+import os
+from collections.abc import Buffer, Sequence
 from typing import Any, Literal
 
 from ..device import GpuOptions, normalize_gpu_backend, normalize_gpu_power
 from ..enums import AionDType
 from ._raw import ffi, lib
-from .dlpack import HostView
+from .dlpack import HostView, lend
 from .handles import ContextHandle, ModelHandle, SessionHandle, TensorHandle
 from .status import raise_for_status
 
@@ -34,9 +35,8 @@ def destroy_context(ctx: ContextHandle) -> None:
 
 def load_model(
     ctx: ContextHandle,
-    path: str,
+    source: str | Buffer,
     *,
-    absolute: bool,
     device_kind: int | None,
     device_index: int,
     cache_capacity: int | None,
@@ -46,7 +46,6 @@ def load_model(
     plan_cache_budget_bytes: int | None,
 ) -> ModelHandle:
     out = ffi.new("AionModel**")
-    c_path = ffi.new("char[]", path.encode("utf-8"))
     opts = ffi.new("AionLoadModelOptions*")
     opts.auto_init_inputs = 1
     opts.auto_positions = 1 if auto_positions else 0
@@ -60,10 +59,13 @@ def load_model(
             opts.cache_initial_capacity_tokens = int(initial_cache_capacity)
     if plan_cache_budget_bytes is not None:
         opts.plan_cache_budget_bytes = int(plan_cache_budget_bytes)
-    if absolute:
-        status = lib.aion_model_load_path_absolute(ctx.raw, c_path, opts, out)
+    if isinstance(source, str):
+        c_path = ffi.new("char[]", source.encode("utf-8"))
+        load = lib.aion_model_load_path_absolute if os.path.isabs(source) else lib.aion_model_load_path
+        status = load(ctx.raw, c_path, opts, out)
     else:
-        status = lib.aion_model_load_path(ctx.raw, c_path, opts, out)
+        data = ffi.from_buffer("uint8_t[]", source)
+        status = lib.aion_model_load_bytes(ctx.raw, data, len(data), *lend(data), opts, out)
     raise_for_status(status)
     return ModelHandle(out[0])
 
@@ -107,16 +109,26 @@ def model_dtype(
     return AionDType(int(out[0]))
 
 
-def model_rank(
+def model_shape(
     model: ModelHandle,
     kind: Literal["input", "output"],
     index: int,
-) -> int:
-    fn = lib.aion_model_input_rank if kind == "input" else lib.aion_model_output_rank
-    out = ffi.new("size_t*")
-    status = fn(model.raw, int(index), out)
-    raise_for_status(status)
-    return int(out[0])
+) -> tuple[int | str, ...]:
+    rank_of = lib.aion_model_input_rank if kind == "input" else lib.aion_model_output_rank
+    dims_of = lib.aion_model_input_dims if kind == "input" else lib.aion_model_output_dims
+    rank = ffi.new("size_t*")
+    raise_for_status(rank_of(model.raw, int(index), rank))
+    dims = ffi.new("AionDim[]", int(rank[0]))
+    raise_for_status(dims_of(model.raw, int(index), dims, len(dims)))
+    return tuple(int(d.size) if d.formula == 0 else _dim_text(model, d) for d in dims)
+
+
+def _dim_text(model: ModelHandle, dim: Any) -> str:
+    out_len = ffi.new("size_t*")
+    raise_for_status(lib.aion_model_dim_text(model.raw, dim, ffi.NULL, 0, out_len))
+    buf = ffi.new("char[]", int(out_len[0]) + 1)
+    raise_for_status(lib.aion_model_dim_text(model.raw, dim, buf, len(buf), out_len))
+    return ffi.string(buf).decode("utf-8")
 
 
 def create_session(model: ModelHandle) -> SessionHandle:
@@ -255,6 +267,7 @@ __all__ = [
     "model_dtype",
     "model_name",
     "model_output_is_state",
+    "model_shape",
     "read_view",
     "reset_session_state",
     "run_session",

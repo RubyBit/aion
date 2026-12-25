@@ -516,36 +516,33 @@ impl<'b> Value<'b> {
         self.reduce(sys::AionReduceOp::AION_REDUCE_MIN, None)
     }
 
-    /// The same elements in `shape`. An axis given as a symbol stays dynamic.
-    pub fn reshape<D: Into<Dim>>(self, shape: impl IntoIterator<Item = D>) -> Value<'b> {
-        let Some(dims) = self.b.view_dims("reshape", shape.into_iter().map(Into::into).collect()) else {
-            return self.b.dead();
-        };
+    /// The same elements in `shape`. See [`dims`](Value::dims) for a dynamic axis.
+    pub fn reshape<D: Into<Dim<'b>>>(self, shape: impl IntoIterator<Item = D>) -> Value<'b> {
+        let Some(shape) = self.b.raw_dims(shape) else { return self.b.dead() };
         let mut a = attr();
-        a.reshape.shape = dims.sizes.as_ptr();
-        a.reshape.shape_len = dims.sizes.len();
-        a.reshape.shape_symbols = dims.symbols();
+        a.reshape.shape = shape.as_ptr();
+        a.reshape.shape_len = shape.len();
         self.b.op(Op::AION_OP_RESHAPE, &[self], a)
     }
 
-    /// `lens[i]` elements from `starts[i]` along each axis. A length given as a
-    /// symbol stays dynamic.
-    pub fn slice<D: Into<Dim>>(self, starts: &[usize], lens: impl IntoIterator<Item = D>) -> Value<'b> {
-        let Some(dims) = self.b.view_dims("slice", lens.into_iter().map(Into::into).collect()) else {
+    /// `lens[i]` elements from `starts[i]` along each axis. Either can be dynamic: the
+    /// last step of a `[batch, seq, width]` starts at `seq - 1`.
+    pub fn slice<S: Into<Dim<'b>>, L: Into<Dim<'b>>>(
+        self,
+        starts: impl IntoIterator<Item = S>,
+        lens: impl IntoIterator<Item = L>,
+    ) -> Value<'b> {
+        let (Some(starts), Some(lens)) = (self.b.raw_dims(starts), self.b.raw_dims(lens)) else {
             return self.b.dead();
         };
-        if dims.sizes.len() != starts.len() {
-            self.b.fail(crate::Error::invalid(
-                "slice",
-                format!("{} starts but {} lengths", starts.len(), dims.sizes.len()),
-            ));
+        if starts.len() != lens.len() {
+            self.b.fail(crate::Error::invalid("slice", format!("{} starts but {} lengths", starts.len(), lens.len())));
             return self.b.dead();
         }
         let mut a = attr();
         a.slice.starts = starts.as_ptr();
-        a.slice.lens = dims.sizes.as_ptr();
-        a.slice.len = starts.len();
-        a.slice.len_symbols = dims.symbols();
+        a.slice.lens = lens.as_ptr();
+        a.slice.len = lens.len();
         self.b.op(Op::AION_OP_SLICE, &[self], a)
     }
 
@@ -557,10 +554,10 @@ impl<'b> Value<'b> {
             self.b.fail(crate::Error::invalid("slice_last", "a value of rank 0"));
             return self.b.dead();
         };
-        *last = Dim::Fixed(len);
+        *last = len.into();
         let mut starts = vec![0; dims.len()];
         *starts.last_mut().unwrap_or(&mut 0) = start;
-        self.slice(&starts, dims)
+        self.slice(starts, dims)
     }
 
     /// Drop the size-1 `axis`.
@@ -571,7 +568,7 @@ impl<'b> Value<'b> {
         self.b.op(Op::AION_OP_SQUEEZE, &[self], a)
     }
 
-    /// Drop every size-1 axis.
+    /// Drop every axis fixed at 1.
     pub fn squeeze_all(self) -> Value<'b> {
         self.b.op(Op::AION_OP_SQUEEZE, &[self], attr())
     }

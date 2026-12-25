@@ -290,36 +290,76 @@ pub const Context = struct {
         return self.exportModel(file, bld, outputs, opts);
     }
 
-    /// Import `mapped`'s weights as views of the file mapping, which the store's
-    /// tensors then keep alive; `mapped` is left without it, its payload views dropped.
-    /// Whatever the target, a weight starts here: the first compile moves each one a
-    /// device program reads to that device once, and a weight re-laid for a kernel is
-    /// re-laid straight from the file, so its original is never uploaded at all.
-    fn importMapped(self: *Self, mapped: *package_file.MappedPackage) api_errors.LoadError!params_mod.Params {
-        defer mapped.unmap();
-        const map = mapped.takeMap() orelse return api_errors.LoadError.InvalidArgument;
-        const mapping = storage_mod.SharedBytes.adoptMap(self.allocator, map) catch |e| {
-            var owned = map;
+    /// A package's graph, and its weights as tensors.
+    const Imported = struct { package: package_file.Package, params: params_mod.Params };
+
+    /// Read the package in `bytes`, memory `source` keeps valid. Its weights are views of
+    /// it that hold their own references, so the memory goes with the last of them.
+    fn importPackage(self: *Self, bytes: []const u8, source: *storage_mod.SharedBytes) api_errors.LoadError!Imported {
+        var package = try package_file.parse(self.allocator, bytes);
+        errdefer package.deinit();
+        const params = try api_initializers.importParams(self.allocator, &self.store, &package, source);
+        package.dropPayloads();
+        return .{ .package = package, .params = params };
+    }
+
+    fn importFile(self: *Self, file: std.Io.File) api_errors.LoadError!Imported {
+        var map = try package_file.map(self.allocator, file);
+        const source = storage_mod.SharedBytes.adoptMap(self.allocator, map) catch |e| {
             var io_backend: std.Io.Threaded = .init_single_threaded;
             io_backend.allocator = self.allocator;
-            owned.destroy(io_backend.io());
+            map.destroy(io_backend.io());
             return e;
         };
-        // The tensors that borrow from it hold their own references; this one only
-        // spans the import, so the file is unmapped once the last weight lets go.
-        defer mapping.release();
-        return api_initializers.importParams(self.allocator, &self.store, &mapped.package, mapping);
+        defer source.release();
+        return self.importPackage(map.memory, source);
+    }
+
+    fn initModel(self: *Self, imported: Imported, opts: LoadModelOptions) api_errors.LoadError!Model {
+        var in = imported;
+        errdefer {
+            in.params.deinit(self.allocator, &self.store);
+            in.package.deinit();
+        }
+        // The target device's backend runs the model, and its weight layout shapes the
+        // per-shape compiles.
+        const dev = try self.resolveDevice(opts.device);
+        return api_model.Model.init(self.allocator, dev.backend, &self.store, dev.target(opts.passes), .{ .package = in.package }, in.params, opts);
     }
 
     pub fn loadModel(self: *Self, file: std.Io.File, opts: LoadModelOptions) api_errors.LoadError!Model {
-        // Resolve the target device: its backend runs the model and its weight layout
-        // shapes both the imported weights and the per-shape JIT compiles.
-        const dev = try self.resolveDevice(opts.device);
-        var mapped = try package_file.MappedPackage.open(self.allocator, file);
-        errdefer mapped.package.deinit();
-        var params = try self.importMapped(&mapped);
-        errdefer params.deinit(self.allocator, &self.store);
-        return api_model.Model.init(self.allocator, dev.backend, &self.store, dev.target(opts.passes), .{ .package = mapped.package }, params, opts);
+        return self.initModel(try self.importFile(file), opts);
+    }
+
+    /// Load the `.aion` package that `bytes` holds. They are used in place, and aion never
+    /// writes them; not aligned to 64 bytes, they are copied first. `release(owner)` runs
+    /// once aion is done with them, which is before this returns if it copied or failed.
+    ///
+    /// A file is lighter to load by path: its pages are the OS's to drop once a weight is
+    /// on a device or in a faster layout, where `bytes` stay until every weight is.
+    pub fn loadModelBytes(
+        self: *Self,
+        bytes: []const u8,
+        owner: ?*anyopaque,
+        release: storage_mod.SharedBytes.Release,
+        opts: LoadModelOptions,
+    ) api_errors.LoadError!Model {
+        const given = storage_mod.SharedBytes.adoptExternal(self.allocator, owner, release) catch |e| {
+            release(owner);
+            return e;
+        };
+        defer given.release();
+        if (std.mem.isAligned(@intFromPtr(bytes.ptr), package_file.payload_alignment)) {
+            return self.initModel(try self.importPackage(bytes, given), opts);
+        }
+        const copy = try self.allocator.alignedAlloc(u8, .fromByteUnits(package_file.payload_alignment), bytes.len);
+        @memcpy(copy, bytes);
+        const source = storage_mod.SharedBytes.adoptHeap(self.allocator, copy) catch |e| {
+            self.allocator.free(copy);
+            return e;
+        };
+        defer source.release();
+        return self.initModel(try self.importPackage(copy, source), opts);
     }
 
     /// Load an AION package as a weights-only container.
@@ -327,11 +367,12 @@ pub const Context = struct {
     /// This parses the package and imports initializer tensors into the current
     /// context's storage, but does not instantiate or run the package graph.
     pub fn loadWeights(self: *Self, file: std.Io.File, _: LoadModelOptions) api_errors.LoadError!Weights {
-        var mapped = try package_file.MappedPackage.open(self.allocator, file);
-        errdefer mapped.package.deinit();
-        var params = try self.importMapped(&mapped);
-        errdefer params.deinit(self.allocator, &self.store);
-        return api_weights.Weights.initLoaded(self.allocator, &self.store, mapped.package, params);
+        var in = try self.importFile(file);
+        errdefer {
+            in.params.deinit(self.allocator, &self.store);
+            in.package.deinit();
+        }
+        return api_weights.Weights.initLoaded(self.allocator, &self.store, in.package, in.params);
     }
 
     pub fn loadModelPath(self: *Self, path: []const u8, opts: LoadModelOptions) api_errors.LoadError!Model {
@@ -381,7 +422,7 @@ pub const Context = struct {
     /// copy (`storage.SharedBytes`), so the owner's writes show through until then.
     /// `bytes` is the tensor's exact row-major length, aligned to its element. On
     /// error the caller keeps ownership: `release` is not called.
-    pub fn borrow(self: *Self, dtype: DType, shape: []const usize, bytes: []const u8, owner: *anyopaque, release: *const fn (owner: *anyopaque) void) api_errors.ApiError!api_tensor.Tensor {
+    pub fn borrow(self: *Self, dtype: DType, shape: []const usize, bytes: []const u8, owner: ?*anyopaque, release: storage_mod.SharedBytes.Release) api_errors.ApiError!api_tensor.Tensor {
         if (shape.len == 0 or shape.len > tensor_store_max_rank) return api_errors.ApiError.InvalidArgument;
         const shared = try storage_mod.SharedBytes.adoptExternal(self.allocator, owner, release);
         const tid = self.store.createSharedTensor(dtype, shape, bytes, shared, .{}) catch |e| {

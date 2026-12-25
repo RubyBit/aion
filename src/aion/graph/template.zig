@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //! A model's graph before its free dimensions are known.
 //!
-//! Values carry their shapes as `ShapeTerm`s and a few node attributes are symbolic too,
-//! so one template serves every input size a model is run at. `specialize` resolves the
-//! symbols to numbers and builds a concrete `Graph`; inference then runs on something
-//! fully numeric, which is why nothing in `infer` needs shape algebra.
+//! An input's axes and a view's attributes can be free lengths, so one template serves
+//! every input size a model is run at. `specialize` resolves them to numbers and builds
+//! a `Graph` whose lengths are all fixed, which inference then runs on.
 //!
 //! This is the one representation of "where a model's graph comes from". A parsed `.aion`
 //! already is a template, and an authored Builder graph is snapshotted into one, so the
@@ -19,10 +18,13 @@
 const std = @import("std");
 
 const graph_mod = @import("graph.zig");
+const dim_mod = @import("dim.zig");
+const diagnostic = @import("../diagnostic.zig");
 const file = @import("../storage/aion_file.zig");
 const manager_mod = @import("../storage/manager.zig");
 
 const Graph = graph_mod.Graph;
+const Dim = dim_mod.Dim;
 const ValueId = graph_mod.ValueId;
 const RegionId = graph_mod.RegionId;
 const TensorId = manager_mod.TensorId;
@@ -40,13 +42,19 @@ pub const Template = struct {
     inputs: []const u32,
     /// Output value ids in signature order.
     outputs: []const u32,
-    /// The table `ShapeTerm.expr` refers to.
-    dim_exprs: []const file.DimExpr = &.{},
+    /// The table `Dim.formula` refers to.
+    dim_exprs: []const dim_mod.Expr = &.{},
     dim_symbol_count: usize = 0,
 
-    /// The shape terms of public input `index` — its rank, and which axes are free.
-    pub fn inputShapeTerms(self: Template, index: usize) []const file.ShapeTerm {
-        return self.values[self.inputs[index]].shape_terms;
+    /// The axes of public input `index`.
+    pub fn inputDims(self: Template, index: usize) []const Dim {
+        return self.values[self.inputs[index]].dims;
+    }
+
+    /// The symbol an input's axis gives a size to, or null for a fixed axis. An input's
+    /// free axis is always a plain symbol.
+    pub fn inputSymbol(self: Template, dim: Dim) ?u32 {
+        return self.dim_exprs[dim.formula orelse return null].symbol;
     }
 
     /// Build a concrete `Graph` for these symbol values and public-input shapes.
@@ -55,7 +63,7 @@ pub const Template = struct {
     /// (`no_param` elsewhere) — the one thing a template cannot carry itself, because a
     /// weight can be retargeted after load. `input_shapes` is the public inputs'
     /// concrete shapes concatenated in signature order; each input's rank comes from its
-    /// own shape terms. `in_ids` and `out_ids` are filled with the graph value id of each
+    /// own axes. `in_ids` and `out_ids` are filled with the graph value id of each
     /// public input and output.
     ///
     /// Public inputs are left UNBOUND: which slot they read is the runtime's decision
@@ -82,6 +90,8 @@ pub const Template = struct {
         var cursor: usize = 0;
         const optional = arena.alloc(?u64, symbols.len) catch return Error.OutOfMemory;
         for (symbols, 0..) |v, i| optional[i] = if (v == 0) null else v;
+        const lengths = arena.alloc(?u64, self.dim_exprs.len) catch return Error.OutOfMemory;
+        dim_mod.evaluate(self.dim_exprs, optional, lengths);
 
         var next_input: usize = 0;
         for (self.values, 0..) |rec, idx| {
@@ -89,7 +99,7 @@ pub const Template = struct {
             std.debug.assert(id == @as(ValueId, @intCast(idx)));
             switch (rec.source) {
                 .public_input => {
-                    const rank = rec.shape_terms.len;
+                    const rank = rec.dims.len;
                     if (cursor + rank > input_shapes.len) return Error.InvalidArgument;
                     g.values.items[idx] = .{ .dtype = rec.dtype, .shape = try g.dupeShape(input_shapes[cursor..][0..rank]) };
                     cursor += rank;
@@ -98,7 +108,8 @@ pub const Template = struct {
                     next_input += 1;
                 },
                 .initializer => {
-                    const shape = try file.resolveShapeTermsExprs(arena, self.dim_exprs, rec.shape_terms, optional);
+                    const shape = arena.alloc(usize, rec.dims.len) catch return Error.OutOfMemory;
+                    for (rec.dims, shape) |d, *size| size.* = d.size;
                     g.values.items[idx] = .{ .dtype = rec.dtype, .shape = shape };
                     if (idx >= params.len or params[idx] == no_param) return Error.InvalidArgument;
                     try g.bindExternalParam(id, @intCast(params[idx]));
@@ -119,7 +130,7 @@ pub const Template = struct {
             .t = self,
             .g = &g,
             .arena = arena,
-            .optional = optional,
+            .lengths = lengths,
             .built = built,
             .region_map = region_map,
         };
@@ -139,14 +150,14 @@ pub const Template = struct {
 /// The walk that materializes a template's nodes.
 ///
 /// No case per op: the records hold `graph.Op` already, so all this does is resolve the
-/// one attribute that can be symbolic, point control flow at the regions it built, and
+/// lengths a view can leave free, point control flow at the regions it built, and
 /// append. The 32-arm conversion this replaced existed only because a package used to
 /// carry its own op type.
 const Instantiate = struct {
     t: Template,
     g: *Graph,
     arena: std.mem.Allocator,
-    optional: []const ?u64,
+    lengths: []const ?u64,
     built: []bool,
     region_map: []RegionId,
 
@@ -166,8 +177,12 @@ const Instantiate = struct {
 
     fn emit(self: *Instantiate, rec: file.NodeRecord) Error!void {
         var op = rec.op;
-        try self.resolveAttr(&op);
         switch (op) {
+            .ViewReshape => |*vr| vr.new_shape = try self.resolved("new_shape", vr.new_shape),
+            .ViewSliceND => |*sl| {
+                sl.starts = try self.resolved("starts", sl.starts);
+                sl.lens = try self.resolved("lens", sl.lens);
+            },
             .If => |*iff| {
                 iff.then_region = try self.mapped(iff.then_region);
                 iff.else_region = try self.mapped(iff.else_region);
@@ -178,21 +193,15 @@ const Instantiate = struct {
         try self.g.appendNode(op, rec.inputs, rec.output, rec.extra_outputs);
     }
 
-    /// Replace an op attribute's free axes with this specialization's sizes. The template
-    /// is shared across specializations, so the resolved sizes go in a fresh slice.
-    fn resolveAttr(self: *Instantiate, op: *file.NodeOp) Error!void {
-        const attr = graph_mod.symbolicAttr(op) orelse return;
-        if (attr.free_dims.len == 0) return;
-        if (attr.free_dims.len != attr.sizes.len) return Error.InvalidArgument;
-
-        const sizes = self.arena.alloc(usize, attr.sizes.len) catch return Error.OutOfMemory;
-        for (sizes, attr.sizes, attr.free_dims) |*out, size, symbol| {
-            out.* = if (symbol) |expr|
-                try file.evaluateDimExpr(self.arena, self.t.dim_exprs, expr, self.optional)
-            else
-                size;
-        }
-        setAttrSizes(op, sizes);
+    /// `dims` at this specialization's sizes. The template is shared across
+    /// specializations, so they go in a fresh slice.
+    fn resolved(self: *Instantiate, attr: []const u8, dims: []const Dim) Error![]const Dim {
+        const out = self.arena.alloc(Dim, dims.len) catch return Error.OutOfMemory;
+        for (dims, out, 0..) |d, *o, axis| o.* = .fixed(d.resolve(self.lengths) orelse {
+            diagnostic.current().recordRule(attr, "InvalidLength", "a view's {s}[{d}] is below zero, or divides by zero, at these input sizes", .{ attr, axis });
+            return Error.InvalidArgument;
+        });
+        return out;
     }
 
     fn mapped(self: *const Instantiate, template_region: u32) Error!u32 {
@@ -214,13 +223,3 @@ const Instantiate = struct {
         self.built[idx] = true;
     }
 };
-
-fn setAttrSizes(op: *file.NodeOp, sizes: []const usize) void {
-    switch (op.*) {
-        .LayerNorm => |*a| a.normalized_shape = sizes,
-        .RMSNorm => |*a| a.normalized_shape = sizes,
-        .ViewReshape => |*a| a.new_shape = sizes,
-        .ViewSliceND => |*a| a.lens = sizes,
-        else => {},
-    }
-}

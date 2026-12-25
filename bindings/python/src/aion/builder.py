@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Tuple, Union
 
 from .context import Context
 from .device import DeviceLike, _normalize_device
+from .dim import Dim, DimLike
 from .dtype import dtype_name, float32, normalize_dtype as _as_dtype
 from .errors import AionError
 from ._ffi.authoring import (
@@ -50,8 +51,10 @@ from ._ffi.authoring import (
     StftAttrs,
     UnaryAttrs,
     ValueId,
-    ViewDims,
+    DimValue,
     builder_add_dim_symbol,
+    builder_dim_named,
+    builder_value_dims,
     builder_add_input_role,
     builder_add_metadata,
     builder_add_output_alias,
@@ -73,8 +76,6 @@ from ._ffi.authoring import (
     builder_scope_path,
     builder_value_name,
     builder_value_dtype,
-    builder_symbol_size,
-    builder_value_dim_symbol,
     builder_value_shape,
     compile_builder,
     create_builder,
@@ -189,9 +190,7 @@ class TensorRef:
     def softmax(self, axis: int = -1) -> "TensorRef":
         return self._b.softmax(self, axis)
 
-    def reshape(self, shape: Sequence[Union[int, str]]) -> "TensorRef":
-        # Same vocabulary as `Builder.reshape`: a str names a declared dim symbol, so
-        # a symbolic axis survives the fluent form too.
+    def reshape(self, shape: Sequence[DimLike]) -> "TensorRef":
         return self._b.reshape(self, shape)
 
     def permute(self, *perm: int) -> "TensorRef":
@@ -227,26 +226,18 @@ class TensorRef:
         )
 
     @property
-    def dims(self) -> tuple[Union[int, str], ...]:
-        """Shape as *authored*: a str on a free axis, an int on a fixed one.
+    def dims(self) -> tuple[Union[int, Dim], ...]:
+        """The length of each axis: an int on a fixed one, a `Dim` on a free one.
 
-        A free axis is one some input declared with `symbolic_dim`; inference
-        carries the symbol to every value derived from it. Feed these straight back
-        to `reshape`/`slice`, which speak the same vocabulary, and an axis the caller
-        made free stays free instead of freezing at its placeholder size:
+        An axis is free if an input declared it `dynamic`, or if its length follows
+        from one that is. Build shapes for `reshape`/`slice` out of these and what the
+        caller made free stays free, instead of freezing at its placeholder size:
 
             q = (x @ w).reshape((*x.dims[:2], heads, head_dim))
 
         `shape` is the same thing with the placeholder sizes substituted in.
         """
-        sizes = self.shape
-        return tuple(
-            builder_value_dim_symbol(
-                self._b.ptr, self.id, axis
-            )
-            or size
-            for axis, size in enumerate(sizes)
-        )
+        return tuple(self._b._dim(d) for d in builder_value_dims(self._b.ptr, self.id))
 
     @property
     def dtype(self) -> AionDType:
@@ -664,38 +655,32 @@ class Builder:
             AionOp.AION_OP_CONCAT, tuple(values), AxisAttrs(axis)
         )
 
-    def _resolve_view_dims(
-        self, dims: Sequence[Union[int, str]]
-    ) -> ViewDims:
-        """Resolve a view-op dim list (ints and dim-symbol names) to a concrete
-        placeholder `size_t[]` plus an optional `char*[]` of per-axis symbol names
-        (NULL where constant). Returns (concrete_cdata, symbols_cdata_or_NULL,
-        keepalive) — the keepalive holds the individual C strings alive."""
-        concrete: list[int] = []
-        names: list[Optional[str]] = []
-        for d in dims:
-            if isinstance(d, str):
-                # The placeholder lives with the declaration, on the builder itself,
-                # so it is recorded once rather than mirrored on this side.
-                try:
-                    concrete.append(
-                        builder_symbol_size(self.ptr, d)
-                    )
-                except AionError as exc:
-                    raise ValueError(
-                        f"unknown dim symbol {d!r}; declare it on an input via "
-                        f"input(..., dynamic={{axis: {d!r}}})") from exc
-                names.append(d)
-            else:
-                concrete.append(int(d))
-                names.append(None)
-        return ViewDims(tuple(concrete), tuple(names))
+    def _dim(self, value: DimValue) -> Union[int, Dim]:
+        return Dim(self, value) if value.formula else value.size
 
-    def reshape(self, a: TensorRef, shape: Sequence[Union[int, str]]) -> TensorRef:
+    def _dim_value(self, dim: DimLike) -> DimValue:
+        if isinstance(dim, str):
+            try:
+                return builder_dim_named(self.ptr, dim)
+            except AionError as exc:
+                raise ValueError(
+                    f"unknown dim symbol {dim!r}; declare it on an input via "
+                    f"input(..., dynamic={{axis: {dim!r}}})") from exc
+        if isinstance(dim, Dim):
+            if dim._b is not self:
+                raise ValueError(f"{dim} is a length in another Builder")
+            return dim._value
+        return DimValue(int(dim))
+
+    def _dim_values(self, dims: Sequence[DimLike]) -> tuple[DimValue, ...]:
+        return tuple(self._dim_value(d) for d in dims)
+
+    def reshape(self, a: TensorRef, shape: Sequence[DimLike]) -> TensorRef:
+        """The same elements in another shape. See `TensorRef.dims` for a free axis."""
         return self._emit(
             AionOp.AION_OP_RESHAPE,
             (a,),
-            ReshapeAttrs(self._resolve_view_dims(shape)),
+            ReshapeAttrs(self._dim_values(shape)),
         )
 
     def permute(self, a: TensorRef, perm: Sequence[int]) -> TensorRef:
@@ -850,6 +835,7 @@ class Builder:
 
     # --- views ------------------------------------------------------------
     def squeeze(self, a: TensorRef, axis: Optional[int] = None) -> TensorRef:
+        """Without `axis`, which must be 1, or without every axis fixed at 1."""
         return self._emit(
             AionOp.AION_OP_SQUEEZE, (a,), OptionalAxisAttrs(axis)
         )
@@ -859,16 +845,16 @@ class Builder:
             AionOp.AION_OP_UNSQUEEZE, (a,), AxisAttrs(axis)
         )
 
-    def slice(self, a: TensorRef, starts: Sequence[int], lens: Sequence[Union[int, str]]) -> TensorRef:
-        """N-D slice (one `start`/`len` per axis). A `len` may be an int (constant)
-        or a dim-symbol name (declared via `input(dynamic=...)`) for a symbolic axis."""
-        starts_l = [int(s) for s in starts]
-        if len(starts_l) != len(lens):
+    def slice(self, a: TensorRef, starts: Sequence[DimLike], lens: Sequence[DimLike]) -> TensorRef:
+        """N-D slice, one start and one length per axis. Either can be free: the last
+        step of `[batch, T, width]` is `slice(x, (0, T - 1, 0), (batch, 1, width))`."""
+        if len(starts) != len(lens):
             raise ValueError("slice starts and lens must have equal length")
-        attrs = SliceAttrs(
-            tuple(starts_l), self._resolve_view_dims(lens)
+        return self._emit(
+            AionOp.AION_OP_SLICE,
+            (a,),
+            SliceAttrs(self._dim_values(starts), self._dim_values(lens)),
         )
-        return self._emit(AionOp.AION_OP_SLICE, (a,), attrs)
 
     def slice_last_dim(self, a: TensorRef, start: int, length: int) -> TensorRef:
         """Take `length` elements from `start` along the last axis, keeping every

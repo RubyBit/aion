@@ -37,6 +37,11 @@ session = model.session()
 out = session.run({"x": np.zeros((1, 4), "f4")})["y"]
 ```
 
+`load_model` also takes the file's contents, as `bytes` or any buffer, for a model that
+is embedded, downloaded or encrypted. `model.input_specs()` and `output_specs()` say
+what it takes and gives: a shape like `(1, "T", 80)` has a free axis, whose size each
+run's input sets, and an output's can follow from it, as in `(1, "(T + 1) // 2", 512)`.
+
 A `Model` holds the weights and compiled programs; a `Session` is one sequence
 run against it, with its own KV caches / streaming state and position. Open a
 session per concurrent request: they share the model's weights, so a second one

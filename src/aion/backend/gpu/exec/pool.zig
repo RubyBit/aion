@@ -25,8 +25,7 @@ fn cast(n: usize) Error!u32 {
 pub fn exec(ctx: context.Ctx, frame: *Frame, s: exe.StepPool2D) Error!void {
     const input = try ctx.store.meta(s.x);
     const output = try ctx.store.meta(s.out);
-    const shape = s.opts.output(input.shape) catch return error.InvalidArgument;
-    if (!std.mem.eql(usize, &shape, output.shape) or input.dtype != output.dtype) return error.ExecutionFailed;
+    if (input.shape.len != 4 or output.shape.len != 4 or input.dtype != output.dtype) return error.ExecutionFailed;
     if (input.chunks != 1 or output.chunks != 1) return error.Unsupported;
     const kernel = switch (input.dtype) {
         .f32 => kernels.f32,

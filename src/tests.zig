@@ -13,6 +13,7 @@ const std = @import("std");
 comptime {
     _ = @import("aion/backend/backend.zig");
     _ = @import("aion/runtime/thread_pool.zig");
+    _ = @import("aion/runtime/power_throttling.zig");
     _ = @import("aion/runtime/stable_list.zig");
     _ = @import("aion/runtime/device_memory.zig");
     _ = @import("aion/runtime/executable.zig");

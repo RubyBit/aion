@@ -47,10 +47,10 @@ pub const LSTMCell = struct {
         var gates = try bld.add(try bld.matmul(x, w_ih, 1.0), try bld.matmul(h, w_hh, 1.0));
         if (b_ih) |bias| gates = try bld.add(gates, bias);
         if (b_hh) |bias| gates = try bld.add(gates, bias);
-        const i = try bld.unary(.sigmoid, try layer.sliceLast(bld, gates, 0, hidden));
-        const f = try bld.unary(.sigmoid, try layer.sliceLast(bld, gates, hidden, hidden));
-        const g = try bld.unary(.tanh, try layer.sliceLast(bld, gates, 2 * hidden, hidden));
-        const o = try bld.unary(.sigmoid, try layer.sliceLast(bld, gates, 3 * hidden, hidden));
+        const i = try bld.unary(.sigmoid, try bld.sliceLastDim(gates, 0, hidden));
+        const f = try bld.unary(.sigmoid, try bld.sliceLastDim(gates, hidden, hidden));
+        const g = try bld.unary(.tanh, try bld.sliceLastDim(gates, 2 * hidden, hidden));
+        const o = try bld.unary(.sigmoid, try bld.sliceLastDim(gates, 3 * hidden, hidden));
         const c_t = try bld.add(try bld.mul(f, c), try bld.mul(i, g));
         return .{ .h = try bld.mul(o, try bld.unary(.tanh, c_t)), .c = c_t };
     }

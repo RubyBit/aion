@@ -28,8 +28,7 @@ fn store(n: u32, total: f32) {
 
 // A thread owns 4 adjacent columns and reads them as one vec4 per K row, so a warp
 // streams 32 consecutive vec4s of each row; K is split over `LANES` threads per
-// column quad, which gives the launch its occupancy (see `gemv_q8_kmajor` in
-// matmul_gemv.wgsl).
+// column quad, which gives the launch its occupancy.
 const LANES: u32 = 32u;
 const QUADS: u32 = 32u; // column quads per workgroup
 

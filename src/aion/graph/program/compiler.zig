@@ -189,67 +189,12 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const c: *const Tensor = mgr.getConst(s.c) catch return CompileError.InvalidArgument;
             const a: *const Tensor = mgr.getConst(s.a) catch return CompileError.InvalidArgument;
             const b: *const Tensor = mgr.getConst(s.b) catch return CompileError.InvalidArgument;
-
-            try compileRequire(c.rank >= 2);
-            try compileRequire(a.rank == c.rank);
-            // B may carry fewer batch dims and broadcast into the rest, right-aligned
-            try compileRequire(b.rank >= 2 and b.rank <= c.rank);
-            try compileRequire(!a.dtype.info().is_quantized);
-            try compileRequire(!c.dtype.info().is_quantized);
-            try compileRequire(isScalarSupported(a.dtype));
-            try compileRequire(isScalarSupported(c.dtype));
-
-            const rank: usize = @as(usize, c.rank);
-            const b_rank: usize = @as(usize, b.rank);
-            const b_off: usize = rank - b_rank;
-            if (s.a_strides) |st| {
-                // A strided view of `a`: K is `a`'s last axis, and every row the
-                // step reads ends inside `a`.
-                const k: usize = a.shape[rank - 1];
-                try compileRequire(st.row >= k);
-                var batches: usize = 1;
-                for (c.shape[0 .. rank - 2]) |cd| batches *= cd;
-                try compileRequire(batches == 1 or st.batch > 0);
-                var elems: usize = 1;
-                for (a.shape[0..rank]) |ad| elems *= ad;
-                try compileRequire((batches - 1) * st.batch + (c.shape[rank - 2] - 1) * st.row + k <= elems);
-            }
-            var d: usize = 0;
-            while (s.a_strides == null and d + 2 < rank) : (d += 1) {
-                const ad: usize = a.shape[d];
-                // A dim B does not have is a broadcast dim, exactly like a size-1 one.
-                const bd: usize = if (d >= b_off) b.shape[d - b_off] else 1;
-                const cd: usize = c.shape[d];
-                if (ad != bd and ad != 1 and bd != 1) return CompileError.InvalidArgument;
-                try compileRequire(cd == @max(ad, bd));
-            }
-
-            // DType contract (v0):
-            // - Quantized B: A and C must be f32.
-            // - Non-quantized B: A and B must match.
-            //   * f32: C must be f32
-            //   * f16: C may be f16 or f32 (promotion)
-            if (b.dtype.info().is_quantized) {
-                try compileRequire(a.dtype == .f32);
-                try compileRequire(c.dtype == .f32);
-            } else {
-                try compileRequire(isScalarSupported(b.dtype));
-                try compileRequire(b.dtype == a.dtype);
-                switch (b.dtype) {
-                    .f32 => try compileRequire(c.dtype == .f32),
-                    .f16 => try compileRequire(c.dtype == .f16 or c.dtype == .f32),
-                    else => return CompileError.InvalidArgument,
-                }
-            }
-
-            // Shapes (batched): [..., m, k] @ [..., k, n] -> [..., m, n], A's K counting
-            // B's whole blocks.
-            try compileRequire(a.shape[rank - 1] == b.dtype.info().wholeBlocks(b.shape[b_rank - 2]));
-            if (s.a_strides == null) try compileRequire(c.shape[rank - 2] == a.shape[rank - 2]);
-            try compileRequire(c.shape[rank - 1] == b.shape[b_rank - 1]);
-            if (b.dtype.info().is_quantized) try compileRequire(b.quant_axis == b_rank - 2);
+            // One float type, except that an f16 product may widen into an f32 C. A
+            // quantized B is only ever read by its rows (`opt/weight_layout.zig`).
+            try compileRequire(b.dtype == .f32 or b.dtype == .f16);
+            try compileRequire(a.dtype == b.dtype and (c.dtype == b.dtype or c.dtype == .f32));
+            try checkMatMulShapes(c, a, b, 2, s.a_strides);
         },
-
         .Map => |s| {
             const out: *const Tensor = mgr.getConst(s.out) catch return CompileError.InvalidArgument;
             try compileRequire(out.rank != 0 and out.rank <= MAX_RANK);
@@ -349,20 +294,9 @@ fn validateStep(mgr: *StorageManager, step: Step) CompileError!void {
             const float: types.DType = if (b.dtype == .f16) .f16 else .f32;
             try compileRequire(a.dtype == float and c.dtype == float);
             try compileRequire(b.dtype == .q8_0 or b.dtype == float);
-            try compileRequire(b.rank == 2);
-            if (b.dtype.info().is_quantized) try compileRequire(b.quant_axis == 1);
-            try compileRequire(a.rank == c.rank);
-            // Trailing dims: A's last == B's K (= b.shape[1]) in whole blocks; C's last ==
-            // B's N (= b.shape[0]).
-            try compileRequire(a.shape[a.rank - 1] == b.dtype.info().wholeBlocks(b.shape[1]));
-            try compileRequire(c.shape[c.rank - 1] == b.shape[0]);
-            // Leading dims share.
-            var d: usize = 0;
-            while (d + 1 < a.rank) : (d += 1) {
-                try compileRequire(a.shape[d] == c.shape[d]);
-            }
-            _ = s.alpha;
-            _ = s.beta;
+            try compileRequire(b.dtype == .q8_0 or b.rank == 2);
+            if (b.dtype == .q8_0) try compileRequire(b.quant_axis == b.rank - 1);
+            try checkMatMulShapes(c, a, b, 1, s.a_strides);
         },
 
         .Softmax => |s| {
@@ -1207,6 +1141,34 @@ fn input(ctx: anytype, node: graph_mod.Node, i: usize) CompileError!TensorId {
     return ensureAnyTensor(ctx, @intCast(node.inputs[i]));
 }
 
+/// `C[.., M, N] = A[.., M, K]` against a B whose K is axis `k_from_end` from its end (1:
+/// `[.., N, K]`, 2: `[.., K, N]`). B may have fewer batch dims, right-aligned, and either
+/// operand's may be 1. A's K counts B's whole blocks.
+fn checkMatMulShapes(c: *const Tensor, a: *const Tensor, b: *const Tensor, k_from_end: usize, a_strides: ?executable.StepMatMul.AStrides) CompileError!void {
+    const rank: usize = c.rank;
+    const b_rank: usize = b.rank;
+    try compileRequire(rank >= 2 and a.rank == rank and b_rank >= 2 and b_rank <= rank);
+    const m = c.shape[rank - 2];
+    const k = a.shape[rank - 1];
+    try compileRequire(k == b.dtype.info().wholeBlocks(b.shape[b_rank - k_from_end]));
+    try compileRequire(c.shape[rank - 1] == b.shape[b_rank + k_from_end - 3]);
+
+    var batches: usize = 1;
+    for (c.shape[0 .. rank - 2], 0..) |cd, d| {
+        batches *= cd;
+        const bd: usize = if (d + b_rank >= rank) b.shape[d + b_rank - rank] else 1;
+        // A strided A has C's batch.
+        const ad: usize = if (a_strides == null) a.shape[d] else cd;
+        try compileRequire((ad == bd or ad == 1 or bd == 1) and cd == @max(ad, bd));
+    }
+    const st = a_strides orelse return compileRequire(a.shape[rank - 2] == m);
+    // K is A's last axis, and every row the step reads ends inside it.
+    try compileRequire(st.row >= k and (batches == 1 or st.batch > 0));
+    var elems: usize = 1;
+    for (a.shape[0..rank]) |ad| elems *= ad;
+    try compileRequire((batches - 1) * st.batch + (m - 1) * st.row + k <= elems);
+}
+
 /// `a` as a matmul contracts it with a `b_dtype` weight: its rows filled up with zeros
 /// to whole blocks, as the weight's are, so every kernel reads whole blocks. `a` itself
 /// when its rows already are.
@@ -1313,30 +1275,20 @@ fn lowerNode(
         .MatMul => |mm| {
             if (values[@intCast(node.inputs[0])].dtype.?.info().is_quantized) return CompileError.InvalidArgument;
             const c = try ctx.ensureValueTensor(out_idx, out_dt, out_shape);
+            // Over a K-keeping permute of A: read its source through strides.
+            const strides = folds.permutedA(graph, node);
+            const a = if (strides) |pa|
+                try ensureAnyTensor(ctx, @intCast(pa.src))
+            else
+                try padToBlocks(allocator, mgr, ctx, steps, try input(ctx, node, 0), values[@intCast(node.inputs[1])].dtype.?);
+            const a_strides: ?executable.StepMatMul.AStrides = if (strides) |pa| .{ .batch = pa.batch, .row = pa.row } else null;
             // Over a transposed B: contract against the rows of what it transposes.
             if (folds.rowsOf(graph, node)) |b_rows| {
                 const b = try ensureAnyTensor(ctx, @intCast(b_rows));
-                // A quantized `[N, K]` B holds each row as one run of blocks.
-                const b_t = try mgr.getConst(b);
-                if (b_t.dtype.info().is_quantized and b_t.quant_axis != 1) return CompileError.InvalidArgument;
-                const a = try padToBlocks(allocator, mgr, ctx, steps, try input(ctx, node, 0), values[@intCast(b_rows)].dtype.?);
-                try appendStepChecked(allocator, mgr, steps, .{ .MatMulNT = .{ .c = c, .a = a, .b = b, .alpha = mm.alpha, .beta = mm.beta } });
+                try appendStepChecked(allocator, mgr, steps, .{ .MatMulNT = .{ .c = c, .a = a, .b = b, .alpha = mm.alpha, .beta = mm.beta, .a_strides = a_strides } });
                 return;
             }
-            // Over a K-keeping permute of A: read its source through strides.
-            if (folds.permutedA(graph, node)) |pa| {
-                try appendStepChecked(allocator, mgr, steps, .{ .MatMul = .{
-                    .c = c,
-                    .a = try ensureAnyTensor(ctx, @intCast(pa.src)),
-                    .b = try input(ctx, node, 1),
-                    .alpha = mm.alpha,
-                    .beta = mm.beta,
-                    .a_strides = .{ .batch = pa.batch, .row = pa.row },
-                } });
-                return;
-            }
-            const a = try padToBlocks(allocator, mgr, ctx, steps, try input(ctx, node, 0), values[@intCast(node.inputs[1])].dtype.?);
-            try appendStepChecked(allocator, mgr, steps, .{ .MatMul = .{ .c = c, .a = a, .b = try input(ctx, node, 1), .alpha = mm.alpha, .beta = mm.beta } });
+            try appendStepChecked(allocator, mgr, steps, .{ .MatMul = .{ .c = c, .a = a, .b = try input(ctx, node, 1), .alpha = mm.alpha, .beta = mm.beta, .a_strides = a_strides } });
         },
 
         .ElemwiseBinary, .Unary, .Where, .Cast => {

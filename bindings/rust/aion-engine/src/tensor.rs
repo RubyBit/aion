@@ -14,10 +14,8 @@ pub enum DType {
     F16,
     I8,
     I32,
-    /// Blocks of 32 4-bit values with an f16 scale. Weights only: models hold
-    /// them, inputs and outputs never are.
-    Q4_0,
-    /// Blocks of 32 8-bit values with an f16 scale. Weights only.
+    /// Blocks of 32 8-bit values with an f16 scale. Weights only: models hold them,
+    /// inputs and outputs never are.
     Q8_0,
 }
 
@@ -28,7 +26,6 @@ impl DType {
             sys::AionDType::AION_DTYPE_F16 => DType::F16,
             sys::AionDType::AION_DTYPE_I8 => DType::I8,
             sys::AionDType::AION_DTYPE_I32 => DType::I32,
-            sys::AionDType::AION_DTYPE_Q4_0 => DType::Q4_0,
             sys::AionDType::AION_DTYPE_Q8_0 => DType::Q8_0,
             _ => return None,
         })
@@ -40,13 +37,12 @@ impl DType {
             DType::F16 => sys::AionDType::AION_DTYPE_F16,
             DType::I8 => sys::AionDType::AION_DTYPE_I8,
             DType::I32 => sys::AionDType::AION_DTYPE_I32,
-            DType::Q4_0 => sys::AionDType::AION_DTYPE_Q4_0,
             DType::Q8_0 => sys::AionDType::AION_DTYPE_Q8_0,
         }
     }
 
     pub fn is_quantized(self) -> bool {
-        matches!(self, DType::Q4_0 | DType::Q8_0)
+        matches!(self, DType::Q8_0)
     }
 }
 

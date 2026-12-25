@@ -6,7 +6,7 @@ const std = @import("std");
 
 const backend_mod = @import("../../backend/backend.zig");
 const cpu_backend_mod = @import("../../backend/cpu/cpu_backend.zig");
-const matmul_q_i8 = @import("../../backend/cpu/kernels/matmul_q_i8.zig");
+const q8_dot = @import("../../backend/cpu/kernels/q8_dot.zig");
 const derived = @import("../../storage/derived.zig");
 const manager_mod = @import("../../storage/manager.zig");
 const types = @import("../../backend/types.zig");
@@ -961,7 +961,7 @@ test "weight_layout: a quantized matmul weight is re-laid and contracted row-wis
     try g.bindExternal(b, @intCast(w));
     try g.setOutputs(&[_]ValueId{try g.addMatMul(a, b, 1.0, 0.0)});
 
-    var prog = try program.compileGraph(allocator, &g, &sm, cpu_target.withPasses(.initOne(.weight_layout)));
+    var prog = try program.compileGraph(allocator, &g, &sm, cpu_target);
     defer prog.deinit();
 
     // Read through a transpose of the re-laid copy, which lowers to the NT step.
@@ -974,51 +974,6 @@ test "weight_layout: a quantized matmul weight is re-laid and contracted row-wis
     const laid = try sm.getConst(at.result);
     try std.testing.expectEqual(@as(u8, 1), laid.quant_axis);
     try std.testing.expectEqualSlices(usize, &[_]usize{ n, k }, laid.shape);
-}
-
-// The NT lowering runs q8 only, so the pass must leave every other quantized
-// weight on the MatMul it came with — or a default compile emits an op the CPU
-// backend rejects at run time.
-test "weight_layout: a q4_0 matmul is left alone and runs under default passes" {
-    const allocator = std.testing.allocator;
-    const m: usize = 2;
-    const k: usize = 64;
-    const n: usize = 8;
-
-    var sm = StorageManager.init(allocator);
-    defer sm.deinit();
-    const a_tid = try f32Tensor(&sm, &[_]usize{ m, k }, 3);
-
-    // q4_0 blocks: an f16 scale of 1.0, then 16 bytes of nibbles.
-    const blocks = (k / 32) * n;
-    const buf = try allocator.alloc(u8, blocks * 18);
-    defer allocator.free(buf);
-    for (0..blocks) |bi| {
-        std.mem.writeInt(u16, buf[bi * 18 ..][0..2], @bitCast(@as(f16, 1.0)), .little);
-        for (buf[bi * 18 + 2 ..][0..16], 0..) |*q, i| q.* = @truncate(bi *% 37 +% i *% 11);
-    }
-    const w = try sm.createTensor(.q4_0, &[_]usize{ k, n }, .{ .quant_axis = 0 });
-    try sm.writeFromPackedQuant(w, buf);
-
-    var cpu = cpu_backend_mod.CpuBackend.init(allocator);
-    defer cpu.deinit();
-    var out: [2][m * n]f32 = undefined;
-    for ([_]program.Target{ cpu_target.withPasses(.empty), cpu_target }, 0..) |target, i| {
-        var g = Graph.init(allocator);
-        defer g.deinit();
-        const a = try g.addInput(.f32, &[_]usize{ m, k });
-        try g.bindExternal(a, @intCast(a_tid));
-        const b = try g.addInput(.q4_0, &[_]usize{ k, n });
-        try g.bindExternal(b, @intCast(w));
-        try g.setOutputs(&[_]ValueId{try g.addMatMul(a, b, 1.0, 0.0)});
-
-        var prog = try program.compileGraph(allocator, &g, &sm, target);
-        defer prog.deinit();
-        try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .MatMulNT));
-        try cpu.backend().executeProgram(&prog, sm.tensorStore());
-        try sm.readToPackedScalar(prog.outputs[0], std.mem.sliceAsBytes(&out[i]));
-    }
-    try std.testing.expectEqualSlices(f32, &out[0], &out[1]);
 }
 
 test "weight_layout: re-laying permutes bytes and requantizes nothing" {
@@ -1103,27 +1058,33 @@ test "weight_layout: a pooled relayout matches the serial one byte for byte" {
 }
 
 // A swap after the source was reclaimed goes through the recorded mapping, so the
-// mapping must describe the order the pass actually chose. A width that does not
-// split into whole groups stays row-major.
+// mapping must describe the order the pass chose. A width that does not split into
+// whole groups has its last one filled up with zeros.
 test "weight_layout: a re-laid weight round-trips a swap in every block order" {
     const allocator = std.testing.allocator;
     const k: usize = 64;
 
-    const cases = [_]struct { n: usize, want: types.QuantBlockOrder, got: types.QuantBlockOrder }{
-        .{ .n = 6, .want = .lanes4, .got = .row_major },
-        .{ .n = 8, .want = .lanes4, .got = .lanes4 },
-        .{ .n = 16, .want = .lanes8, .got = .lanes8 },
-        .{ .n = 32, .want = .lanes16, .got = .lanes16 },
+    const cases = [_]struct { n: usize, order: types.QuantBlockOrder }{
+        .{ .n = 6, .order = .lanes4 },
+        .{ .n = 8, .order = .lanes4 },
+        .{ .n = 16, .order = .lanes8 },
+        .{ .n = 33, .order = .lanes16 },
     };
     for (cases) |case| {
         const n = case.n;
-        const order = case.got;
+        const order = case.order;
         var sm = StorageManager.init(allocator);
         defer sm.deinit();
 
         const w = try q8MatmulB(allocator, &sm, k, n, 3);
-        const laid = try weight_layout.relayout(allocator, &sm, .init(.{}, case.want), w);
-        try std.testing.expectEqual(order, (try sm.getConst(laid)).block_order);
+        const laid = try weight_layout.relayout(allocator, &sm, .init(.{}, order), w);
+        const stored = (try sm.getConst(laid)).data;
+        try std.testing.expectEqual(order.wholeGroups(n) * (k / 32) * 34, stored.len);
+        for (n..order.wholeGroups(n)) |row| for (0..k / 32) |kb| {
+            var block: [34]u8 = undefined;
+            order.loadBlock(stored, k / 32, row, kb, &block);
+            try std.testing.expect(std.mem.allEqual(u8, &block, 0));
+        };
 
         const replacement = try q8MatmulB(allocator, &sm, k, n, 41);
         try sm.writeDerivedSource(w, replacement);
@@ -1172,7 +1133,8 @@ test "weight_layout: a lookup of a re-laid table reads the re-laid copy" {
 
         var rows: [2][ids.len * k]f32 = undefined;
         var prods: [2][m * n]f32 = undefined;
-        for ([_]opt.Policy{ .empty, .initOne(.weight_layout) }, 0..) |policy, i| {
+        // Rows as they are stored, then the order that re-lays them.
+        for ([_]program.Target{ .cpu(), .init(.{}, order) }, 0..) |target, i| {
             var g = Graph.init(allocator);
             defer g.deinit();
             const t = try g.addInput(.q8_0, &.{ n, k });
@@ -1183,7 +1145,7 @@ test "weight_layout: a lookup of a re-laid table reads the re-laid copy" {
             try g.bindExternal(a, @intCast(a_tid));
             try g.setOutputs(&.{ try g.addGather(t, idx, 0, 0), try g.addMatMul(a, try g.addViewPermute(t, &.{ 1, 0 }), 1.0, 0.0) });
 
-            var prog = try program.compileGraph(allocator, &g, &sm, program.Target.init(.{}, order).withPasses(policy));
+            var prog = try program.compileGraph(allocator, &g, &sm, target);
             defer prog.deinit();
             try cpu.backend().executeProgram(&prog, sm.tensorStore());
             try sm.readToPackedScalar(prog.outputs[0], std.mem.sliceAsBytes(&rows[i]));
@@ -1202,11 +1164,9 @@ test "weight_layout: a lookup of a re-laid table reads the re-laid copy" {
     }
 }
 
-// What `opt.zig` asks of every pass — that dropping it costs only speed. The
-// NT kernel is a different kernel, so the check is against arithmetic, not bits:
-// with the pass and without, at every M, results match the int8 reference to f32
-// rounding.
-test "weight_layout: results follow the arithmetic, not the pass" {
+// Each block order runs its own kernel, so the check is against arithmetic, not bits:
+// in either order, at every M, results match the int8 reference to f32 rounding.
+test "weight_layout: results follow the arithmetic, not the block order" {
     const allocator = std.testing.allocator;
     const k: usize = 128;
     const n: usize = 96;
@@ -1241,7 +1201,7 @@ test "weight_layout: results follow the arithmetic, not the pass" {
                 for (0..blocks) |kb| {
                     const a_blk = a_vals[r * k + kb * 32 ..][0..32];
                     var aq: [32]i8 = undefined;
-                    const a_scale = matmul_q_i8.quantizeABlock(a_blk.ptr, &aq);
+                    const a_scale = q8_dot.quantizeABlock(a_blk.ptr, &aq);
                     const off = (kb * n + c) * 34;
                     const b_scale: f64 = @as(f16, @bitCast(std.mem.readInt(u16, packed_w[off..][0..2], .little)));
                     for (0..32) |t| {
@@ -1256,9 +1216,8 @@ test "weight_layout: results follow the arithmetic, not the pass" {
 
         var cpu = try cpu_backend_mod.CpuBackend.initWithOptions(allocator, .{});
         defer cpu.deinit();
-        // Laid out the way this backend's kernel reads, as a context would.
-        const target: program.Target = .init(.{}, cpu.quantBlockOrder());
-        for ([_]opt.Policy{ .empty, .initOne(.weight_layout) }) |policy| {
+        // Ungrouped, and laid out the way this backend's kernel reads, as a context would.
+        for ([_]program.Target{ .cpu(), .init(.{}, cpu.quantBlockOrder()) }) |target| {
             var g = Graph.init(allocator);
             defer g.deinit();
             const a = try g.addInput(.f32, &[_]usize{ m, k });
@@ -1266,7 +1225,7 @@ test "weight_layout: results follow the arithmetic, not the pass" {
             const b = try g.addInput(.q8_0, &[_]usize{ k, n });
             try g.bindExternal(b, @intCast(w));
             try g.setOutputs(&[_]ValueId{try g.addMatMul(a, b, 1.0, 0.0)});
-            var prog = try program.compileGraph(allocator, &g, &sm, target.withPasses(policy));
+            var prog = try program.compileGraph(allocator, &g, &sm, target);
             defer prog.deinit();
             try cpu.backend().executeProgram(&prog, sm.tensorStore());
             const got = try allocator.alloc(f32, m * n);
@@ -1275,6 +1234,141 @@ test "weight_layout: results follow the arithmetic, not the pass" {
             try std.testing.expect(nmseOf(want, got) < 1e-10);
         }
     }
+}
+
+// A batched weight is a stack of matrices, each multiplied on its own: every batch must
+// come out bit for bit as a program over just its matrix does. Covers a weight of the
+// output's batch, ones shared across its outer or inner axes, an activation shared by
+// every matrix, heads read in place through a permute, both ways a model writes the
+// product, and matrices too small and large enough to be split across threads.
+test "weight_layout: a batched weight multiplies as its matrices one by one do" {
+    const allocator = std.testing.allocator;
+    const Case = struct { a: []const usize, b: []const usize, permuted: bool = false };
+    const cases = [_]Case{
+        .{ .a = &.{3}, .b = &.{3} },
+        .{ .a = &.{ 2, 3 }, .b = &.{3} },
+        .{ .a = &.{ 2, 3 }, .b = &.{ 2, 1 } },
+        .{ .a = &.{ 2, 1 }, .b = &.{ 2, 3 } },
+        .{ .a = &.{1}, .b = &.{3} },
+        .{ .a = &.{ 2, 3 }, .b = &.{ 1, 1 } },
+        .{ .a = &.{ 1, 3 }, .b = &.{3}, .permuted = true },
+    };
+    const k: usize = 96;
+
+    var cpu = try cpu_backend_mod.CpuBackend.initWithOptions(allocator, .{ .thread_count = 4 });
+    defer cpu.deinit();
+    for (cases) |case| for ([_][2]usize{ .{ 1, 7 }, .{ 5, 33 }, .{ 40, 700 } }) |mn| {
+        const m, const n = mn;
+        for ([_]types.QuantBlockOrder{ .row_major, cpu.quantBlockOrder() }) |order| for ([_]bool{ false, true }) |by_rows| {
+            var sm = StorageManager.init(allocator);
+            defer sm.deinit();
+            const target: program.Target = .init(.{}, order);
+            const rank = case.a.len + 2;
+
+            var a_count: usize = 1;
+            for (case.a) |d| a_count *= d;
+            var b_count: usize = 1;
+            for (case.b) |d| b_count *= d;
+            const a_vals = try allocator.alloc(f32, a_count * m * k);
+            defer allocator.free(a_vals);
+            for (a_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + i / 7) % 61)) - 30)) * 0.03;
+            // Matrices `[k, n]` blocked along k, or `[n, k]` along k: either way its bytes.
+            const matrix_bytes = (k / 32) * n * 34;
+            const b_bytes = try allocator.alloc(u8, b_count * matrix_bytes);
+            defer allocator.free(b_bytes);
+            for (0..b_bytes.len / 34) |bi| {
+                std.mem.writeInt(u16, b_bytes[bi * 34 ..][0..2], @bitCast(@as(f16, @floatFromInt(bi % 5 + 1)) * 0.01), .little);
+                for (b_bytes[bi * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @truncate(bi *% 29 +% i *% 7 +% bi / 11);
+            }
+
+            const mul = struct {
+                /// `a @ b`, B given as its rows or as its columns; the output's tensor.
+                fn run(gpa: std.mem.Allocator, s: *StorageManager, be: anytype, t: program.Target, a: TensorId, a_perm: ?[]const usize, b: TensorId, rows: bool, out: []f32) !void {
+                    var g = Graph.init(gpa);
+                    defer g.deinit();
+                    const at = try s.getConst(a);
+                    const bt = try s.getConst(b);
+                    var av = try g.addInput(.f32, at.shape);
+                    try g.bindExternal(av, @intCast(a));
+                    if (a_perm) |perm| av = try g.addViewPermute(av, perm);
+                    var bv = try g.addInput(.q8_0, bt.shape);
+                    try g.bindExternal(bv, @intCast(b));
+                    if (rows) bv = try g.addViewPermute(bv, graph_mod.Op.transpose(bt.rank).ViewPermute.perm);
+                    try g.setOutputs(&[_]ValueId{try g.addMatMul(av, bv, 1.0, 0.0)});
+                    var prog = try program.compileGraph(gpa, &g, s, t);
+                    defer prog.deinit();
+                    try std.testing.expectEqual(@as(usize, 1), countStep(&prog, .MatMulNT));
+                    try std.testing.expectEqual(@as(usize, 0), countStep(&prog, .View));
+                    try be.backend().executeProgram(&prog, s.tensorStore());
+                    try s.readToPackedScalar(prog.outputs[0], std.mem.sliceAsBytes(out));
+                }
+            }.run;
+
+            const matrix: [2]usize = if (by_rows) .{ n, k } else .{ k, n };
+            var a_shape: [6]usize = undefined;
+            @memcpy(a_shape[0..case.a.len], case.a);
+            a_shape[case.a.len..][0..2].* = .{ m, k };
+            // Heads after time, `[1, m, heads, k]`: the permute puts them back in front.
+            var stored = a_vals;
+            var swapped: []f32 = &.{};
+            defer allocator.free(swapped);
+            if (case.permuted) {
+                swapped = try allocator.alloc(f32, a_vals.len);
+                const heads = case.a[1];
+                for (0..heads) |h| for (0..m) |r| @memcpy(swapped[(r * heads + h) * k ..][0..k], a_vals[(h * m + r) * k ..][0..k]);
+                stored = swapped;
+                a_shape[1..3].* = .{ m, heads };
+            }
+            const a_tid = try sm.createTensor(.f32, a_shape[0..rank], .{});
+            try sm.writeFromPackedScalar(a_tid, std.mem.sliceAsBytes(stored));
+            var b_shape: [6]usize = undefined;
+            @memcpy(b_shape[0..case.b.len], case.b);
+            b_shape[case.b.len..][0..2].* = matrix;
+            const axis: u8 = @intCast(case.b.len + @intFromBool(by_rows));
+            const b_tid = try sm.createTensor(.q8_0, b_shape[0 .. case.b.len + 2], .{ .quant_axis = axis });
+            try sm.writeFromPackedQuant(b_tid, b_bytes);
+
+            // Which matrix of A and of B each batch of C reads.
+            var c_shape: [4]usize = undefined;
+            var batches: usize = 1;
+            for (case.a, 0..) |ad, d| {
+                const bd = if (d + case.b.len >= case.a.len) case.b[d + case.b.len - case.a.len] else 1;
+                c_shape[d] = @max(ad, bd);
+                batches *= c_shape[d];
+            }
+            const got = try allocator.alloc(f32, batches * m * n);
+            defer allocator.free(got);
+            try mul(allocator, &sm, &cpu, target, a_tid, if (case.permuted) &.{ 0, 2, 1, 3 } else null, b_tid, by_rows, got);
+
+            const want = try allocator.alloc(f32, m * n);
+            defer allocator.free(want);
+            for (0..batches) |z| {
+                var ai: usize = 0;
+                var bi: usize = 0;
+                var rem = z;
+                var a_step: usize = 1;
+                var b_step: usize = 1;
+                var d = case.a.len;
+                while (d > 0) {
+                    d -= 1;
+                    const at = rem % c_shape[d];
+                    rem /= c_shape[d];
+                    if (case.a[d] != 1) ai += at * a_step;
+                    a_step *= case.a[d];
+                    if (d + case.b.len < case.a.len) continue;
+                    const bd = case.b[d + case.b.len - case.a.len];
+                    if (bd != 1) bi += at * b_step;
+                    b_step *= bd;
+                }
+                const one_a = try sm.createTensor(.f32, &.{ m, k }, .{});
+                try sm.writeFromPackedScalar(one_a, std.mem.sliceAsBytes(a_vals[ai * m * k ..][0 .. m * k]));
+                const one_b = try sm.createTensor(.q8_0, &matrix, .{ .quant_axis = @intFromBool(by_rows) });
+                try sm.writeFromPackedQuant(one_b, b_bytes[bi * matrix_bytes ..][0..matrix_bytes]);
+                try mul(allocator, &sm, &cpu, target, one_a, null, one_b, by_rows, want);
+                try std.testing.expectEqualSlices(f32, want, got[z * m * n ..][0 .. m * n]);
+            }
+        };
+    };
 }
 
 fn nmseOf(a: []const f32, b: []const f32) f64 {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 //! The views a matmul reads in place instead of having them copied.
 //!
-//! - *A transposed B.* A model says `a @ bᵀ` as `MatMul(a, transpose2d(b))`, and
+//! - *A transposed B.* A model says `a @ bᵀ` as `MatMul(a, transpose(b))`, and
 //!   that is all the graph (and a package) ever holds. Lowering is where it becomes
 //!   the NT step, reading `b` as it is stored. That is lowering's to decide, not an
 //!   optional pass's: a quantized `b` has no transposed form, since its blocks run
@@ -40,7 +40,7 @@ pub fn transposeSources(gpa: std.mem.Allocator, g: *const Graph) Error!Sources {
 
 fn noteTransposes(gpa: std.mem.Allocator, sources: *Sources, nodes: []const Node) Error!void {
     for (nodes) |node| {
-        if (!node.op.isTranspose2D()) continue;
+        if (!node.op.isTranspose()) continue;
         try sources.put(gpa, node.output, node.inputs[0]);
     }
 }
@@ -86,10 +86,12 @@ pub const Folds = struct {
 
     /// The permuted A `node` reads in place, if it is a matmul that does.
     pub fn permutedA(self: *const Folds, g: *const Graph, node: Node) ?PermutedA {
-        if (node.op != .MatMul or rows(g, &self.transposes, node) != null) return null;
+        if (node.op != .MatMul) return null;
         const permute = self.permutes.get(node.inputs[0]) orelse return null;
-        // Rows a weight's blocks run past are padded, which is a copy already.
         const b = g.values.items[@intCast(node.inputs[1])];
+        // The NT step takes one matrix's rows of A as a single run.
+        if (rows(g, &self.transposes, node) != null and !graph_mod.isBatched(b.shape)) return null;
+        // Rows a weight's blocks run past are padded, which is a copy already.
         const k = b.shape[b.shape.len - 2];
         if ((b.dtype orelse return null).info().wholeBlocks(k) != k) return null;
         return readsInPlace(g, permute, node);
@@ -97,7 +99,7 @@ pub const Folds = struct {
 
     /// Whether `node` is a view that folds away with its readers.
     pub fn vanishes(self: *const Folds, node: Node) bool {
-        const folds = node.op.isTranspose2D() or self.permutes.contains(node.output);
+        const folds = node.op.isTranspose() or self.permutes.contains(node.output);
         return folds and !self.still_read.contains(node.output);
     }
 
@@ -167,18 +169,17 @@ fn readsInPlace(g: *const Graph, permute: Node, matmul: Node) ?PermutedA {
 
 const max_rank: usize = 8;
 
-/// The `[N, K]` operand a matmul over `bᵀ` contracts against, when the NT step
-/// takes it: f32 A with an f32 or q8_0 B, or both f16. A float B gains too:
-/// its transpose would otherwise be copied every run.
+/// The `[.., N, K]` operand a matmul over `bᵀ` contracts against, when the NT step
+/// takes it: f32 A with a q8_0 or rank-2 f32 B, or both f16 with a rank-2 B. A float B
+/// gains too: its transpose would otherwise be copied every run.
 pub fn rows(g: *const Graph, sources: *const Sources, node: Node) ?ValueId {
     if (node.op != .MatMul) return null;
     const b = sources.get(node.inputs[1]) orelse return null;
     const a_v = g.values.items[@intCast(node.inputs[0])];
     const b_v = g.values.items[@intCast(b)];
-    if (b_v.shape.len != 2) return null;
     return switch (b_v.dtype orelse return null) {
-        .q8_0, .f32 => if (a_v.dtype == .f32) b else null,
-        .f16 => if (a_v.dtype == .f16) b else null,
+        .q8_0 => if (a_v.dtype == .f32) b else null,
+        .f32, .f16 => |float| if (b_v.shape.len == 2 and a_v.dtype == float) b else null,
         else => null,
     };
 }

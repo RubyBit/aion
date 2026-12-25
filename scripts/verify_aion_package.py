@@ -40,14 +40,14 @@ import sys
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
-# Self-contained `.aion` v16 container constants (source of truth: the Zig
+# Self-contained `.aion` v18 container constants (source of truth: the Zig
 # implementation in src/aion/storage/aion_file/{types,write}.zig). Inlined so this
 # read-only verifier has no dependency on any pure-Python writer. Only the
 # CONTAINER is read here (header, section directory, strings, tensors), so a bump
 # that only changes a section's record layout needs just the version raised.
 class aw:  # noqa: N801 - kept lowercase as a drop-in constants namespace
     MAGIC = b"AION"
-    VERSION = 16
+    VERSION = 18
     HEADER_SIZE = 72
     SECTION_DESC_SIZE = 24
     # Every tensor payload starts on this boundary of its section (v15+).
@@ -62,7 +62,6 @@ class aw:  # noqa: N801 - kept lowercase as a drop-in constants namespace
         f32 = 0
         f16 = 1
         i8 = 2
-        q4_0 = 3
         q8_0 = 4
         i32 = 5
 
@@ -71,7 +70,6 @@ _DTYPE_NAMES: Dict[int, str] = {
     aw.DType.f32: "f32",
     aw.DType.f16: "f16",
     aw.DType.i8: "i8",
-    aw.DType.q4_0: "q4_0",
     aw.DType.q8_0: "q8_0",
     aw.DType.i32: "i32",
 }

@@ -14,7 +14,7 @@ pub fn exportInitializer(
     const data: package_file.TensorData = .{ .source = .{ .len = try tensor.byteLen(), .ctx = store, .id = tid, .read = readTensor } };
 
     if (tensor.dtype.info().is_quantized) {
-        const scheme = try allocator.dupe(u8, if (tensor.dtype == .q4_0) "q4_0" else "q8_0");
+        const scheme = try allocator.dupe(u8, @tagName(tensor.dtype));
         errdefer allocator.free(scheme);
         return .{
             .encoding = .{ .quantized = .{

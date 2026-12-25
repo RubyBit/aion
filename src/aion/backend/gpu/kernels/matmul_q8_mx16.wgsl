@@ -3,7 +3,7 @@
 // q8_0 GEMM on 16x16x16 f16 matrix tiles with f32 accumulation (NVIDIA's tensor
 // cores through Vulkan), dequantizing as it goes:
 //   C[m, c_off + n] = alpha * sum_k A[m, k] * B[n, k]  +  beta * C[m, c_off + n]
-// A f32 [M, K]; B q8_0 [N, K] in `lanes32x16` order (types.QuantBlockOrder): per
+// for each batch. A f32 [M, K]; B q8_0 [N, K] in `lanes32x16` order (types.QuantBlockOrder): per
 // group of 32 rows and per block of 32 along K, a 68-vec4 segment holding the 32
 // rows' f16 scales (4 vec4), then their quants as two 16-byte chunks per row (row
 // r's first chunk at vec4 4 + r, its second at 4 + 32 + r).
@@ -27,10 +27,11 @@
 //     element no earlier block owns is written once, scaled and accumulated.
 //     With M < BM the block's spare rows repeat A's last row and are not written.
 //
-// Split K (grid z > 1): workgroup z walks `kb_split` q8 blocks of K from
-// z * kb_split, and writes its [M, N] partial `c_split` floats after the one
-// before it; the host has made that C a scratch of partials (alpha 1, beta 0,
-// rows N apart), which kernels/split_k_reduce.wgsl sums into the real C.
+// Grid z is a batch's splits of K, batch after batch. Split s walks `kb_split` q8
+// blocks of K from s * kb_split, and writes its partial of every batch `c_split`
+// floats after the split before it; the host has made that C a scratch of partials
+// (alpha 1, beta 0, rows N apart), which kernels/split_k_reduce.wgsl sums into the
+// real C.
 //
 // Lines `// #name` are filled in by exec/matmul_q8_mx16.zig (the shader compiler
 // does not unroll loops, and tiles cannot be indexed).
@@ -43,8 +44,12 @@ enable wgpu_cooperative_matrix;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<uniform>             p: Params;
 
-// Field order matches `Params` in exec/matmul_q8_mx16.zig.
-struct Params { m: u32, n: u32, k: u32, c_row: u32, c_off: u32, alpha: f32, beta: f32, kb_split: u32, c_split: u32, _p0: u32, _p1: u32, _p2: u32 };
+// Field order matches `Params` in exec/matmul_nt.zig, which says what each is.
+struct Params {
+    m: u32, n: u32, k: u32, c_row: u32, c_off: u32, alpha: f32, beta: f32,
+    a_row: u32, a_batch: u32, a_count: u32, a_repeat: u32, b_batch: u32, b_count: u32, b_repeat: u32,
+    kb_split: u32, c_split: u32,
+};
 
 // BM, BN: rows of A and of B per block. SGM, SGN: one SIMD group's share.
 // THREADS: (BM / SGM) * (BN / SGN) SIMD groups of 32. KB: q8 blocks per stage.
@@ -67,10 +72,13 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     let own_n = wid.x * BN;
     // With M < BM the one block's own_m is 0, whatever `p.m - BM` wraps to.
     let m0 = min(own_m, p.m - BM);
-    let n0 = min(own_n, p.n - BN);
+    let n0 = min(own_n, (p.n + 31u) / 32u * 32u - BN);
     let blocks = p.k / BK;
+    let splits = (blocks + p.kb_split - 1u) / p.kb_split;
+    let split = wid.z % splits;
+    let batch = wid.z / splits;
     // This split's q8 blocks of K.
-    let kb_lo = wid.z * p.kb_split;
+    let kb_lo = split * p.kb_split;
     let kb_hi = min(kb_lo + p.kb_split, blocks);
     // `coopStore`'s stride must be a named value: naga 29's WGSL frontend emits a
     // uniform load passed to it after the store ("Expression is not cached",
@@ -79,8 +87,10 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     // A constant stride (the staged `sc`'s) goes in as the constant itself: a
     // `let` bound to one panics the same writer the same way.
     let c_row = p.c_row;
-    // Where this split's partial starts (0 unsplit).
-    let c_off = p.c_off + wid.z * p.c_split;
+    // Where this batch of each operand starts, and of C this split's partial of it.
+    let a_at = batch / p.a_repeat % p.a_count * p.a_batch;
+    let b_at = batch / p.b_repeat % p.b_count * p.b_batch;
+    let c_off = p.c_off + batch * p.m * p.c_row + split * p.c_split;
     // This SIMD group's SGM x SGN share of the block.
     let sg = t / 32u;
     let sm = (sg % (BM / SGM)) * SGM;
@@ -95,7 +105,7 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
             let k4 = (e % (STAGE / 4u)) * 4u;
             var x = vec4<f16>();
             if (kb0 + k4 / BK < kb_hi) {
-                x = vec4<f16>(a[(min(m0 + row, p.m - 1u) * p.k + kb0 * BK + k4) / 4u]);
+                x = vec4<f16>(a[(a_at + min(m0 + row, p.m - 1u) * p.a_row + kb0 * BK + k4) / 4u]);
             }
             let at = row * SK + k4;
             sa[at] = x.x;
@@ -113,7 +123,7 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
             let at = (bg * 32u + br) * SK + kk * BK + bh * 16u;
             let kb = kb0 + kk;
             if (kb < kb_hi) {
-                let seg = ((n0 / 32u + bg) * blocks + kb) * 68u;
+                let seg = b_at + ((n0 / 32u + bg) * blocks + kb) * 68u;
                 let scales = unpack2x16float(b[seg + br / 8u][(br / 2u) % 4u]);
                 let d = select(scales.x, scales.y, (br & 1u) == 1u);
                 let q = b[seg + 4u + bh * 32u + br];

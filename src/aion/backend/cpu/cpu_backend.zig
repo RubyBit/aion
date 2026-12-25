@@ -7,7 +7,6 @@ const dispatch_table = @import("multiversion/table.zig");
 const kernel_dispatch = @import("multiversion/dispatch.zig");
 const env = @import("../../env.zig");
 const matmul_registry = @import("registry/matmul_registry.zig");
-const matmul_q_registry = @import("registry/matmul_q_registry.zig");
 const cpu_target = @import("registry/cpu_target.zig");
 const matmul_nt_registry = @import("registry/matmul_nt_registry.zig");
 const matmul_nt_q = @import("kernels/matmul_nt_q.zig");
@@ -161,9 +160,6 @@ pub const CpuBackend = struct {
 
     matmul_f32: matmul_registry.F32Kernels = matmul_registry.candidates[1].kernels,
 
-    /// The packed GEMM for quantized weights, and the family it falls back within.
-    matmul_q: matmul_q_registry.Choice = .of(compiled_quantized.gemm, 0),
-
     matmul_nt: matmul_nt_registry.Kernels = compiled_quantized.nt,
 
     matvec: matvec_registry.Kernels = compiled_quantized.matvec,
@@ -238,7 +234,6 @@ pub const CpuBackend = struct {
             self.l1d_bytes = topo_info.caches.l1d_bytes;
             self.matmul_f32 = kernel_dispatch.pickMatmul(table, l2_bytes);
             const quantized = table.quantized;
-            self.matmul_q = .of(quantized.gemm, l2_bytes);
             self.matmul_nt = quantized.nt;
             self.matvec = quantized.matvec;
             self.attention_kernels = table.attention;
@@ -250,7 +245,6 @@ pub const CpuBackend = struct {
             self.l1d_bytes = target.caches.l1d_bytes;
             self.matmul_f32 = matmul_registry.selectForTarget(target).kernels;
             const quantized = compiled_quantized;
-            self.matmul_q = .of(quantized.gemm, self.l2_bytes);
             self.matmul_nt = quantized.nt;
             self.matvec = quantized.matvec;
             self.attention_kernels = attention_registry.selectForTarget(target).kernels;
@@ -258,12 +252,8 @@ pub const CpuBackend = struct {
             self.fft = fft_registry.selectForTarget(target).kernels;
         }
 
-        // Cover the f32 registry maxima, the selected f32 kernel, and every member of
-        // the quantized family a view may fall back to.
-        const scratch_bytes: usize = @max(
-            @max(matmul_registry.maxScratchBytes(), self.matmul_q.scratchBytes()),
-            self.matmul_f32.scratch_bytes,
-        );
+        // Cover the f32 registry maxima and the selected f32 kernel.
+        const scratch_bytes: usize = @max(matmul_registry.maxScratchBytes(), self.matmul_f32.scratch_bytes);
         const lane_count = @min(opts.lanes, effective_thread_count);
         self.lanes = try allocator.alloc(Lane, lane_count);
         var made: usize = 0;
@@ -448,7 +438,6 @@ pub const CpuBackend = struct {
             .pool = lane.poolPtr(),
             .thread_count = lane.thread_count,
             .matmul_f32 = self.matmul_f32,
-            .matmul_q = self.matmul_q,
             .matvec = self.matvec,
             .matmul_scratch = lane.matmul_scratch_f32,
         };
@@ -695,7 +684,6 @@ pub const CpuBackend = struct {
             .threads = (self.thread_count > 1),
             .fp16 = true,
             .int8 = true,
-            .quant_q4 = true,
             .quant_q8 = true,
             .strided_copy = false, // v0: packed only
         };

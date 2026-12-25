@@ -28,7 +28,7 @@ comptime {
     _ = @import("aion/backend/cpu/test_cpu_backend.zig");
     _ = @import("aion/backend/cpu/kernels/fft.zig");
     _ = @import("aion/backend/cpu/kernels/matmul.zig");
-    _ = @import("aion/backend/cpu/kernels/matmul_q_i8.zig");
+    _ = @import("aion/backend/cpu/kernels/q8_dot.zig");
     _ = @import("aion/backend/cpu/kernels/matmul_sme.zig");
     _ = @import("aion/backend/cpu/kernels/matvec.zig");
     _ = @import("aion/backend/cpu/kernels/reduce.zig");

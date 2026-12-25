@@ -27,7 +27,6 @@ pub const CpuFeatures = struct {
     // ARM
     neon: bool = false,
     dotprod: bool = false,
-    i8mm: bool = false,
     sme: bool = false,
     sme2: bool = false,
 
@@ -89,8 +88,8 @@ test "a tier is chosen only when the CPU has every feature it was compiled for" 
         }
     }.of;
     // SME without SME2 cannot run the SME kernel's multi-vector loads.
-    try std.testing.expectEqualStrings("arm_i8mm", name(&arm_t, .{ .dotprod = true, .i8mm = true, .sme = true }));
-    try std.testing.expectEqualStrings("arm_sme", name(&arm_t, .{ .dotprod = true, .i8mm = true, .sme = true, .sme2 = true }));
+    try std.testing.expectEqualStrings("arm_dotprod", name(&arm_t, .{ .dotprod = true, .sme = true }));
+    try std.testing.expectEqualStrings("arm_sme", name(&arm_t, .{ .dotprod = true, .sme = true, .sme2 = true }));
     try std.testing.expectEqualStrings("arm_baseline", name(&arm_t, .{}));
     // AVX-512F alone (Knights Landing) lacks the BW/DQ/VL the v4 object uses.
     try std.testing.expectEqualStrings("v3", name(&x86_t, .{ .avx2 = true, .avx512f = true, .avx512cd = true }));

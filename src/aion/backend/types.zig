@@ -15,36 +15,33 @@ pub const BackendCaps = bitpack struct(u64) {
     threads: bool = false,
     fp16: bool = false,
     int8: bool = false,
-    quant_q4: bool = false,
     quant_q8: bool = false,
 
     // can implement strided (enables whether to pack/unpack nodes)
     strided_copy: bool = false,
 
-    _pad: u57 = 0, // future additions
+    _pad: u58 = 0, // future additions
 };
 
 pub const BackendError = error{ Unsupported, InvalidArgument, ExecutionFailed };
 
+/// The codes are what model files and the C API store, so a dtype keeps its own.
+/// 3 is free.
 pub const DType = enum(u8) {
-    f32,
-    f16,
-    i8,
-    q4_0,
-    q8_0,
+    f32 = 0,
+    f16 = 1,
+    i8 = 2,
+    q8_0 = 4,
     /// Signed 32-bit integer (e.g. token/position indices).
-    ///
-    /// NOTE: Must be appended to preserve stable on-disk / ABI enum codes.
-    i32,
+    i32 = 5,
 
     pub fn info(self: DType) DTypeInfo {
         return switch (self) {
             .f32 => .{ .block_elems = 1, .block_bytes = 4, .is_quantized = false },
             .f16 => .{ .block_elems = 1, .block_bytes = 2, .is_quantized = false },
             .i8 => .{ .block_elems = 1, .block_bytes = 1, .is_quantized = false },
-            // Block layouts: an f16 scale, then the block's quantized values.
-            .q4_0 => .{ .block_elems = 32, .block_bytes = 18, .is_quantized = true }, // 2B scale + 16B nibbles
-            .q8_0 => .{ .block_elems = 32, .block_bytes = 34, .is_quantized = true }, // 2B scale + 32B int8
+            // A block: an f16 scale, then its 32 values as i8.
+            .q8_0 => .{ .block_elems = 32, .block_bytes = 34, .is_quantized = true },
             .i32 => .{ .block_elems = 1, .block_bytes = 4, .is_quantized = false },
         };
     }
@@ -203,6 +200,12 @@ pub const QuantBlockOrder = enum(u8) {
             .lanes16 => 16,
             .lanes32, .lanes32x16 => 32,
         };
+    }
+
+    /// `rows` with the last group filled up: the rows a tensor in this order stores.
+    /// The ones past its shape are zeros, which a kernel computes and does not write.
+    pub fn wholeGroups(self: QuantBlockOrder, rows: usize) usize {
+        return std.mem.alignForward(usize, rows, self.groupRows());
     }
 
     /// The order grouping `rows` rows, if there is one.

@@ -20,12 +20,16 @@ const RegionDir = enum { into_derived, out_of_derived };
 /// the derived side may split a block's bytes.
 fn copyRegion(whole: []u8, part: []u8, view: derived_mod.View, dir: RegionDir) void {
     const bb = view.block_bytes;
-    for (0..view.cols) |c| {
-        for (0..view.blocks) |kb| {
-            const block = part[view.sourceAt(c, kb) * bb ..][0..bb];
-            switch (dir) {
-                .into_derived => view.order.storeBlock(whole, view.blocks, c, kb, block),
-                .out_of_derived => view.order.loadBlock(whole, view.blocks, c, kb, block),
+    for (0..view.matrices) |z| {
+        const result = whole[z * view.resultMatrixBytes() ..][0..view.resultMatrixBytes()];
+        const source = part[z * view.matrixBytes() ..][0..view.matrixBytes()];
+        for (0..view.cols) |c| {
+            for (0..view.blocks) |kb| {
+                const block = source[view.sourceAt(c, kb) * bb ..][0..bb];
+                switch (dir) {
+                    .into_derived => view.order.storeBlock(result, view.blocks, c, kb, block),
+                    .out_of_derived => view.order.loadBlock(result, view.blocks, c, kb, block),
+                }
             }
         }
     }
@@ -39,7 +43,7 @@ pub fn writeDerivedSource(mgr: *StorageManager, id: TensorId, src: TensorId) Sto
     while (it.next()) |at| {
         try requireSourceLayout(mgr, at, src);
 
-        const whole = mgr.allocator.alloc(u8, at.view.bytes()) catch return StorageError.OutOfMemory;
+        const whole = mgr.allocator.alloc(u8, at.view.resultBytes()) catch return StorageError.OutOfMemory;
         defer mgr.allocator.free(whole);
         const part = mgr.allocator.alloc(u8, at.view.bytes()) catch return StorageError.OutOfMemory;
         defer mgr.allocator.free(part);
@@ -69,7 +73,7 @@ pub fn readDerivedSource(mgr: *StorageManager, id: TensorId, dst: TensorId) Stor
 /// itself derived (`Table.record` refuses stacking), so this recurses no further.
 pub fn readDerivedPacked(mgr: *StorageManager, at: derived_mod.Located, out: []u8) StorageError!void {
     if (out.len != at.view.bytes()) return StorageError.InvalidArgument;
-    const whole = mgr.allocator.alloc(u8, at.view.bytes()) catch return StorageError.OutOfMemory;
+    const whole = mgr.allocator.alloc(u8, at.view.resultBytes()) catch return StorageError.OutOfMemory;
     defer mgr.allocator.free(whole);
     try mgr.readPackedAtPlacement(at.result, whole);
     copyRegion(whole, out, at.view, .out_of_derived);

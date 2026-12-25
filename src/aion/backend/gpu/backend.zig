@@ -23,8 +23,8 @@
 //!
 //! Kernel coverage: Map (every elementwise op and cast, broadcasting),
 //! Copy (buffer-to-buffer, dtype-agnostic), MatMul (rank-2, autotuned
-//! register-blocked GEMM), MatMulNT (q8_0/f32 weights: GEMV for M==1, dequant +
-//! f32 GEMM for M>1), Softmax / RMSNorm / LayerNorm (row-wise, last axis),
+//! register-blocked GEMM), MatMulNT (q8_0/float weights stored
+//! as rows, any batch), Softmax / RMSNorm / LayerNorm (row-wise, last axis),
 //! Reduce (any axis), GatherRows / RoPE1D / SequenceAppend / Cast (decode data
 //! movement), Attention (GQA over f32/f16 k/v, positions/end read
 //! on-device when present), Conv1D /
@@ -102,11 +102,6 @@ pub const GpuBackend = struct {
     /// cost with execution. 32 was swept on device against 8/16/64/128/unbounded:
     /// larger chunks lose the overlap and smaller ones submit too often.
     submit_chunk: usize = 32,
-
-    /// MatMulNT executor (q8_0/f32 weights): GEMV for M==1; for M>1 the rows-B
-    /// GEMM (f32), or dequant-to-scratch + the f32 GEMM (q8_0). Its scratch is the
-    /// running program's (see `GpuRun`).
-    nt: matmul_nt.MatmulNt = .{},
 
     /// Pool for parallelizing the D2H readback host memcpy (the mapped-staging ->
     /// host-tensor copy is ~half the readback cost on large outputs). Owned here;
@@ -197,8 +192,6 @@ pub const GpuBackend = struct {
         /// once and replayed, removing the dominant CPU record cost.
         bind_cache: frame_mod.BindGroupCache,
         scratch: context.ScratchPool = .{},
-        dq_scratch: context.ScratchPool = .{},
-        nt_scratch: context.ScratchPool = .{},
 
         fn init(gb: *Self) GpuRun {
             return .{
@@ -212,8 +205,6 @@ pub const GpuBackend = struct {
             self.uniform_pool.deinit();
             self.bind_cache.deinit();
             self.scratch.deinit();
-            self.dq_scratch.deinit();
-            self.nt_scratch.deinit();
         }
 
         fn run(self: *GpuRun) backend_mod.Run {
@@ -508,7 +499,7 @@ pub const GpuBackend = struct {
                 .Map => |*s| try map_exec.exec(op_ctx, frame, s),
                 .Copy => |s| try copy_exec.execCopy(op_ctx, frame, s),
                 .MatMul => |s| try r.gb.matmul.exec(op_ctx, frame, s),
-                .MatMulNT => |s| try r.gb.nt.exec(op_ctx, frame, s, &r.gb.matmul),
+                .MatMulNT => |s| try matmul_nt.exec(op_ctx, frame, s, &r.gb.matmul),
                 .Softmax => |s| try rowwise.execSoftmax(op_ctx, frame, s),
                 // The residual is a configuration of the norm, so the kernel choice is
                 // made here rather than by a step tag: `add_norm.wgsl` when one is
@@ -633,8 +624,6 @@ pub const GpuBackend = struct {
                 .store = session.deviceStore(),
                 .control = .{ .host = session.host },
                 .scratch = &session.scratch,
-                .dq_scratch = &session.dq_scratch,
-                .nt_scratch = &session.nt_scratch,
                 .tune = &self.tune,
             },
             .prog = prog,

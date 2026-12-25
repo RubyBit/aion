@@ -1061,3 +1061,93 @@ test "api: a model exported after a gpu run is the one exported before it" {
     defer alloc.free(got);
     try std.testing.expectEqualSlices(u8, want, got);
 }
+
+/// What a q8 weight of `shape`, its blocks along `axis`, is read through.
+const QuantRead = union(enum) {
+    /// `x[x_shape] @ w`, or `x @ wᵀ` for a weight whose blocks run along its rows.
+    matmul: []const usize,
+    /// Rows picked by indices the device computes.
+    lookup,
+};
+
+/// Run `read` over the weight on the GPU, stored in q8 and in f32. The weight is whole
+/// numbers with a 127 in every block, which q8 holds exactly, so the outputs agree.
+fn expectQ8ReadsAsF32(ctx: *api.Context, shape: []const usize, axis: usize, read: QuantRead) !void {
+    const alloc = std.testing.allocator;
+    var count: usize = 1;
+    for (shape) |d| count *= d;
+    var stride: usize = 1;
+    for (shape[axis + 1 ..]) |d| stride *= d;
+    const weight = try alloc.alloc(f32, count);
+    defer alloc.free(weight);
+    for (weight, 0..) |*v, i| {
+        const along = (i / stride) % shape[axis];
+        v.* = if (along % 32 == 0) 127 else @as(f32, @floatFromInt((i * 37) % 255)) - 127;
+    }
+
+    var outputs: [2][]f32 = undefined;
+    for (&outputs, [_]api.Builder.ParamOptions{ .{}, .{ .quantize = .q8_0 } }, 0..) |*out, opts, done| {
+        errdefer for (outputs[0..done]) |o| alloc.free(o);
+        var bld = api.Builder.init(ctx);
+        defer bld.deinit();
+        const w = try bld.paramNamed(try ctx.fromF32(shape, weight), "w", opts);
+        const x_shape: []const usize = if (read == .matmul) read.matmul else &.{ 2, 3 };
+        const x = try bld.name(try bld.input(if (read == .matmul) .f32 else .i32, x_shape), "x");
+        const y = switch (read) {
+            .matmul => try bld.matmul(x, if (axis == shape.len - 1) try bld.permute(w, &.{ 1, 0 }) else w, 1.0),
+            .lookup => try bld.gather(w, try bld.add(x, x), 0, 0),
+        };
+        var model = try ctx.compileOn(.{ .gpu = 0 }, &bld, &.{y}, .{});
+        defer model.deinit();
+        var session = try model.createSession();
+        defer session.deinit();
+
+        var x_count: usize = 1;
+        for (x_shape) |d| x_count *= d;
+        const given = if (read == .matmul) blk: {
+            const vals = try alloc.alloc(f32, x_count);
+            defer alloc.free(vals);
+            for (vals, 0..) |*v, i| v.* = @floatFromInt(@as(i32, @intCast((i * 5) % 9)) - 4);
+            break :blk try ctx.fromF32(x_shape, vals);
+        } else try ctx.fromArray([2][3]i32{ .{ 1, 0, 3 }, .{ 2, 1, 0 } });
+        try session.run(&.{.{ .name = "x", .value = .{ .tensor = given } }});
+        const got = try session.outputTensorAt(0);
+        out.* = try alloc.alloc(f32, try got.elemCount());
+        errdefer alloc.free(out.*);
+        try got.read(out.*);
+    }
+    defer for (outputs) |o| alloc.free(o);
+    // Sums of whole numbers, exact in f32.
+    try std.testing.expectEqualSlices(f32, outputs[0], outputs[1]);
+}
+
+// A 34-byte block starts mid-word every other time, so an odd number of them in a row,
+// a column or a whole weight is where a kernel walking pairs goes wrong.
+test "api: a gpu reads q8 weights of any shape" {
+    var ctx = try gpuContext(std.testing.allocator);
+    defer ctx.deinit();
+    // `[K, N]`, one row of A and several, N odd and K one block or three.
+    for ([_]usize{ 1, 5, 40 }) |m| for ([_]usize{ 32, 96 }) |k| for ([_]usize{ 1, 7, 33 }) |n| {
+        try expectQ8ReadsAsF32(&ctx, &.{ k, n }, 0, .{ .matmul = &.{ m, k } });
+        try expectQ8ReadsAsF32(&ctx, &.{ n, k }, 1, .{ .matmul = &.{ m, k } });
+    };
+    // A matrix per batch, all of them or shared.
+    for ([_]usize{ 1, 5, 40 }) |m| for ([_]usize{ 7, 64 }) |n| {
+        try expectQ8ReadsAsF32(&ctx, &.{ 3, 32, n }, 1, .{ .matmul = &.{ 3, m, 32 } });
+        try expectQ8ReadsAsF32(&ctx, &.{ 3, 32, n }, 1, .{ .matmul = &.{ 2, 3, m, 32 } });
+        try expectQ8ReadsAsF32(&ctx, &.{ 2, 1, 32, n }, 2, .{ .matmul = &.{ 2, 3, m, 32 } });
+    };
+    for ([_]usize{ 32, 96, 128 }) |d| try expectQ8ReadsAsF32(&ctx, &.{ 9, d }, 1, .lookup);
+}
+
+// Past the binding limit a re-laid weight is several buffers, whose last holds the
+// zero rows filling up its last group.
+test "api: a gpu reads a q8 weight split over buffers, of a width that is not whole groups" {
+    var ctx = try gpuContext(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.gpu_devices[0].gpu.limits.max_storage_binding_bytes = 64 << 10;
+    // 32 rows of 256 are 8704 bytes: five groups a buffer, and 10 or 70 rows after them.
+    for ([_]usize{ 1, 5, 20 }) |m| for ([_]usize{ 170, 230 }) |n| {
+        try expectQ8ReadsAsF32(&ctx, &.{ n, 256 }, 1, .{ .matmul = &.{ m, 256 } });
+    };
+}

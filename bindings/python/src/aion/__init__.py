@@ -5,7 +5,7 @@ from . import nn
 from .builder import Builder, TensorRef
 from .context import Context, get_default_context, reset_default_context
 from .device import DeviceLike, GpuAdapter, GpuOptions, _gpu_adapter_from_device
-from .dtype import float16, float32, int8, int32, normalize_dtype, q4_0, q8_0
+from .dtype import float16, float32, int8, int32, normalize_dtype, q8_0
 from .errors import AionError
 from .model import Model, Session, TensorSpec
 from .tensor import Tensor
@@ -44,7 +44,6 @@ __all__ = [
     "load_model",
     "nn",
     "normalize_dtype",
-    "q4_0",
     "q8_0",
     "reset_default_context",
     "spec",

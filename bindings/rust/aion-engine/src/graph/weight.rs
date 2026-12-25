@@ -94,9 +94,8 @@ impl Weight {
         Weight::from_parts(CALL, Box::new(bytes), data, T::DL, shape)
     }
 
-    /// This weight, stored as `dtype`: a narrower float (`F16`), or a quantized
-    /// format (`Q8_0`, `Q4_0`), which is blocked along the axis the operation
-    /// reading it contracts.
+    /// This weight, stored as `dtype`: a narrower float (`F16`), or `Q8_0`,
+    /// which is blocked along the axis the operation reading it contracts.
     pub fn stored_as(mut self, dtype: DType) -> Weight {
         self.stored_as = Some(dtype);
         self

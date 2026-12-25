@@ -27,12 +27,8 @@ pub const Ctx = struct {
     /// split-K attention partials). Safe to reuse across steps in one frame:
     /// dispatches in a pass are ordered, and each multi-stage op consumes its
     /// partials before the next op overwrites them. The running program's own
-    /// (see `GpuRun`), like the two below, so concurrent runs never share one.
+    /// (see `GpuRun`), so concurrent runs never share one.
     scratch: *ScratchPool,
-    /// The q8 GEMM's dequantized B.
-    dq_scratch: *ScratchPool,
-    /// The NT GEMM's dequantized/transposed B chunk.
-    nt_scratch: *ScratchPool,
     /// The kernel choices timed on this device so far (see `autotune.zig`).
     tune: *autotune.Tuner,
 };

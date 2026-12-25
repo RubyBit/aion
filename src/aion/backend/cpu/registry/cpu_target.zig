@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cpuid = @import("../tuning/cpuid.zig");
 const types = @import("../../types.zig");
-const matmul_q_i8 = @import("../kernels/matmul_q_i8.zig");
+const q8_dot = @import("../kernels/q8_dot.zig");
 
 /// Architecture-neutral SIMD vector width used by CPU registries.
 ///
@@ -30,12 +30,10 @@ pub const Target = struct {
     preferred_f32_lanes: usize,
     /// The byte dot this CPU has; `portable` where it has none.
     int8_dot: DotEnc,
-    /// FEAT_I8MM's `smmla`, which beats the byte dot for a quantized GEMM.
-    int8_mm: bool = false,
     caches: cpuid.Caches,
 };
 
-pub const DotEnc = matmul_q_i8.DotEnc;
+pub const DotEnc = q8_dot.DotEnc;
 
 /// Whether this build can emit `enc`'s instructions: each is arch-specific, and
 /// the self-hosted x86 assembler cannot encode VPDPBUSD at all. A registry keeps
@@ -91,7 +89,6 @@ pub const compiled: Target = blk: {
         .simd_width = simdWidthFromF32Lanes(lanes),
         .preferred_f32_lanes = lanes,
         .int8_dot = emittable(dot),
-        .int8_mm = arm and std.Target.aarch64.featureSetHas(features, .i8mm),
         .caches = .{},
     };
 };
@@ -103,7 +100,7 @@ pub fn fromCpuInfo(info: cpuid.CpuInfo) Target {
         .preferred_f32_lanes = lanes,
         .int8_dot = emittable(switch (info.arch) {
             .x86_64 => if (info.features.avx512vnni) .evex else if (info.features.avxvnni) .vex else if (info.features.avx2) .avx2 else .portable,
-            .aarch64 => if (info.features.dotprod or info.features.i8mm) .sdot else .portable,
+            .aarch64 => if (info.features.dotprod) .sdot else .portable,
             else => .portable,
         }),
         .caches = info.caches,

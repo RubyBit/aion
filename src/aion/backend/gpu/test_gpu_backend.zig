@@ -411,7 +411,8 @@ test "gpu backend: matmul over a permuted A read in place matches CPU" {
 }
 
 /// `[2, 3, M, K] @ B`, where B has batches for some of C's axes: shared across
-/// the leading one (`[3, K, N]`, `[1, 3, K, N]`), one per batch, or one for all.
+/// the leading one (`[3, K, N]`, `[1, 3, K, N]`) or the inner one (`[2, 1, K, N]`), one
+/// per batch, or one for all.
 fn buildBatchShared(comptime b_shape: []const usize) fn (std.mem.Allocator, *StorageManager) anyerror!BuiltProg {
     return struct {
         fn build(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
@@ -429,6 +430,11 @@ test "gpu backend: matmul with a B shared across leading batch axes matches CPU"
     try expectGpuMatchesCpu(buildBatchShared(&.{ 1, 3, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
     try expectGpuMatchesCpu(buildBatchShared(&.{ 2, 3, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
     try expectGpuMatchesCpu(buildBatchShared(&.{ 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
+}
+
+test "gpu backend: matmul with a B shared across inner batch axes matches CPU" {
+    try expectGpuMatchesCpu(buildBatchShared(&.{ 2, 1, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
+    try expectGpuMatchesCpu(buildBatchShared(&.{ 1, 1, 6, 5 }), 2 * 3 * 7 * 5, 1e-4);
 }
 
 test "gpu backend: matmul shared rows scalar staging" {
@@ -1051,8 +1057,8 @@ fn packQ8(alloc: std.mem.Allocator, vals: []const f32, n: usize, k: usize) ![]u8
     return out;
 }
 
-/// Build `C = A @ B^T` with A f32 [m,k] and B [n,k], in q8_0 or f32.
-fn buildNt(alloc: std.mem.Allocator, mgr: *StorageManager, m: usize, k: usize, n: usize, q8: bool) !BuiltProg {
+/// Build `C = A @ B^T` with f32 A [m,k] and B [n,k].
+fn buildNt(alloc: std.mem.Allocator, mgr: *StorageManager, m: usize, k: usize, n: usize) !BuiltProg {
     var g = Graph.init(alloc);
     defer g.deinit();
 
@@ -1065,30 +1071,15 @@ fn buildNt(alloc: std.mem.Allocator, mgr: *StorageManager, m: usize, k: usize, n
         v.* = (@as(f32, @floatFromInt(p)) - 500.0) * 0.004;
     }
 
-    var bv: aion.graph.ValueId = undefined;
-    if (q8) {
-        const packed_b = try packQ8(alloc, b_vals, n, k);
-        defer alloc.free(packed_b);
-        const b_id = try mgr.createTensor(.q8_0, &.{ n, k }, .{ .quant_axis = 1 });
-        try mgr.writeFromPackedQuant(b_id, packed_b);
-        bv = try g.addInput(.q8_0, &.{ n, k });
-        try g.bindExternal(bv, b_id);
-    } else {
-        const b_id = try mgr.createTensor(.f32, &.{ n, k }, .{});
-        try mgr.writeFromPackedScalar(b_id, std.mem.sliceAsBytes(b_vals));
-        bv = try g.addInput(.f32, &.{ n, k });
-        try g.bindExternal(bv, b_id);
-    }
+    const b_id = try mgr.createTensor(.f32, &.{ n, k }, .{});
+    try mgr.writeFromPackedScalar(b_id, std.mem.sliceAsBytes(b_vals));
+    const bv = try g.addInput(.f32, &.{ n, k });
+    try g.bindExternal(bv, b_id);
 
     const cv = try g.addMatMul(av, try g.addViewPermute(bv, &.{ 1, 0 }), 1.0, 0.0);
     return finishProg(alloc, &g, mgr, cv);
 }
 
-// M == 1 exercises the GEMV kernel; K = 128 → 2 block pairs/row for q8; n = 100
-// is not a multiple of the GEMV's rows per workgroup.
-fn buildNtQ8Gemv(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 1, 128, 100, true);
-}
 /// What the CPU and GPU q8 NT kernels may differ by, as NMSE.
 ///
 /// They quantize different operands: the CPU one, at its default int8 setting,
@@ -1135,8 +1126,8 @@ fn buildNtLanesScaled(alloc: std.mem.Allocator, mgr: *StorageManager, m: usize, 
     return .{ .prog = prog, .out = prog.outputs[0] };
 }
 
-// 2048 rows are 64 groups (the 8-slice GEMV); 64 rows are 2 (the 32-slice one);
-// M = 24 runs that GEMV once per row and M = 40 dequantizes the grouped B for the
+// 2048 rows are 64 groups (the 8-slice GEMV); 64 rows are 2 (the 16-slice one);
+// M = 24 runs that GEMV for each row and M = 40 dequantizes the grouped B for the
 // GEMM, or both take short blocks where the device has 8x8 f32 tiles; M = 100
 // against 96 rows of B takes the matrix-tile GEMM where the device has it, its
 // last block sliding back both ways (neither is a whole number of 64-blocks).
@@ -1257,43 +1248,22 @@ test "gpu backend: matmul NT q8_0 in the GPU's grouped order matches CPU" {
     try expectGpuMatchesCpuNmse(buildNtLanesTiles, 100 * 96, ntQ8MaxNmse(96));
 }
 
-test "gpu backend: matmul NT q8_0 matvec (M=1) matches CPU" {
-    try expectGpuMatchesCpuNmse(buildNtQ8Gemv, 100, ntQ8MaxNmse(128));
-}
-
-// A small M > 1 runs the matvec once per row of A.
-fn buildNtQ8GemvRows(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 3, 128, 100, true);
-}
-test "gpu backend: matmul NT q8_0 matvec per row (M=3) matches CPU" {
-    try expectGpuMatchesCpuNmse(buildNtQ8GemvRows, 3 * 100, ntQ8MaxNmse(128));
-}
-
-// A larger M exercises the dequant-to-scratch + f32 GEMM path (single edge-sized
-// output block under the 128x128 bounds-checked config).
-fn buildNtQ8Gemm(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 40, 128, 100, true);
-}
-test "gpu backend: matmul NT q8_0 GEMM (M=40) matches CPU" {
-    try expectGpuMatchesCpuNmse(buildNtQ8Gemm, 40 * 100, ntQ8MaxNmse(128));
-}
-
 fn buildNtF32Gemv(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 1, 64, 50, false);
+    return buildNt(alloc, mgr, 1, 64, 50);
 }
 test "gpu backend: matmul NT f32 matvec (M=1) matches CPU" {
     try expectGpuMatchesCpu(buildNtF32Gemv, 50, 1e-4);
 }
 
 fn buildNtF32GemvRows(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 16, 64, 50, false);
+    return buildNt(alloc, mgr, 16, 64, 50);
 }
 test "gpu backend: matmul NT f32 matvec per row (M=16) matches CPU" {
     try expectGpuMatchesCpu(buildNtF32GemvRows, 16 * 50, 1e-4);
 }
 
 fn buildNtF32Gemm(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 24, 64, 50, false);
+    return buildNt(alloc, mgr, 24, 64, 50);
 }
 test "gpu backend: matmul NT f32 GEMM (M=24) matches CPU" {
     try expectGpuMatchesCpu(buildNtF32Gemm, 24 * 50, 1e-4);
@@ -1302,13 +1272,13 @@ test "gpu backend: matmul NT f32 GEMM (M=24) matches CPU" {
 // Edge tiles on both sides of C, and a K that is no whole number of vec4s, so only
 // the scalar rows-B config is eligible; at M == 1 too, which the GEMV cannot take.
 fn buildNtF32GemmEdges(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 37, 70, 45, false);
+    return buildNt(alloc, mgr, 37, 70, 45);
 }
 fn buildNtF32OddK(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 1, 70, 45, false);
+    return buildNt(alloc, mgr, 1, 70, 45);
 }
 fn buildNtF32GemmAligned(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 128, 256, 128, false);
+    return buildNt(alloc, mgr, 128, 256, 128);
 }
 test "gpu backend: matmul NT f32 GEMM over B's rows matches CPU at edges and aligned" {
     try expectGpuMatchesCpu(buildNtF32GemmEdges, 37 * 45, 1e-4);
@@ -1319,17 +1289,16 @@ test "gpu backend: matmul NT f32 GEMM over B's rows matches CPU at edges and ali
 // The same products on matrix tiles: B's rows are read as a tile's columns, and
 // a dequantized B as the plain GEMM's. M = 24 leaves only the 8-row block.
 fn buildNtF32MatrixEdges(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 45, 64, 70, false);
+    return buildNt(alloc, mgr, 45, 64, 70);
 }
 fn buildNtF32MatrixShort(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 24, 64, 40, false);
+    return buildNt(alloc, mgr, 24, 64, 40);
 }
 test "gpu backend: matmul NT on matrix tiles matches CPU" {
     const tiles: RunOpts = .{ .matrix_tiles = true };
     try expectGpuMatchesCpuWith(buildNtF32MatrixEdges, 45 * 70, 1e-4, tiles);
     try expectGpuMatchesCpuWith(buildNtF32MatrixShort, 24 * 40, 1e-4, tiles);
     try expectGpuMatchesCpuWith(buildNtF32GemmAligned, 128 * 128, 1e-3, tiles);
-    try expectGpuMatchesCpuNmseWith(buildNtQ8Gemm, 40 * 100, ntQ8MaxNmse(128), tiles);
     try expectGpuMatchesCpuNmseWith(buildNtLanesGemm, 40 * 64, ntQ8MaxNmse(96), tiles);
 }
 
@@ -1368,13 +1337,13 @@ test "gpu backend: f16 matmul matches CPU" {
 // B [200, 64] f32 is 50 KiB. Under a 16 KiB binding limit it is placed as 32-row
 // chunks (the last one 8 rows), each writing its columns of the one C.
 fn buildNtF32ChunkedGemv(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 1, 64, 200, false);
+    return buildNt(alloc, mgr, 1, 64, 200);
 }
 fn buildNtF32ChunkedGemvRows(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 5, 64, 200, false);
+    return buildNt(alloc, mgr, 5, 64, 200);
 }
 fn buildNtF32ChunkedGemm(alloc: std.mem.Allocator, mgr: *StorageManager) !BuiltProg {
-    return buildNt(alloc, mgr, 20, 64, 200, false);
+    return buildNt(alloc, mgr, 20, 64, 200);
 }
 test "gpu backend: matmul NT over a chunked weight matches CPU" {
     try expectGpuMatchesCpuChunked(buildNtF32ChunkedGemv, 200, 1e-4, 16 << 10);
@@ -1382,144 +1351,139 @@ test "gpu backend: matmul NT over a chunked weight matches CPU" {
     try expectGpuMatchesCpuChunked(buildNtF32ChunkedGemm, 20 * 200, 1e-4, 16 << 10);
 }
 
-// ---- MatMul (plain, K-major q8_0 B) — the Gemma decode GEMV -----------------
+/// `A @ B` on the GPU against `f32 A . dequant(B)` worked out on the host, B a q8_0
+/// weight of `b_dims` matrices, given as its rows `[n, k]` or its columns `[k, n]`. With
+/// `heads_last` A arrives as `[.., m, heads, k]` and a permute puts its heads in front.
+fn expectQ8Product(gb: *gpu.GpuBackend, a_dims: []const usize, b_dims: []const usize, m: usize, k: usize, n: usize, by_rows: bool, heads_last: bool) !void {
+    const alloc = std.testing.allocator;
+    var a_count: usize = 1;
+    for (a_dims) |d| a_count *= d;
+    var b_count: usize = 1;
+    for (b_dims) |d| b_count *= d;
 
-/// Pack f32 [k, n] (row-major) into q8_0 blocks quantized ALONG K: block
-/// grid [k/32, n], row-major, block (bk, col) holds B[bk*32 .. +31, col]. This
-/// is the layout `matmul_gemv.wgsl` / `q8_kmajor_to_f32` consume.
-fn packQ8Kmajor(alloc: std.mem.Allocator, vals: []const f32, k: usize, n: usize) ![]u8 {
-    const bpr = k / 32;
-    const out = try alloc.alloc(u8, bpr * n * 34);
-    for (0..bpr) |bk| {
-        for (0..n) |col| {
-            var absmax: f32 = 0;
-            for (0..32) |kk| absmax = @max(absmax, @abs(vals[(bk * 32 + kk) * n + col]));
-            const scale: f32 = if (absmax == 0) 1.0 else absmax / 127.0;
-            const inv: f32 = if (absmax == 0) 0 else 1.0 / scale;
-            const off = (bk * n + col) * 34;
-            std.mem.writeInt(u16, out[off..][0..2], @bitCast(@as(f16, @floatCast(scale))), .little);
-            for (0..32) |kk| {
-                const v = vals[(bk * 32 + kk) * n + col];
-                const q: i32 = std.math.clamp(@as(i32, @intFromFloat(@round(v * inv))), -128, 127);
-                out[off + 2 + kk] = @bitCast(@as(i8, @intCast(q)));
-            }
-        }
-    }
-    return out;
-}
-
-// The fused GEMV computes `f32 activation · dequant(B)` — the exact same thing
-// the (production-validated) dequant→GEMM path does. We validate it against a
-// host-computed dequant reference rather than the CPU backend: for these small
-// test shapes the CPU routes M==1 through an int8-GEMM that quantizes the
-// activation too (a *different*, lossier algorithm), so a CPU cross-check would
-// compare apples to oranges. On real Gemma shapes the CPU uses the f32-A path.
-fn expectQ8KMajorGemvShape(
-    alloc: std.mem.Allocator,
-    batch: usize,
-    k: usize,
-    n: usize,
-    batched_activation: bool,
-    tol: f32,
-) !void {
-    var device = try testGpu();
-    defer device.deinit();
-    var gb = gpu.GpuBackend.init(alloc, &device);
-    defer gb.deinit();
-
-    const a = try alloc.alloc(f32, batch * k);
+    const a = try alloc.alloc(f32, a_count * m * k);
     defer alloc.free(a);
-    for (a, 0..) |*v, i| {
-        const kk: u32 = @intCast((i * 2654435761 + 20) % 1000);
-        v.* = (@as(f32, @floatFromInt(kk)) - 500.0) * 0.004;
-    }
-    const b = try alloc.alloc(f32, k * n);
-    defer alloc.free(b);
-    for (b, 0..) |*v, i| {
-        const p: u32 = @intCast((i * 2654435761 + 21) % 1000);
-        v.* = (@as(f32, @floatFromInt(p)) - 500.0) * 0.004;
-    }
-    const packed_b = try packQ8Kmajor(alloc, b, k, n);
+    for (a, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 2654435761 + 20) % 1000)) - 500.0) * 0.004;
+    // Block `b` of a matrix's grid, `[n, k / 32]` or `[k / 32, n]`.
+    const blocks = k / 32;
+    const packed_b = try alloc.alloc(u8, b_count * n * blocks * 34);
     defer alloc.free(packed_b);
-
-    // Host reference: f32 A · dequant(B), per output column.
-    const ref = try alloc.alloc(f32, batch * n);
-    defer alloc.free(ref);
-    for (0..batch) |row| {
-        for (0..n) |col| {
-            var acc: f32 = 0;
-            for (0..k / 32) |bk| {
-                const off = (bk * n + col) * 34;
-                const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, packed_b[off..][0..2], .little)));
-                for (0..32) |kk| {
-                    const q: i8 = @bitCast(packed_b[off + 2 + kk]);
-                    acc += a[row * k + bk * 32 + kk] * (@as(f32, @floatFromInt(q)) * scale);
-                }
-            }
-            ref[row * n + col] = acc;
-        }
+    for (0..packed_b.len / 34) |b| {
+        std.mem.writeInt(u16, packed_b[b * 34 ..][0..2], @bitCast(@as(f16, @floatFromInt(b % 5 + 1)) * 0.001), .little);
+        for (packed_b[b * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @truncate(b *% 29 +% i *% 7 +% b / 11);
     }
 
     var mgr = StorageManager.init(alloc);
     defer mgr.deinit();
     var g = Graph.init(alloc);
     defer g.deinit();
-    const a_shape: []const usize = if (batched_activation) &.{ batch, 1, k } else &.{ 1, k };
-    const a_id = try mgr.createTensor(.f32, a_shape, .{});
-    try mgr.writeFromPackedScalar(a_id, std.mem.sliceAsBytes(a));
-    const av = try g.addInput(.f32, a_shape);
+    const rank = a_dims.len + 2;
+    var a_shape: [6]usize = undefined;
+    @memcpy(a_shape[0..a_dims.len], a_dims);
+    a_shape[a_dims.len..][0..2].* = .{ m, k };
+    const stored = try alloc.dupe(f32, a);
+    defer alloc.free(stored);
+    var perm = [_]usize{ 0, 1, 2, 3, 4, 5 };
+    if (heads_last) {
+        const heads = a_dims[a_dims.len - 1];
+        std.mem.swap(usize, &a_shape[rank - 3], &a_shape[rank - 2]);
+        std.mem.swap(usize, &perm[rank - 3], &perm[rank - 2]);
+        for (0..a_count / heads) |o| for (0..heads) |h| for (0..m) |row|
+            @memcpy(stored[((o * m + row) * heads + h) * k ..][0..k], a[((o * heads + h) * m + row) * k ..][0..k]);
+    }
+    const a_id = try mgr.createTensor(.f32, a_shape[0..rank], .{});
+    try mgr.writeFromPackedScalar(a_id, std.mem.sliceAsBytes(stored));
+    var av = try g.addInput(.f32, a_shape[0..rank]);
     try g.bindExternal(av, a_id);
-    const b_id = try mgr.createTensor(.q8_0, &.{ k, n }, .{ .quant_axis = 0 });
+    if (heads_last) av = try g.addViewPermute(av, perm[0..rank]);
+
+    const b_rank = b_dims.len + 2;
+    var b_shape: [6]usize = undefined;
+    @memcpy(b_shape[0..b_dims.len], b_dims);
+    b_shape[b_dims.len..][0..2].* = if (by_rows) .{ n, k } else .{ k, n };
+    const b_id = try mgr.createTensor(.q8_0, b_shape[0..b_rank], .{ .quant_axis = @intCast(b_rank - 2 + @intFromBool(by_rows)) });
     try mgr.writeFromPackedQuant(b_id, packed_b);
-    const bv = try g.addInput(.q8_0, &.{ k, n });
+    var bv = try g.addInput(.q8_0, b_shape[0..b_rank]);
     try g.bindExternal(bv, b_id);
-    const cv = try g.addMatMul(av, bv, 1.0, 0.0);
-    var built = try finishProg(alloc, &g, &mgr, cv);
-    defer built.prog.deinit();
+    if (by_rows) {
+        var swap = [_]usize{ 0, 1, 2, 3, 4, 5 };
+        std.mem.swap(usize, &swap[b_rank - 2], &swap[b_rank - 1]);
+        bv = try g.addViewPermute(bv, swap[0..b_rank]);
+    }
+    try g.setOutputs(&.{try g.addMatMul(av, bv, 1.0, 0.0)});
+    var prog = try aion.program.compileGraph(alloc, &g, &mgr, .init(.{ .kind = .gpu }, gpu.GpuBackend.quant_block_order));
+    defer prog.deinit();
 
-    try placeProgramOnGpu(&mgr, &built.prog, &gb);
-    try gb.backend().executeProgram(&built.prog, mgr.tensorStore());
-    const out = try alloc.alloc(f32, batch * n);
+    try placeProgramOnGpu(&mgr, &prog, gb);
+    try gb.backend().executeProgram(&prog, mgr.tensorStore());
+
+    var c_dims: [4]usize = undefined;
+    var batches: usize = 1;
+    const lead = a_dims.len - b_dims.len;
+    for (a_dims, 0..) |d, i| {
+        c_dims[i] = if (i < lead) d else @max(d, b_dims[i - lead]);
+        batches *= c_dims[i];
+    }
+    const out = try alloc.alloc(f32, batches * m * n);
     defer alloc.free(out);
-    try readPlacedOutput(&mgr, built.out, std.mem.sliceAsBytes(out));
+    try readPlacedOutput(&mgr, prog.outputs[0], std.mem.sliceAsBytes(out));
 
-    for (ref, out, 0..) |r, o, i| {
-        std.testing.expectApproxEqAbs(r, o, tol) catch |e| {
-            std.debug.print("q8 gemv mismatch at [{d}]: ref={d} gpu={d}\n", .{ i, r, o });
-            return e;
+    for (0..batches) |z| {
+        // Which matrix of A and of B this batch reads.
+        var ai: usize = 0;
+        var bi: usize = 0;
+        for (c_dims[0..a_dims.len], 0..) |cd, i| {
+            var after: usize = 1;
+            for (c_dims[i + 1 .. a_dims.len]) |d| after *= d;
+            const at = (z / after) % cd;
+            ai = ai * a_dims[i] + if (a_dims[i] == 1) 0 else at;
+            if (i >= lead) bi = bi * b_dims[i - lead] + if (b_dims[i - lead] == 1) 0 else at;
+        }
+        for (0..m) |row| for (0..n) |col| {
+            var want: f32 = 0;
+            for (0..blocks) |kb| {
+                const at = bi * n * blocks + if (by_rows) col * blocks + kb else kb * n + col;
+                const block = packed_b[at * 34 ..][0..34];
+                const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+                for (block[2..], a[(ai * m + row) * k + kb * 32 ..][0..32]) |q, x| want += x * scale * @as(f32, @floatFromInt(@as(i8, @bitCast(q))));
+            }
+            std.testing.expectApproxEqAbs(want, out[(z * m + row) * n + col], 2e-3) catch |e| {
+                std.debug.print("a {any} b {any} m {d} n {d}: batch {d} [{d}, {d}]\n", .{ a_dims, b_dims, m, n, z, row, col });
+                return e;
+            };
         };
     }
 }
 
-fn expectQ8KMajorGemv(alloc: std.mem.Allocator, k: usize, n: usize, tol: f32) !void {
-    return expectQ8KMajorGemvShape(alloc, 1, k, n, false, tol);
-}
-
-// K = 256 (8 blocks = one partial 16-block chunk), N = 128 (64 column pairs).
-test "gpu backend: matmul q8_0 (K-major) matvec (M=1)" {
-    try expectQ8KMajorGemv(std.testing.allocator, 256, 128, 1e-3);
-}
-
-test "gpu backend: batched matmul broadcasts rank-2 q8_0 weight" {
-    try expectQ8KMajorGemvShape(std.testing.allocator, 2, 256, 128, true, 1e-3);
-}
-
-// K = 1024 spans multiple 16-block chunks (32 block-rows / 16 = 2 chunks) to
-// exercise the shared-A chunk loop and its tail.
-test "gpu backend: matmul q8_0 (K-major) matvec (M=1, multi-chunk K)" {
-    try expectQ8KMajorGemv(std.testing.allocator, 1024, 128, 2e-3);
-}
-
-// Odd N exercises the per-column `gemv_q8_kmajor_odd` path (mixed block
-// alignment); N=65 → columns straddle both parities.
-test "gpu backend: matmul q8_0 (K-major) matvec (M=1, odd N)" {
-    try expectQ8KMajorGemv(std.testing.allocator, 256, 65, 2e-3);
-}
-
-// The RNNT joint's vocab+blank projection shape (K=640, N=1025) — the blank is
-// the last (odd) column, so a subtle odd-path bug would bias emit-vs-blank.
-test "gpu backend: matmul q8_0 (K-major) matvec (M=1, RNNT joint shape)" {
-    try expectQ8KMajorGemv(std.testing.allocator, 640, 1025, 2e-3);
+// Every kernel a q8_0 product can take, on and off matrix tiles: a matvec, short and tall
+// blocks, and a B dequantized for the f32 GEMM, over widths that leave the last group of
+// 32 rows short. A lone weight, one matrix per batch, ones shared across the outer or the
+// inner batches, an A shared by every matrix, and heads read in place.
+test "gpu backend: q8_0 products match a host reference, batched and not" {
+    const Case = struct { a: []const usize, b: []const usize, heads_last: bool = false };
+    const cases = [_]Case{
+        .{ .a = &.{}, .b = &.{} },
+        .{ .a = &.{ 2, 3 }, .b = &.{} },
+        .{ .a = &.{3}, .b = &.{3} },
+        .{ .a = &.{ 2, 3 }, .b = &.{3} },
+        .{ .a = &.{ 2, 3 }, .b = &.{ 2, 1 } },
+        .{ .a = &.{1}, .b = &.{3} },
+        .{ .a = &.{ 1, 3 }, .b = &.{3}, .heads_last = true },
+        .{ .a = &.{ 2, 3 }, .b = &.{}, .heads_last = true },
+    };
+    var device = try testGpu();
+    defer device.deinit();
+    var gb = gpu.GpuBackend.init(std.testing.allocator, &device);
+    defer gb.deinit();
+    const units = device.limits;
+    for ([_]bool{ true, false }) |tiles| for (cases, 0..) |case, i| for ([_][2]usize{ .{ 1, 65 }, .{ 3, 20 }, .{ 40, 100 }, .{ 70, 129 } }) |mn| {
+        device.limits.matrix_f32 = tiles and units.matrix_f32;
+        device.limits.matrix_f16 = tiles and units.matrix_f16;
+        gb.tune.pinned = i % matmul_q8_mx.configs.len;
+        try expectQ8Product(&gb, case.a, case.b, mn[0], 96, mn[1], i % 2 == 0, case.heads_last);
+    };
+    // The RNNT joint's vocab + blank projection, the blank alone in its last group.
+    try expectQ8Product(&gb, &.{}, &.{}, 1, 640, 1025, false, false);
 }
 
 // ---- decode ops: gather / rope / kv-append -----------------------------------

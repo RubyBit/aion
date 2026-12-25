@@ -29,7 +29,6 @@ pub const AionDType = enum(c_int) {
     AION_DTYPE_F32 = 0,
     AION_DTYPE_F16 = 1,
     AION_DTYPE_I8 = 2,
-    AION_DTYPE_Q4_0 = 3,
     AION_DTYPE_Q8_0 = 4,
     AION_DTYPE_I32 = 5,
 };
@@ -220,7 +219,6 @@ fn dtypeToC(dt: types.DType) AionDType {
         .f32 => .AION_DTYPE_F32,
         .f16 => .AION_DTYPE_F16,
         .i8 => .AION_DTYPE_I8,
-        .q4_0 => .AION_DTYPE_Q4_0,
         .q8_0 => .AION_DTYPE_Q8_0,
         .i32 => .AION_DTYPE_I32,
     };
@@ -231,7 +229,6 @@ fn dtypeFromC(dt: AionDType) ?types.DType {
         .AION_DTYPE_F32 => .f32,
         .AION_DTYPE_F16 => .f16,
         .AION_DTYPE_I8 => .i8,
-        .AION_DTYPE_Q4_0 => .q4_0,
         .AION_DTYPE_Q8_0 => .q8_0,
         .AION_DTYPE_I32 => .i32,
     };
@@ -379,7 +376,7 @@ fn dlTypeOf(dtype: types.DType) ?DLDataType {
         .f16 => .{ .code = kDLFloat, .bits = 16, .lanes = 1 },
         .i32 => .{ .code = kDLInt, .bits = 32, .lanes = 1 },
         .i8 => .{ .code = kDLInt, .bits = 8, .lanes = 1 },
-        .q4_0, .q8_0 => null,
+        .q8_0 => null,
     };
 }
 

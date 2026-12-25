@@ -584,7 +584,7 @@ pub const Builder = struct {
         const nodes = self.graph.currentNodes();
         const seen = if (self.graph.active_region) &self.readers_seen.region else &self.readers_seen.root;
         for (nodes[seen.*..]) |node| {
-            if (node.op.isTranspose2D() and self.quantized.contains(node.inputs[0])) {
+            if (node.op.isTranspose() and self.quantized.contains(node.inputs[0])) {
                 self.quantized_transposes.put(self.allocator, node.output, node.inputs[0]) catch return Error.OutOfMemory;
                 continue;
             }
@@ -596,9 +596,10 @@ pub const Builder = struct {
                 else
                     continue;
                 const q = self.quantized.getPtr(weight).?;
-                const read = readAxis(node.op, slot, self.graph.values.items[@intCast(in)].shape.len) orelse continue;
-                // A transpose is rank 2, so its axis `a` is the weight's `1 - a`.
-                const axis = if (transposed) 1 - read else read;
+                const rank = self.graph.values.items[@intCast(in)].shape.len;
+                const read = readAxis(node.op, slot, rank) orelse continue;
+                // A transpose swaps the last two axes, one of which every reader blocks along.
+                const axis = if (transposed) 2 * rank - 3 - read else read;
                 switch (q.state) {
                     .bound => |bound| if (bound != axis) return Error.InvalidArgument,
                     .pending => try self.quantizeParam(weight, q, axis),

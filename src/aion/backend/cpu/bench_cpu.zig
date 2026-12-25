@@ -18,8 +18,6 @@ const types = aion.types;
 
 const Layout = types.Layout;
 
-const Q4_0_BLOCK_ELEMS: usize = types.DType.q4_0.info().block_elems;
-const Q4_0_BLOCK_BYTES: usize = types.DType.q4_0.info().block_bytes;
 const Q8_0_BLOCK_ELEMS: usize = types.DType.q8_0.info().block_elems;
 const Q8_0_BLOCK_BYTES: usize = types.DType.q8_0.info().block_bytes;
 
@@ -1567,7 +1565,7 @@ fn benchProgramMatmulBatchedF32(allocator: std.mem.Allocator, rnd: std.Random, i
     rep("matmul_bat_f32", .{}, iters, ns, 0, @floatFromInt(flops_per), chk);
 }
 
-fn benchProgramMatmulQuant(allocator: std.mem.Allocator, rnd: std.Random, iters: usize, m: usize, n: usize, k: usize, b_dtype: types.DType, be: Backend) !void {
+fn benchProgramMatmulQuant(allocator: std.mem.Allocator, rnd: std.Random, iters: usize, m: usize, n: usize, k: usize, be: Backend) !void {
     var sm = StorageManager.init(allocator);
     defer sm.deinit();
 
@@ -1578,21 +1576,17 @@ fn benchProgramMatmulQuant(allocator: std.mem.Allocator, rnd: std.Random, iters:
     const a_tid: TensorId = try sm.createTensor(.f32, &[_]usize{ m, k }, .{});
     try sm.writeFromPackedScalar(a_tid, std.mem.sliceAsBytes(a));
 
-    const b_bytes: []u8 = switch (b_dtype) {
-        .q8_0 => try buildQuantB_Q8_0(allocator, rnd, k, n),
-        .q4_0 => try buildQuantB_Q4_0(allocator, rnd, k, n),
-        else => return error.InvalidArgument,
-    };
+    const b_bytes: []u8 = try buildQuantB_Q8_0(allocator, rnd, k, n);
     defer allocator.free(b_bytes);
 
-    const b_tid: TensorId = try sm.createTensor(b_dtype, &[_]usize{ k, n }, .{});
+    const b_tid: TensorId = try sm.createTensor(.q8_0, &[_]usize{ k, n }, .{});
     try sm.writeFromPackedQuant(b_tid, b_bytes);
 
     var g = graph_mod.Graph.init(allocator);
     defer g.deinit();
 
     const a_in = try g.addInput(.f32, &[_]usize{ m, k });
-    const b_in = try g.addInput(b_dtype, &[_]usize{ k, n });
+    const b_in = try g.addInput(.q8_0, &[_]usize{ k, n });
     try g.bindExternal(a_in, @intCast(a_tid));
     try g.bindExternal(b_in, @intCast(b_tid));
     const out = try g.addMatMul(a_in, b_in, 1.0, 0.0);
@@ -1609,8 +1603,7 @@ fn benchProgramMatmulQuant(allocator: std.mem.Allocator, rnd: std.Random, iters:
         try readF32At(&sm, out_tid, m / 2, n / 2) +
         try readF32At(&sm, out_tid, m - 1, n - 1);
 
-    const name: []const u8 = if (b_dtype == .q8_0) "q8_0" else "q4_0";
-    rep("matmul_{s}", .{name}, iters, ns, 0, @floatFromInt(flops_per), chk);
+    rep("matmul_q8_0", .{}, iters, ns, 0, @floatFromInt(flops_per), chk);
 }
 
 // ---------------------------------------------------------------------------
@@ -1914,39 +1907,6 @@ fn quantizeQ8_0FromF32Block32(vals: *const [32]f32, out: *[Q8_0_BLOCK_BYTES]u8) 
     }
 }
 
-fn quantizeQ4_0FromF32Block32(vals: *const [32]f32, out: *[Q4_0_BLOCK_BYTES]u8) void {
-    var max_abs: f32 = 0.0;
-    for (vals.*) |v| {
-        const a: f32 = @abs(v);
-        if (a > max_abs) max_abs = a;
-    }
-
-    const scale: f32 = if (max_abs == 0.0) 1.0 else (max_abs / 7.0);
-    const scale_f16: f16 = @floatCast(scale);
-
-    const scale_bits: [2]u8 = @bitCast(scale_f16);
-    out[0] = scale_bits[0];
-    out[1] = scale_bits[1];
-
-    // Encode 32 values into 16 bytes of nibbles. Values are in [-8, 7].
-    var bi: usize = 0;
-    while (bi < 16) : (bi += 1) {
-        const lo_i: usize = bi * 2;
-        const hi_i: usize = bi * 2 + 1;
-
-        const lo_q: i32 = @intFromFloat(std.math.round(vals[lo_i] / scale));
-        const hi_q: i32 = @intFromFloat(std.math.round(vals[hi_i] / scale));
-
-        const lo_i8: i8 = @intCast(std.math.clamp(lo_q, -8, 7));
-        const hi_i8: i8 = @intCast(std.math.clamp(hi_q, -8, 7));
-
-        const lo_u: u8 = @intCast(@as(i16, lo_i8) + 8);
-        const hi_u: u8 = @intCast(@as(i16, hi_i8) + 8);
-
-        out[2 + bi] = (lo_u & 0x0F) | ((hi_u & 0x0F) << 4);
-    }
-}
-
 fn buildQuantB_Q8_0(allocator: std.mem.Allocator, rnd: std.Random, k: usize, n: usize) ![]u8 {
     // Storage layout expected by quant matmul:
     // blocks indexed by (kb, j) => offset = (kb*n + j)*block_bytes
@@ -1972,34 +1932,6 @@ fn buildQuantB_Q8_0(allocator: std.mem.Allocator, rnd: std.Random, k: usize, n: 
             const off: usize = (kb * n + j) * Q8_0_BLOCK_BYTES;
             const dst: *[Q8_0_BLOCK_BYTES]u8 = @ptrCast(out[off..][0..Q8_0_BLOCK_BYTES]);
             quantizeQ8_0FromF32Block32(&block_vals, dst);
-        }
-    }
-
-    return out;
-}
-
-fn buildQuantB_Q4_0(allocator: std.mem.Allocator, rnd: std.Random, k: usize, n: usize) ![]u8 {
-    if (k % Q4_0_BLOCK_ELEMS != 0) return error.InvalidArgument;
-    const k_blocks: usize = k / Q4_0_BLOCK_ELEMS;
-
-    const b_f32: []f32 = try allocator.alloc(f32, k * n);
-    defer allocator.free(b_f32);
-    fillRandomF32(rnd, b_f32);
-
-    const total_bytes: usize = k_blocks * n * Q4_0_BLOCK_BYTES;
-    var out: []u8 = try allocator.alloc(u8, total_bytes);
-
-    for (0..k_blocks) |kb| {
-        for (0..n) |j| {
-            var block_vals: [32]f32 = undefined;
-            for (0..32) |t| {
-                const kk: usize = kb * 32 + t;
-                block_vals[t] = b_f32[kk * n + j];
-            }
-
-            const off: usize = (kb * n + j) * Q4_0_BLOCK_BYTES;
-            const dst: *[Q4_0_BLOCK_BYTES]u8 = @ptrCast(out[off..][0..Q4_0_BLOCK_BYTES]);
-            quantizeQ4_0FromF32Block32(&block_vals, dst);
         }
     }
 
@@ -2106,8 +2038,7 @@ fn runF32Benches(allocator: std.mem.Allocator, rnd: std.Random, opts: BenchOptio
             if (opts.k % 32 != 0) {
                 std.debug.print("(skipping quant matmul: k={} not divisible by 32)\n", .{opts.k});
             } else {
-                try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, .q8_0, be);
-                try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, .q4_0, be);
+                try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, be);
             }
         }
         return;
@@ -2122,8 +2053,7 @@ fn runF32Benches(allocator: std.mem.Allocator, rnd: std.Random, opts: BenchOptio
             std.debug.print("(skipping quant matmul: k={} not divisible by 32)\n", .{opts.k});
             return;
         }
-        try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, .q8_0, be);
-        try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, .q4_0, be);
+        try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, be);
         return;
     }
 
@@ -2201,8 +2131,7 @@ fn runF32Benches(allocator: std.mem.Allocator, rnd: std.Random, opts: BenchOptio
         if (opts.k % 32 != 0) {
             std.debug.print("(skipping quant matmul: k={} not divisible by 32)\n", .{opts.k});
         } else {
-            try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, .q8_0, be);
-            try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, .q4_0, be);
+            try benchProgramMatmulQuant(allocator, rnd, opts.iters, opts.m, opts.n, opts.k, be);
         }
     }
 }

@@ -2050,7 +2050,7 @@ test "api: weight-swap writes through a re-laid projection (in-place handle refu
 
     var load_ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
     defer load_ctx.deinit();
-    var model = try load_ctx.loadModel(file, .{ .passes = .initOne(.weight_layout) });
+    var model = try load_ctx.loadModel(file, .{});
     defer model.deinit();
     var session = try model.createSession();
     defer session.deinit();
@@ -4331,78 +4331,74 @@ const SharedProj = struct {
         self.ctx.deinit();
         allocator.destroy(self);
     }
-
-    /// Compile with an explicit pass set, run once, and return the summed output.
-    fn runWith(self: *SharedProj, passes: api.OptPolicy, out: *[M * N]f32) !void {
-        var model = try self.ctx.compile(&self.bld, &[_]api.TensorRef{self.out}, .{ .passes = passes });
-        defer model.deinit();
-        var session = try model.createSession();
-        defer session.deinit();
-        try session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
-        const t = try session.outputTensorAt(0);
-        try t.read(out);
-    }
 };
 
-// Re-laying makes the derived weight the canonical store and frees the sources, which is
+// Re-laying makes the derived weight the canonical store and frees the source, which is
 // only sound while every program reads the derived weight. A model on the same store that
-// did NOT re-lay names the sources directly, so their bytes are materialized back out — the
-// alternative is a program reading released memory.
-test "api: a weight one model re-laid away is still readable by a model that did not" {
+// only looks the table up names the source directly: it must keep the bytes while it is
+// alive, and one compiled after they were freed must get them back out.
+test "api: a table one model re-laid away is still readable by a model that only looks it up" {
     const allocator: std.mem.Allocator = std.testing.allocator;
-    const P = SharedProj;
-    const self = try P.init(allocator);
-    defer self.deinit(allocator);
+    const V: usize = 32;
+    const K: usize = 64;
+    var ctx = try api.Context.initCpu(allocator, .{ .thread_count = 1 });
+    defer ctx.deinit();
+    const ids = try ctx.fromArray([1][3]i32{.{ 5, 0, 31 }});
+    const x = try ctx.fromF32(&[_]usize{ 1, K }, &@as([K]f32, @splat(0.5)));
 
-    var reference: [P.M * P.N]f32 = undefined;
-    try self.runWith(.empty, &reference);
+    const Lookup = struct {
+        fn run(session: *api.Session) ![3 * K]f32 {
+            try session.run(&.{});
+            var out: [3 * K]f32 = undefined;
+            try (try session.outputTensorAt(0)).read(&out);
+            return out;
+        }
+    };
 
-    var relaid: [P.M * P.N]f32 = undefined;
-    try self.runWith(.initOne(.weight_layout), &relaid);
-    // A different kernel contracts the re-laid weight, so it need not match bit for bit.
-    for (reference, relaid) |r, v| try std.testing.expectApproxEqAbs(r, v, 1e-4);
+    for ([_]bool{ true, false }) |keep_alive| {
+        // Blocked along its rows, `[V, K]`: the `[K, N]` packer's blocks, transposed.
+        var blocks: [V * (K / 32) * 34]u8 = undefined;
+        for (0..V * (K / 32)) |b| {
+            std.mem.writeInt(u16, blocks[b * 34 ..][0..2], @bitCast(@as(f16, 0.01)), .little);
+            for (blocks[b * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @truncate(b *% 29 +% i *% 7);
+        }
+        const table = try ctx.fromPackedQuant(.q8_0, &[_]usize{ V, K }, 1, &blocks);
 
-    // The re-laying model is gone, so nothing reads the derived weight and nothing reads
-    // the sources either — this is exactly when reclaim frees them. A fresh plain compile
-    // has to get them back.
-    var after: [P.M * P.N]f32 = undefined;
-    try self.runWith(.empty, &after);
-    try std.testing.expectEqualSlices(f32, &reference, &after);
-}
+        var lookup = api.Builder.init(&ctx);
+        defer lookup.deinit();
+        const rows = try lookup.gather(try lookup.param(table), try lookup.param(ids), 0, 0);
+        var project = api.Builder.init(&ctx);
+        defer project.deinit();
+        const logits = try project.matmul(try project.param(x), try project.permute(try project.param(table), &.{ 1, 0 }), 1.0);
 
-// The reverse order is the one a per-model scan gets wrong: the plain model is still
-// alive when the re-laying one reclaims, and its program still names the sources.
-test "api: reclaim leaves a weight another live model still reads" {
-    const allocator: std.mem.Allocator = std.testing.allocator;
-    const P = SharedProj;
-    const self = try P.init(allocator);
-    defer self.deinit(allocator);
+        var first = try ctx.compile(&lookup, &[_]api.TensorRef{rows}, .{});
+        var first_live = true;
+        defer if (first_live) first.deinit();
+        var first_session = try first.createSession();
+        defer if (first_live) first_session.deinit();
+        const reference = try Lookup.run(&first_session);
+        if (!keep_alive) {
+            first_session.deinit();
+            first.deinit();
+            first_live = false;
+        }
 
-    var plain = try self.ctx.compile(&self.bld, &[_]api.TensorRef{self.out}, .{ .passes = .empty });
-    defer plain.deinit();
-    var plain_session = try plain.createSession();
-    defer plain_session.deinit();
-    try plain_session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
-    var reference: [P.M * P.N]f32 = undefined;
-    {
-        const t = try plain_session.outputTensorAt(0);
-        try t.read(&reference);
+        // Re-lays the table for its matmul, and lets go of it.
+        {
+            var model = try ctx.compile(&project, &[_]api.TensorRef{logits}, .{});
+            defer model.deinit();
+            var session = try model.createSession();
+            defer session.deinit();
+            try session.run(&.{});
+        }
+
+        if (keep_alive) try std.testing.expectEqualSlices(f32, &reference, &try Lookup.run(&first_session));
+        var second = try ctx.compile(&lookup, &[_]api.TensorRef{rows}, .{});
+        defer second.deinit();
+        var second_session = try second.createSession();
+        defer second_session.deinit();
+        try std.testing.expectEqualSlices(f32, &reference, &try Lookup.run(&second_session));
     }
-
-    // Compiling and running a re-laying model folds the same weights and triggers reclaim.
-    var relaid: [P.M * P.N]f32 = undefined;
-    try self.runWith(.initOne(.weight_layout), &relaid);
-    // A different kernel contracts the re-laid weight, so it need not match bit for bit.
-    for (reference, relaid) |r, v| try std.testing.expectApproxEqAbs(r, v, 1e-4);
-
-    // `plain` never recompiled: it reads the same weights it was compiled against.
-    try plain_session.run(&.{.{ .name = "x", .value = .{ .tensor = self.x } }});
-    var again: [P.M * P.N]f32 = undefined;
-    {
-        const t = try plain_session.outputTensorAt(0);
-        try t.read(&again);
-    }
-    try std.testing.expectEqualSlices(f32, &reference, &again);
 }
 
 // A parameter is addressed by its graph value on both paths now, so the weight-swap API

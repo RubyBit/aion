@@ -10,12 +10,14 @@
 //! (gfx-rs/wgpu#9451): see the note at the top of matmul_q8_mx.wgsl.
 
 const std = @import("std");
+const types = @import("../../types.zig");
 const wgpu = @import("../wgpu.zig");
 const pipelines = @import("../pipelines.zig");
 const context = @import("../context.zig");
 const template = @import("../wgsl_template.zig");
 const autotune = @import("../autotune.zig");
 const backend_mod = @import("../../backend.zig");
+const Params = @import("matmul_nt.zig").Params;
 
 const c = wgpu.c;
 const Ctx = context.Ctx;
@@ -24,6 +26,7 @@ const ExecuteProgramError = backend_mod.ExecuteProgramError;
 
 const TILE: u32 = 8;
 const BK: u32 = 32;
+const block_order: types.QuantBlockOrder = .lanes32x16;
 
 /// One block shape: `bm x bn` of C per workgroup, `sgm x sgn` of it per SIMD group.
 pub const Config = struct {
@@ -37,54 +40,50 @@ pub const Config = struct {
     }
 };
 
-/// Rows of A from which a product takes the full-height block.
-const TALL: u32 = 64;
-
-/// The menu: the 64 x 64 block for products of `TALL` rows or more (a prefill), and
-/// short blocks, timed against each other, for fewer (a streaming chunk, a small
-/// batch), each of which reads every weight once for all its rows.
+/// The menu: the largest block, whose staging serves the most tiles, and short ones that
+/// cut a small product into more workgroups. Measured on an M5 (N 1..4096, M 2..512, K
+/// 1024..4096): 64 x 64 wins from `LARGE_GRID` up, by up to 25%, and below it 16 x 32
+/// nearly always does, in half the time where N or M is a block or two; the other two
+/// take what is left (8 rows of a wide weight; a grid just under `LARGE_GRID`).
 pub const configs = [_]Config{
-    .{ .bm = TALL, .bn = 64, .sgm = 32, .sgn = 32 },
-    .{ .bm = 8, .bn = 64, .sgm = 8, .sgn = 32 },
-    .{ .bm = 16, .bn = 64, .sgm = 16, .sgn = 32 },
-    .{ .bm = 16, .bn = 128, .sgm = 16, .sgn = 32 },
-    .{ .bm = 32, .bn = 64, .sgm = 32, .sgn = 32 },
+    .{ .bm = 64, .bn = 64, .sgm = 32, .sgn = 32 },
+    .{ .bm = 16, .bn = 32, .sgm = 8, .sgn = 32 },
+    .{ .bm = 8, .bn = 32, .sgm = 8, .sgn = 32 },
+    .{ .bm = 32, .bn = 32, .sgm = 16, .sgn = 32 },
 };
 
-/// Field order matches `struct Params` in matmul_q8_mx.wgsl.
-pub const Params = extern struct { m: u32, n: u32, k: u32, c_row: u32, c_off: u32, alpha: f32, beta: f32, _p0: u32 = 0 };
+/// Workgroups of the largest block from which it always wins, so nothing is timed.
+const LARGE_GRID: u32 = 32;
 
-/// Whether `cfg` takes an `m x n` product: B in whole blocks (the last one slides
-/// back), and the full-height block for `TALL` rows or more, a short one below.
-fn configFits(cfg: Config, m: u32, n: u32) bool {
-    return n >= cfg.bn and (m >= TALL) == (cfg.bm == TALL);
+/// Whether `cfg` is worth timing for `batch` products `p`: the largest block where it
+/// fits whole (the last one slides back), a short one unless the largest is sure to win.
+fn eligibleConfig(cfg: Config, p: Params, batch: u32) bool {
+    if (cfg.bn == block_order.groupRows()) {
+        const largest = configs[0];
+        const grid = @as(u64, context.ceilDiv(p.n, largest.bn)) * context.ceilDiv(p.m, largest.bm) * batch;
+        return p.m < largest.bm or grid < LARGE_GRID;
+    }
+    return p.m >= cfg.bm and block_order.wholeGroups(p.n) >= cfg.bn;
 }
 
-/// Whether the kernel takes an `[m, k] @ [n, k]^T` product: B in whole
-/// `lanes32x16` groups and blocks, and K in whole q8 blocks.
-pub fn fits(m: u32, n: u32, k: u32) bool {
-    if (m == 0 or n % 32 != 0 or k % BK != 0) return false;
-    for (configs) |cfg| if (configFits(cfg, m, n)) return true;
-    return false;
-}
-
-/// Record the product on the config fastest for its shape, timed on the device
+/// Record `batch` products on the config fastest for their shape, timed on the device
 /// the first time the shape is seen. `bufs`/`sizes` are A, B, C.
-pub fn record(ctx: Ctx, frame: *Frame, bufs: [3]c.WGPUBuffer, sizes: [3]u64, params: Params) ExecuteProgramError!void {
+pub fn record(ctx: Ctx, frame: *Frame, bufs: [3]c.WGPUBuffer, sizes: [3]u64, params: Params, batch: u32) ExecuteProgramError!void {
     const Cand = struct {
         ctx: Ctx,
         bufs: [3]c.WGPUBuffer,
         sizes: [3]u64,
         params: Params,
+        batch: u32,
 
         pub fn eligible(t: @This(), idx: usize) bool {
-            return configFits(configs[idx], t.params.m, t.params.n);
+            return eligibleConfig(configs[idx], t.params, t.batch);
         }
         pub fn record(t: @This(), idx: usize, f: *Frame) ExecuteProgramError!void {
-            return recordConfig(t.ctx, f, idx, t.bufs, t.sizes, t.params);
+            return recordConfig(t.ctx, f, idx, t.bufs, t.sizes, t.params, t.batch);
         }
     };
-    const cand: Cand = .{ .ctx = ctx, .bufs = bufs, .sizes = sizes, .params = params };
+    const cand: Cand = .{ .ctx = ctx, .bufs = bufs, .sizes = sizes, .params = params, .batch = batch };
     // A trial reruns the product on the real C, which beta != 0 would accumulate
     // into: that takes the first config that fits, untimed.
     const idx = if (params.beta != 0.0)
@@ -92,16 +91,16 @@ pub fn record(ctx: Ctx, frame: *Frame, bufs: [3]c.WGPUBuffer, sizes: [3]u64, par
             if (cand.eligible(i)) break i;
         } else null
     else
-        try ctx.tune.pick(ctx, frame, .of(.gemm_q8_mx, .{ autotune.sizeClass(params.m), params.n, params.k }), configs.len, cand);
-    return recordConfig(ctx, frame, idx orelse return error.Unsupported, bufs, sizes, params);
+        try ctx.tune.pick(ctx, frame, .of(.gemm_q8_mx, .{ autotune.sizeClass(params.m), params.n, params.k, autotune.sizeClass(batch) }), configs.len, cand);
+    return recordConfig(ctx, frame, idx orelse return error.Unsupported, bufs, sizes, params, batch);
 }
 
-fn recordConfig(ctx: Ctx, frame: *Frame, idx: usize, bufs: [3]c.WGPUBuffer, sizes: [3]u64, params: Params) ExecuteProgramError!void {
+fn recordConfig(ctx: Ctx, frame: *Frame, idx: usize, bufs: [3]c.WGPUBuffer, sizes: [3]u64, params: Params, batch: u32) ExecuteProgramError!void {
     const built = try ctx.pipes.get(kernels[idx], "gemm_q8");
     try frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&params), .{
         context.ceilDiv(params.n, configs[idx].bn),
         context.ceilDiv(params.m, configs[idx].bm),
-        1,
+        batch,
     });
 }
 

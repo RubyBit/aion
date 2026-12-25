@@ -54,7 +54,7 @@ pub const Elem = enum {
             .f16 => .f16,
             .i32 => .i32,
             .i8 => .i8,
-            .q4_0, .q8_0 => null,
+            .q8_0 => null,
         };
     }
 

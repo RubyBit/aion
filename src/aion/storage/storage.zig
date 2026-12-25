@@ -406,15 +406,18 @@ pub const Tensor = struct {
 
     /// Bytes of the packed layout (row-major; block space for quant).
     pub fn byteLen(self: *const Self) StorageError!usize {
-        return utils.packedBytes(self.dtype, self.shape, self.quant_axis) catch StorageError.InvalidArgument;
+        return self.rowsByteLen(self.shape[0]);
     }
 
     /// Bytes of the packed layout's first `rows` rows of dim 0. A chunk holds whole
-    /// blocks (checked at init), so this is also where row `rows` starts.
+    /// blocks (checked at init), so this is also where row `rows` starts. A grouped
+    /// order fills up the last group of each matrix.
     fn rowsByteLen(self: *const Self, rows: usize) StorageError!usize {
         var shape: [INLINE_RANK]usize = undefined;
         @memcpy(shape[0..self.shape.len], self.shape);
         shape[0] = rows;
+        const matrix_rows = self.shape.len -| 2;
+        shape[matrix_rows] = self.block_order.wholeGroups(shape[matrix_rows]);
         return utils.packedBytes(self.dtype, shape[0..self.shape.len], self.quant_axis) catch StorageError.InvalidArgument;
     }
 

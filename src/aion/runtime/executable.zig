@@ -236,16 +236,18 @@ pub const StepSequenceAppend = struct {
 /// Matmul with B conceptually transposed: C[m,n] = sum_k A[m,k] * B[n,k].
 ///
 /// Shapes:
-/// - a: f32 with trailing axis `K` (any leading rank; C's leading axes match A's),
-///   filled up to whole blocks when B is quantized.
-/// - b: f32 `[N, K]`, or q8_0 with `quant_axis == 1` (per-row blocks).
-/// - c: f32 `[..., N]`.
+/// - a: f32 `[.., M, K]`, `K` filled up to whole blocks when B is quantized, or read
+///   through strides as `StepMatMul`'s; f16 with an f16 B.
+/// - b: f32 or f16 `[N, K]`, or q8_0 `[.., N, K]` blocked along K. Its batch axes are
+///   right-aligned against C's and broadcast, as `StepMatMul`'s.
+/// - c: `[.., M, N]`, of A's dtype.
 pub const StepMatMulNT = struct {
     c: TensorId,
     a: TensorId,
     b: TensorId,
     alpha: f32,
     beta: f32,
+    a_strides: ?StepMatMul.AStrides = null,
 };
 
 /// Branch control flow over a scalar i32 predicate (`0=false`, non-zero=true`).

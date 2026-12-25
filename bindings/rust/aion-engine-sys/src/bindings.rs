@@ -322,7 +322,6 @@ impl AionDType {
     pub const AION_DTYPE_F32: AionDType = AionDType(0);
     pub const AION_DTYPE_F16: AionDType = AionDType(1);
     pub const AION_DTYPE_I8: AionDType = AionDType(2);
-    pub const AION_DTYPE_Q4_0: AionDType = AionDType(3);
     pub const AION_DTYPE_Q8_0: AionDType = AionDType(4);
     pub const AION_DTYPE_I32: AionDType = AionDType(5);
 }

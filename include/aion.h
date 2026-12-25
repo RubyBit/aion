@@ -89,7 +89,6 @@ typedef enum AionDType {
     AION_DTYPE_F32 = 0,
     AION_DTYPE_F16 = 1,
     AION_DTYPE_I8 = 2,
-    AION_DTYPE_Q4_0 = 3,
     AION_DTYPE_Q8_0 = 4,
   AION_DTYPE_I32 = 5,
 } AionDType;
@@ -587,7 +586,7 @@ AION_API AionStatus aion_builder_name(AionBuilder* b, AionValueId value, const c
 //     deleter runs, once the builder and every model compiled from it are done.
 //   - Unquantized otherwise: converted in one copy; the deleter runs before the
 //     call returns.
-//   - Quantized (q8_0, q4_0; float views only): not read yet. Its blocks run along
+//   - Quantized (q8_0; float views only): not read yet. Its blocks run along
 //     the axis the ops reading it contract over, so it is read -- a chunk at a
 //     time, converted to f32, never whole -- when the first such op is added (or at
 //     compile/export, along the matmul-B axis, if none is), and released right

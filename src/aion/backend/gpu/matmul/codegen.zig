@@ -251,7 +251,7 @@ fn header(w: *Wgsl, cfg: MatmulConfig) void {
         w.lit("@group(0) @binding(3) var<storage, read_write> cmat: array<f32>;");
         w.lit("@group(0) @binding(4) var<uniform> p: Params;");
     } else {
-        w.lit("struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, periods: vec4<u32> };");
+        w.lit("struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, batches: vec4<u32> };");
         w.line("@group(0) @binding(0) var<storage, read> a: {s};", .{ab_ty});
         w.line("@group(0) @binding(1) var<storage, read> b: {s};", .{ab_ty});
         w.line("@group(0) @binding(2) var<storage, read_write> cmat: array<{s}>;", .{storedAs(cfg)});
@@ -261,9 +261,10 @@ fn header(w: *Wgsl, cfg: MatmulConfig) void {
     // writer a separate memory location; vector-component stores can lower to
     // a read/modify/write of the whole vector (notably on Metal).
     // Batch bases (workgroup z): A, B and C of batch `z` start at
-    // `(z % periods.x) * dims.w`, `b_off + (z % periods.y) * strides.w` and
-    // `c_off + z * M * c_row` (`b_off` is `periods.z`, `c_off` rides in `ab.z` as
-    // bits), so an operand with fewer batches than C repeats them.
+    // `(z / a_repeat % a_count) * dims.w`, `b_off + (z / b_repeat % b_count) * strides.w`
+    // and `c_off + z * M * c_row`, so an operand with fewer batches than C repeats them.
+    // `batches` is the two counts, then the two repeats; `c_off` and `b_off` ride in
+    // `ab.zw` as bits.
     w.lit("var<private> a_base: u32; var<private> b_base: u32; var<private> c_base: u32;");
     if (cfg.matrix) {
         w.line("var<workgroup> Cs: array<f32, {d}>;", .{cfg.bm * cfg.bn});
@@ -334,7 +335,7 @@ fn operands(w: *Wgsl, cfg: MatmulConfig) void {
         w.lit("let b_row = p.strides.y;");
     } else {
         w.lit("let a_row = p.strides.x; let b_row = p.strides.y;");
-        w.lit("a_base = (wid.z % p.periods.x) * p.dims.w; b_base = p.periods.z + (wid.z % p.periods.y) * p.strides.w; c_base = bitcast<u32>(p.ab.z) + wid.z * M * p.strides.z;");
+        w.lit("a_base = (wid.z / p.batches.z % p.batches.x) * p.dims.w; b_base = bitcast<u32>(p.ab.w) + (wid.z / p.batches.w % p.batches.y) * p.strides.w; c_base = bitcast<u32>(p.ab.z) + wid.z * M * p.strides.z;");
     }
 }
 

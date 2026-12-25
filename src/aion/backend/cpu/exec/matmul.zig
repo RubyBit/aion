@@ -9,11 +9,8 @@ const tensor_store = @import("../../../runtime/tensor_store.zig");
 
 const simd = @import("../kernels/simd.zig");
 const matmul_registry = @import("../registry/matmul_registry.zig");
-const matmul_q_registry = @import("../registry/matmul_q_registry.zig");
 const matvec_registry = @import("../registry/matvec_registry.zig");
-const matmul_routing = @import("../registry/matmul_routing.zig");
 const exec_utils = @import("utils.zig");
-const backend_utils = @import("../../utils.zig");
 
 const BackendError = types.BackendError;
 const DType = types.DType;
@@ -26,7 +23,6 @@ pub const MatMulExecCtx = struct {
     thread_count: usize,
 
     matmul_f32: matmul_registry.F32Kernels,
-    matmul_q: matmul_q_registry.Choice,
     matvec: matvec_registry.Kernels,
 
     // Per-thread scratch.
@@ -39,7 +35,8 @@ pub const Scale = struct {
     beta: f32 = 0.0,
 };
 
-/// `C = alpha * A @ B + beta * C`. A rank-2 B is one weight shared by every row of
+/// `C = alpha * A @ B + beta * C` over floats (a quantized B is `matmul_nt.zig`'s). A
+/// rank-2 B is one weight shared by every row of
 /// A, so A's and C's leading dims fold into M; a batched B runs one 2D matmul per
 /// batch, its size-1 or missing leading batch dims broadcast.
 ///
@@ -50,7 +47,7 @@ pub fn execMatMul(ctx: *MatMulExecCtx, s: executable.StepMatMul, store: tensor_s
     const a_meta = try store.meta(s.a);
     const b_meta = try store.meta(s.b);
     switch (b_meta.dtype) {
-        .f32, .f16, .q8_0, .q4_0 => {},
+        .f32, .f16 => {},
         else => return BackendError.Unsupported,
     }
     if (a_meta.rank != c_meta.rank or b_meta.rank < 2 or b_meta.rank > c_meta.rank) return BackendError.InvalidArgument;
@@ -128,8 +125,8 @@ fn matmulFlat(ctx: *MatMulExecCtx, scale: Scale, a_strides: ?executable.StepMatM
         return gemm2D(ctx, scale, m, n, k, k, c_bytes, a_bytes, b_bytes, b_meta.dtype, c_meta.dtype);
     }
 
-    const batched: Batched = .init(c_meta, a_meta, b_meta, a_strides, c_bytes, a_bytes, b_bytes);
     const m: usize = c_meta.shape[cr - 2];
+    const batched: Batched = .init(c_meta, a_meta, b_meta, k * n * b_meta.dtype.info().block_bytes, a_strides, c_bytes, a_bytes, b_bytes);
     const batches = batched.count();
 
     // A GEMM per batch: one grid over every batch's tasks, sized so the whole of it
@@ -185,7 +182,7 @@ fn matmulFlat(ctx: *MatMulExecCtx, scale: Scale, a_strides: ?executable.StepMatM
 }
 
 /// The batch coordinates of a batched matmul, as byte offsets into A, B and C.
-const Batched = struct {
+pub const Batched = struct {
     rank: usize,
     shape: [MAX_RANK]usize,
     /// Per batch axis: bytes between consecutive coordinates, 0 where the operand
@@ -204,8 +201,8 @@ const Batched = struct {
     const MAX_RANK: usize = 8;
 
     /// `a_strides`, when lowering folded a permute into A: its rows `row` apart and
-    /// its batches, flattened over C's, `batch` apart.
-    fn init(c_meta: tensor_store.TensorMeta, a_meta: tensor_store.TensorMeta, b_meta: tensor_store.TensorMeta, a_strides: ?executable.StepMatMul.AStrides, c: []u8, a: []const u8, b: []const u8) Batched {
+    /// its batches, flattened over C's, `batch` apart. `b_matrix`: bytes of one matrix of B.
+    pub fn init(c_meta: tensor_store.TensorMeta, a_meta: tensor_store.TensorMeta, b_meta: tensor_store.TensorMeta, b_matrix: usize, a_strides: ?executable.StepMatMul.AStrides, c: []u8, a: []const u8, b: []const u8) Batched {
         const r: usize = c_meta.rank;
         const k: usize = a_meta.shape[r - 1];
         var x: Batched = .{ .rank = r - 2, .shape = undefined, .a_stride = undefined, .b_stride = undefined, .c_stride = undefined, .b_dtype = b_meta.dtype, .c_dtype = c_meta.dtype, .lda = if (a_strides) |st| st.row else k, .a = a, .b = b, .c = c };
@@ -216,9 +213,9 @@ const Batched = struct {
                 return if (axis < off) 1 else meta.shape[axis - off];
             }
         }.of;
-        // One matrix of each (a quantized B is packed blocks).
+        // One matrix of each.
         var a_run: usize = (if (a_strides) |st| st.batch else a_meta.shape[r - 2] * k) * aBytes(b_meta.dtype);
-        var b_run: usize = backend_utils.packedBytes(b_meta.dtype, b_meta.shape[b_meta.rank - 2 ..], 0) catch 0;
+        var b_run: usize = b_matrix;
         var c_run: usize = c_meta.shape[r - 2] * c_meta.shape[r - 1] * c_meta.dtype.info().block_bytes;
         var axis = r - 2;
         while (axis > 0) {
@@ -237,7 +234,7 @@ const Batched = struct {
         return x;
     }
 
-    fn count(x: Batched) usize {
+    pub fn count(x: Batched) usize {
         var n: usize = 1;
         for (x.shape[0..x.rank]) |d| n *= d;
         return n;
@@ -246,7 +243,7 @@ const Batched = struct {
     const Offsets = struct { a: usize = 0, b: usize = 0, c: usize = 0 };
 
     /// Batch `bi` of C, and the batch of A and of B it reads.
-    fn offsets(x: Batched, bi: usize) Offsets {
+    pub fn offsets(x: Batched, bi: usize) Offsets {
         var rem = bi;
         var off: Offsets = .{};
         var axis: usize = x.rank;
@@ -267,14 +264,9 @@ const Batched = struct {
 const MATVEC_COLUMN_GROUP: usize = 16;
 
 /// Whether `m` rows against a B of `b_dtype` go through a matvec kernel rather than
-/// a packed GEMM: one row of floats, all of one type, or up to `Q8_DIRECT_MAX_M` rows
-/// of q8.
+/// a packed GEMM: one row, with every operand of one type.
 fn matvecRoute(m: usize, b_dtype: DType, c_dtype: DType) bool {
-    return switch (b_dtype) {
-        .f32, .f16 => m == 1 and c_dtype == b_dtype,
-        .q8_0 => matmul_routing.shouldUseQ8DirectMatvec(.{ .m = m, .n = 1, .k = 1 }),
-        else => false,
-    };
+    return m == 1 and c_dtype == b_dtype;
 }
 
 /// `C[m, n] = alpha * A[m, k] @ B[k, n] + beta * C` on row-major operands, A's rows
@@ -282,10 +274,9 @@ fn matvecRoute(m: usize, b_dtype: DType, c_dtype: DType) bool {
 /// `matvecRoute` holds. Threaded across the pool.
 pub fn gemm2D(ctx: *MatMulExecCtx, scale: Scale, m: usize, n: usize, k: usize, lda: usize, c: []u8, a: []const u8, b: []const u8, b_dtype: DType, c_dtype: DType) ExecuteProgramError!void {
     if (m == 0 or n == 0) return;
-    const groups = std.math.divCeil(usize, n, MATVEC_COLUMN_GROUP) catch unreachable;
-
-    if (matvecRoute(m, b_dtype, c_dtype) and b_dtype != .q8_0) {
-        // One row against a float B: the matvec kernels read column ranges of B in place.
+    if (matvecRoute(m, b_dtype, c_dtype)) {
+        // The matvec kernels read column ranges of B in place.
+        const groups = std.math.divCeil(usize, n, MATVEC_COLUMN_GROUP) catch unreachable;
         const Ctx = struct {
             mv: matvec_registry.Kernels,
             params: MatMulParams,
@@ -303,34 +294,6 @@ pub fn gemm2D(ctx: *MatMulExecCtx, scale: Scale, m: usize, n: usize, k: usize, l
         const eb = b_dtype.info().block_bytes;
         const ctx2: Ctx = .{ .mv = ctx.matvec, .params = .{ .m = 1, .n = n, .k = k, .alpha = scale.alpha, .beta = scale.beta }, .f16 = b_dtype == .f16, .c = c, .a = a, .b = b };
         return exec_utils.parallelRange(BackendError, ctx.pool, ctx.thread_count, groups, MATVEC_COLUMN_GROUP * k * eb, ctx2, Ctx.run);
-    }
-
-    if (matvecRoute(m, b_dtype, c_dtype)) {
-        // A few rows against a K-blocked q8 B: read B in place, column ranges per thread.
-        const blk = b_dtype.info();
-        const Ctx = struct {
-            mv: matvec_registry.Kernels,
-            m: usize,
-            n: usize,
-            k: usize,
-            lda: usize,
-            alpha: f32,
-            beta: f32,
-            block_bytes: usize,
-            c: []u8,
-            a: []const u8,
-            b: []const u8,
-
-            fn run(x: @This(), lo: usize, hi: usize, _: usize) BackendError!void {
-                const j0 = lo * MATVEC_COLUMN_GROUP;
-                const cnt = @min(hi * MATVEC_COLUMN_GROUP, x.n) - j0;
-                const params: MatMulParams = .{ .m = x.m, .n = cnt, .k = x.k, .lda = x.lda, .ldb = x.n, .ldc = x.n, .alpha = x.alpha, .beta = x.beta };
-                return x.mv.matvec_q8_0_kmajor(params, x.c[j0 * @sizeOf(f32) ..], x.a, x.b[j0 * x.block_bytes ..]);
-            }
-        };
-        const ctx2: Ctx = .{ .mv = ctx.matvec, .m = m, .n = n, .k = k, .lda = lda, .alpha = scale.alpha, .beta = scale.beta, .block_bytes = blk.block_bytes, .c = c, .a = a, .b = b };
-        const col_bytes = (k / blk.block_elems) * blk.block_bytes;
-        return exec_utils.parallelRange(BackendError, ctx.pool, ctx.thread_count, groups, MATVEC_COLUMN_GROUP * col_bytes, ctx2, Ctx.run);
     }
 
     var plan = planGemm(ctx, scale, m, n, k, b_dtype, ctx.thread_count);
@@ -406,7 +369,6 @@ fn runGemm(ctx: *MatMulExecCtx, plan: GemmPlan, c: []u8, a: []const u8, b: []con
 const GemmPlan = struct {
     scale: Scale,
     mk: matmul_registry.F32Kernels,
-    qk: matmul_q_registry.QuantKernels,
     b_dtype: DType,
     m: usize,
     n: usize,
@@ -423,20 +385,12 @@ const GemmPlan = struct {
 };
 
 /// Lay out `threads` tasks over C. B is packed once per row group and A once per
-/// column block, so the grid balances the two: `col_blocks ~ sqrt(threads * n * cost / m)`,
-/// with `cost` what packing a B element costs next to copying an A element (a q4
-/// block is unpacked, a q8 one reordered, floats only copied).
+/// column block, so the grid balances the two: `col_blocks ~ sqrt(threads * n / m)`.
 fn planGemm(ctx: *MatMulExecCtx, scale: Scale, m: usize, n: usize, k: usize, b_dtype: DType, threads_in: usize) GemmPlan {
-    const quant = b_dtype.info().is_quantized;
-    const kc: usize = if (quant) ctx.matmul_q.default.tuning.kc else ctx.matmul_f32.tuning.kc;
-    const nc_max: usize = if (quant) ctx.matmul_q.default.tuning.nc else ctx.matmul_f32.tuning.nc;
+    const kc: usize = ctx.matmul_f32.tuning.kc;
+    const nc_max: usize = ctx.matmul_f32.tuning.nc;
     const threads = @max(threads_in, 1);
-    const cost: f64 = switch (b_dtype) {
-        .q4_0 => 3.0,
-        .q8_0 => 1.5,
-        else => 1.0,
-    };
-    const ideal = @sqrt(@as(f64, @floatFromInt(threads)) * @as(f64, @floatFromInt(n)) * cost / @as(f64, @floatFromInt(m)));
+    const ideal = @sqrt(@as(f64, @floatFromInt(threads)) * @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(m)));
     const max_blocks = std.math.divCeil(usize, n, MATVEC_COLUMN_GROUP) catch unreachable;
     const want_blocks = std.math.clamp(@as(usize, @intFromFloat(@round(ideal))), 1, max_blocks);
     const nc: usize = std.math.clamp(std.mem.alignForward(usize, std.math.divCeil(usize, n, want_blocks) catch unreachable, MATVEC_COLUMN_GROUP), MATVEC_COLUMN_GROUP, nc_max);
@@ -453,7 +407,6 @@ fn planGemm(ctx: *MatMulExecCtx, scale: Scale, m: usize, n: usize, k: usize, b_d
     return .{
         .scale = scale,
         .mk = ctx.matmul_f32,
-        .qk = ctx.matmul_q.default,
         .b_dtype = b_dtype,
         .m = m,
         .n = n,
@@ -482,33 +435,21 @@ fn gemmTask(p: GemmPlan, task: usize, scratch: []align(32) u8, c: []u8, a: []con
         const kw = @min(p.kc, p.k - pc);
         const params: MatMulParams = .{ .m = rw, .n = nw, .k = kw, .lda = p.lda, .ldc = p.n, .alpha = p.scale.alpha, .beta = if (pc == 0) p.scale.beta else 1.0 };
         const a_blk = a[(r0 * p.lda + pc) * aBytes(p.b_dtype) ..];
-        switch (p.b_dtype) {
-            .q8_0, .q4_0 => {
-                // K-blocked B: block row `pc / block_elems`, N blocks apart.
-                const b_blk = b[((pc / info.block_elems) * p.n + j0) * info.block_bytes ..];
-                if (p.b_dtype == .q8_0) try p.qk.pack_b_tile_q8_0(scratch, kw, nw, p.n, b_blk) else try p.qk.pack_b_tile_q4_0(scratch, kw, nw, p.n, b_blk);
-                const view: matmul_q_registry.PackedBView = @alignCast(scratch[0..p.qk.packed_b_bytes]);
-                try p.qk.matmul_packed_b(scratch, view, params, c_blk, a_blk);
-            },
-            .f32, .f16 => {
-                const pb_bytes = p.mk.tuning.kc * p.mk.tuning.nc * @sizeOf(f32);
-                if (p.b_rows) {
-                    const pack = if (p.b_dtype == .f32) p.mk.pack_b_tile_rows else p.mk.pack_b_tile_rows_f16;
-                    try pack(scratch, kw, nw, p.k, b[(j0 * p.k + pc) * info.block_bytes ..]);
-                } else {
-                    const b_blk = b[(pc * p.n + j0) * info.block_bytes ..];
-                    if (p.b_dtype == .f32) {
-                        try p.mk.pack_b_tile(scratch, kw, nw, p.n, b_blk);
-                    } else {
-                        const pb: []align(32) f32 = @alignCast(std.mem.bytesAsSlice(f32, scratch[0..pb_bytes]));
-                        try p.mk.pack_b_tile_f16_to_packed_f32(pb, kw, nw, p.n, b_blk);
-                    }
-                }
-                const view: []align(32) const f32 = @alignCast(std.mem.bytesAsSlice(f32, scratch[0..pb_bytes]));
-                const matmul = if (p.b_dtype == .f32) p.mk.matmul_packed_b else p.mk.matmul_packed_b_f16;
-                try matmul(scratch, view, params, c_blk, a_blk);
-            },
-            else => return BackendError.Unsupported,
+        const pb_bytes = p.mk.tuning.kc * p.mk.tuning.nc * @sizeOf(f32);
+        if (p.b_rows) {
+            const pack = if (p.b_dtype == .f32) p.mk.pack_b_tile_rows else p.mk.pack_b_tile_rows_f16;
+            try pack(scratch, kw, nw, p.k, b[(j0 * p.k + pc) * info.block_bytes ..]);
+        } else {
+            const b_blk = b[(pc * p.n + j0) * info.block_bytes ..];
+            if (p.b_dtype == .f32) {
+                try p.mk.pack_b_tile(scratch, kw, nw, p.n, b_blk);
+            } else {
+                const pb: []align(32) f32 = @alignCast(std.mem.bytesAsSlice(f32, scratch[0..pb_bytes]));
+                try p.mk.pack_b_tile_f16_to_packed_f32(pb, kw, nw, p.n, b_blk);
+            }
         }
+        const view: []align(32) const f32 = @alignCast(std.mem.bytesAsSlice(f32, scratch[0..pb_bytes]));
+        const matmul = if (p.b_dtype == .f32) p.mk.matmul_packed_b else p.mk.matmul_packed_b_f16;
+        try matmul(scratch, view, params, c_blk, a_blk);
     }
 }

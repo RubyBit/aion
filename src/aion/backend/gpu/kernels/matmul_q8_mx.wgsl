@@ -2,7 +2,7 @@
 //
 // q8_0 GEMM on 8x8 f32 matrix tiles, dequantizing as it goes:
 //   C[m, c_off + n] = alpha * sum_k A[m, k] * B[n, k]  +  beta * C[m, c_off + n]
-// A f32 [M, K]; B q8_0 [N, K] in `lanes32x16` order (types.QuantBlockOrder): per
+// for each batch (workgroup z). A f32 [M, K]; B q8_0 [N, K] in `lanes32x16` order (types.QuantBlockOrder): per
 // group of 32 rows and per block of 32 along K, a 68-vec4 segment holding the 32
 // rows' f16 scales (4 vec4), then their quants as two 16-byte chunks per row (row
 // r's first chunk at vec4 4 + r, its second at 4 + 32 + r).
@@ -19,8 +19,8 @@
 //
 // Lines `// #name` are filled in by exec/matmul_q8_mx.zig (the shader compiler
 // does not unroll loops, and tiles cannot be indexed). The last block each way
-// slides back to stay whole (the host guarantees N >= BN), and writes only the
-// elements no earlier block owns. With M < BM the block's spare rows repeat A's
+// slides back to stay whole (the host guarantees BN rows of B, counting the zero ones
+// that fill up its last group), and writes only the elements no earlier block owns. With M < BM the block's spare rows repeat A's
 // last row and are not written.
 //
 // TILE LAYOUT DEPENDS ON THE WGPU VERSION. This kernel relies on naga 29's Metal
@@ -39,8 +39,12 @@ enable wgpu_cooperative_matrix;
 @group(0) @binding(2) var<storage, read_write> c: array<f32>;
 @group(0) @binding(3) var<uniform>             p: Params;
 
-// Field order matches `Params` in exec/matmul_q8_mx.zig.
-struct Params { m: u32, n: u32, k: u32, c_row: u32, c_off: u32, alpha: f32, beta: f32, _p0: u32 };
+// Field order matches `Params` in exec/matmul_nt.zig, which says what each is.
+struct Params {
+    m: u32, n: u32, k: u32, c_row: u32, c_off: u32, alpha: f32, beta: f32,
+    a_row: u32, a_batch: u32, a_count: u32, a_repeat: u32, b_batch: u32, b_count: u32, b_repeat: u32,
+    _p0: u32, _p1: u32,
+};
 
 // BM, BN: rows of A and of B per block (BN whole `lanes32x16` groups). SGM, SGN:
 // one SIMD group's share. THREADS: (BM / SGM) * (BN / SGN) SIMD groups of 32.
@@ -63,8 +67,12 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     let own_n = wid.x * BN;
     // With M < BM the one block's own_m is 0, whatever `p.m - BM` wraps to.
     let m0 = min(own_m, p.m - BM);
-    let n0 = min(own_n, p.n - BN);
+    let n0 = min(own_n, (p.n + 31u) / 32u * 32u - BN);
     let blocks = p.k / BK;
+    // Where this batch of each operand starts.
+    let a_at = wid.z / p.a_repeat % p.a_count * p.a_batch;
+    let b_at = wid.z / p.b_repeat % p.b_count * p.b_batch;
+    let c_at = wid.z * p.m * p.c_row + p.c_off;
     // This SIMD group's SGM x SGN share of the block.
     let sg = t / 32u;
     let sm = (sg % (BM / SGM)) * SGM;
@@ -77,7 +85,7 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         for (var e = t; e < BM * BK / 4u; e += THREADS) {
             let row = e / (BK / 4u);
             let k4 = (e % (BK / 4u)) * 4u;
-            let x = a[(min(m0 + row, p.m - 1u) * p.k + kb * BK + k4) / 4u];
+            let x = a[(a_at + min(m0 + row, p.m - 1u) * p.a_row + kb * BK + k4) / 4u];
             let at = row * BK + k4;
             sh[at] = x.x;
             sh[at + 1u] = x.y;
@@ -89,7 +97,7 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
             let bg = e / 64u; // which group of 32 rows
             let br = (e % 64u) / 2u; // row in the group
             let bh = e % 2u; // which half of the row's block
-            let seg = ((n0 / 32u + bg) * blocks + kb) * 68u;
+            let seg = b_at + ((n0 / 32u + bg) * blocks + kb) * 68u;
             let scales = unpack2x16float(b[seg + br / 8u][(br / 2u) % 4u]);
             let d = select(scales.x, scales.y, (br & 1u) == 1u);
             let q = b[seg + 4u + bh * 32u + br];
@@ -112,8 +120,8 @@ fn gemm_q8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     for (var e = t; e < BM * BN; e += THREADS) {
         let mm = m0 + e / BN;
         let nn = n0 + e % BN;
-        if (mm >= own_m && mm < p.m && nn >= own_n) {
-            let i = mm * p.c_row + p.c_off + nn;
+        if (mm >= own_m && mm < p.m && nn >= own_n && nn < p.n) {
+            let i = mm * p.c_row + c_at + nn;
             let v = p.alpha * sh[e];
             if (p.beta == 0.0) {
                 c[i] = v;

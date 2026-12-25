@@ -10,27 +10,27 @@ const builtin = @import("builtin");
 const types = @import("../../types.zig");
 const simd = @import("simd.zig");
 const matmul_nt = @import("matmul_nt.zig");
-const matmul_q_i8 = @import("matmul_q_i8.zig");
+const q8_dot = @import("q8_dot.zig");
 
 const BackendError = types.BackendError;
 const MatMulParams = types.MatMulParams;
-const Q8_0_BLOCK_ELEMS: usize = matmul_q_i8.Q8_0_BLOCK_ELEMS;
-const Q8_0_BLOCK_BYTES: usize = matmul_q_i8.Q8_0_BLOCK_BYTES;
-/// One prepared A block is `matmul_q_i8`'s slot: 32 int8s, their f32 scale, and the
+const Q8_0_BLOCK_ELEMS: usize = q8_dot.Q8_0_BLOCK_ELEMS;
+const Q8_0_BLOCK_BYTES: usize = q8_dot.Q8_0_BLOCK_BYTES;
+/// One prepared A block is `q8_dot`'s slot: 32 int8s, their f32 scale, and the
 /// stored `128 * sum` an unsigned x signed dot gives back, so a grouped sweep takes
 /// that sum back with one load per block instead of summing the block again for
 /// every group of B's rows.
-const PREP_BLOCK_BYTES: usize = matmul_q_i8.PREP_BLOCK_BYTES;
-const slotScale = matmul_q_i8.slotScale;
-const slotCorrection = matmul_q_i8.slotCorrection;
+const PREP_BLOCK_BYTES: usize = q8_dot.PREP_BLOCK_BYTES;
+const slotScale = q8_dot.slotScale;
+const slotCorrection = q8_dot.slotCorrection;
 
-/// A folded block dot is four lanes wide (see `matmul_q_i8.dotI8Narrow`), and the
+/// A folded block dot is four lanes wide (see `q8_dot.dotI8Narrow`), and the
 /// sums that consume it follow.
 const VF = @Vector(4, f32);
 const VI = @Vector(4, i32);
 const VQ = @Vector(32, i8);
 
-const DotEnc = matmul_q_i8.DotEnc;
+const DotEnc = q8_dot.DotEnc;
 
 /// One block of one prepared A row: its int8s, their scale, and the bias the dot's
 /// encoding needs removed.
@@ -40,7 +40,7 @@ inline fn loadA(comptime enc: DotEnc, p: [*]const u8) ABlock {
     return .{
         .q = simd.load(VQ, p),
         .scale = slotScale(p),
-        .correction = matmul_q_i8.slotCorrectionNarrow(enc, p),
+        .correction = q8_dot.slotCorrectionNarrow(enc, p),
     };
 }
 
@@ -49,7 +49,7 @@ inline fn blockDot(comptime enc: DotEnc, a: ABlock, bp: [*]const u8) VF {
     const bits: u16 = @as(*align(1) const u16, @ptrCast(bp)).*;
     const b_scale: f32 = @as(f16, @bitCast(bits));
     const bq: VQ = simd.load(VQ, bp + 2);
-    const dots = matmul_q_i8.dotI8Narrow(enc, @as(VI, @splat(0)), bq, a.q) - a.correction;
+    const dots = q8_dot.dotI8Narrow(enc, @as(VI, @splat(0)), bq, a.q) - a.correction;
     return @as(VF, @floatFromInt(dots)) * @as(VF, @splat(a.scale * b_scale));
 }
 
@@ -69,8 +69,8 @@ const NR: usize = 2;
 /// One `[rows, cols]` block of C from a row-major B, swept over the whole of K.
 ///
 /// B's rows are the output columns here, so each of `cols` walks an unbroken run
-/// of `blocks` q8 blocks and the sums never leave registers — the two things the
-/// block-major q8 matvec in `matvec_q.zig` has to choose between.
+/// of `blocks` q8 blocks and the sums never leave registers — the two things a
+/// matvec over a `[k, n]` B has to choose between.
 inline fn sweepBlock(
     comptime enc: DotEnc,
     comptime rows: usize,
@@ -127,7 +127,7 @@ fn chainsFor(comptime rows: usize) usize {
 /// against one 4-byte chunk of the activation. For the unsigned-by-signed x86
 /// dot the result carries `128 * sum(b)` per lane, which `laneBias` removes.
 inline fn laneDot(
-    comptime enc: matmul_q_i8.DotEnc,
+    comptime enc: q8_dot.DotEnc,
     comptime W: usize,
     acc: @Vector(W, i32),
     b: @Vector(4 * W, i8),
@@ -150,7 +150,7 @@ inline fn laneDot(
         const as: [4 * W]i8 = spread;
         inline for (0..W / 8) |h| {
             const part: @Vector(8, i32) = out[h * 8 ..][0..8].*;
-            out[h * 8 ..][0..8].* = matmul_q_i8.dotI8(enc, part, as[h * 32 ..][0..32].*, bs[h * 32 ..][0..32].*);
+            out[h * 8 ..][0..8].* = q8_dot.dotI8(enc, part, as[h * 32 ..][0..32].*, bs[h * 32 ..][0..32].*);
         }
         return out;
     }
@@ -162,8 +162,8 @@ inline fn laneDot(
 }
 
 /// What `laneDot` adds on top of the signed dot for `b`: zero for signed dots.
-inline fn laneBias(comptime enc: matmul_q_i8.DotEnc, comptime W: usize, b: @Vector(4 * W, i8)) @Vector(W, i32) {
-    if (comptime !matmul_q_i8.encNeedsBias(enc)) return @splat(0);
+inline fn laneBias(comptime enc: q8_dot.DotEnc, comptime W: usize, b: @Vector(4 * W, i8)) @Vector(W, i32) {
+    if (comptime !q8_dot.encNeedsBias(enc)) return @splat(0);
     return laneDot(enc, W, @splat(0), b, @splat(0), 0);
 }
 
@@ -321,7 +321,7 @@ inline fn sweepLanesX86(
                 const slot = slots + r * a_stride;
                 var sum: V8I = sums[r][0][h];
                 inline for (1..CH) |c| sum += sums[r][c][h];
-                if (comptime matmul_q_i8.encNeedsBias(enc)) sum -= @as(V8I, @splat(slotCorrection(slot)));
+                if (comptime q8_dot.encNeedsBias(enc)) sum -= @as(V8I, @splat(slotCorrection(slot)));
                 acc[r][h] += @as(V8F, @floatFromInt(sum)) * (b_scale * @as(V8F, @splat(slotScale(slot))));
             }
         }
@@ -347,6 +347,7 @@ inline fn reduced(comptime rows: usize, comptime cols: usize, acc: [rows][cols]V
 inline fn storeLanes(
     comptime W: usize,
     comptime rows: usize,
+    cols: usize,
     c: []align(1) f32,
     params: MatMulParams,
     ldc: usize,
@@ -356,9 +357,9 @@ inline fn storeLanes(
 ) void {
     inline for (0..rows) |r| {
         const lanes: [W]f32 = vals[r];
-        inline for (0..W) |l| {
+        for (lanes[0..cols], 0..) |lane, l| {
             const idx = (row0 + r) * ldc + col0 + l;
-            c[idx] = if (params.beta == 0.0) params.alpha * lanes[l] else params.alpha * lanes[l] + params.beta * c[idx];
+            c[idx] = if (params.beta == 0.0) params.alpha * lane else params.alpha * lane + params.beta * c[idx];
         }
     }
 }
@@ -416,18 +417,20 @@ inline fn sweepRows(
             const R = comptime groupTileRows(enc, W);
             const group_bytes: usize = blocks * W * types.QuantBlockOrder.BLOCK_BYTES;
             var g: usize = 0;
-            while (g < params.n / W) : (g += 1) {
+            while (g * W < params.n) : (g += 1) {
                 const group = b + g * group_bytes;
+                // The last group may be filled up with zero rows, which C has no column for.
+                const cols = @min(W, params.n - g * W);
                 var i: usize = 0;
                 while (i < rows) {
                     const left = rows - i;
                     if (left >= R) {
-                        storeLanes(W, R, c, params, ldc, i, g * W, sweepLanes(enc, W, R, a_rows + i * a_stride, a_stride, group, blocks));
+                        storeLanes(W, R, cols, c, params, ldc, i, g * W, sweepLanes(enc, W, R, a_rows + i * a_stride, a_stride, group, blocks));
                         i += R;
                         continue;
                     }
                     inline for (1..R) |tail| {
-                        if (left == tail) storeLanes(W, tail, c, params, ldc, i, g * W, sweepLanes(enc, W, tail, a_rows + i * a_stride, a_stride, group, blocks));
+                        if (left == tail) storeLanes(W, tail, cols, c, params, ldc, i, g * W, sweepLanes(enc, W, tail, a_rows + i * a_stride, a_stride, group, blocks));
                     }
                     break;
                 }
@@ -521,9 +524,8 @@ const Geometry = struct {
         const a_stride = blocks * PREP_BLOCK_BYTES;
         const c: []align(1) f32 = simd.bytesAsSliceMutUnaligned(f32, c_bytes);
         if (a_bytes.len < m * a_stride) return BackendError.InvalidArgument;
-        if (b_bytes.len < n * blocks * Q8_0_BLOCK_BYTES) return BackendError.InvalidArgument;
+        if (b_bytes.len < order.wholeGroups(n) * blocks * Q8_0_BLOCK_BYTES) return BackendError.InvalidArgument;
         if (c.len < (m - 1) * ldc + n) return BackendError.InvalidArgument;
-        if ((n % order.groupRows()) != 0) return BackendError.InvalidArgument;
         return .{ .blocks = blocks, .a_stride = a_stride, .ldc = ldc, .c = c };
     }
 };
@@ -539,7 +541,7 @@ pub fn prepareActivation(out: []u8, a_bytes: []const u8, m: usize, k: usize) Bac
     const blocks: usize = k / Q8_0_BLOCK_ELEMS;
     const a: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, a_bytes);
     if (a.len < m * k or out.len < preparedBytes(m, k)) return BackendError.InvalidArgument;
-    for (0..m) |r| matmul_q_i8.prepareARow(out[r * blocks * PREP_BLOCK_BYTES ..].ptr, a.ptr + r * k, blocks);
+    for (0..m) |r| q8_dot.prepareARow(out[r * blocks * PREP_BLOCK_BYTES ..].ptr, a.ptr + r * k, blocks);
 }
 
 /// The block order a tier's kernel reads fastest, which is the order weights are
@@ -578,7 +580,6 @@ pub fn Kernel(comptime t: matmul_nt.Tuning) type {
     };
 }
 
-
 // Every block order (row-major and each grouping) against a reference, through the unrolled sweep and the
 // gathering fallback, at row counts below, at and past the
 // kernel's row tile, with every byte dot this machine runs. The portable dot runs
@@ -589,11 +590,12 @@ test "matmul_nt_q: grouped kernels match the reference at every width" {
     const k: usize = 96;
     const blocks = k / Q8_0_BLOCK_ELEMS;
 
-    inline for (matmul_q_i8.runnable_encs) |enc| inline for ([_]types.QuantBlockOrder{ .row_major, .lanes4, .lanes8, .lanes16, .lanes32 }) |order| {
+    inline for (q8_dot.runnable_encs) |enc| inline for ([_]types.QuantBlockOrder{ .row_major, .lanes4, .lanes8, .lanes16, .lanes32 }) |order| {
         const W = comptime order.groupRows();
-        const n = 2 * W;
+        // The last group one row short of full (row-major groups have no such thing).
+        const n = 2 * W - @intFromBool(W > 1);
         var b_rows: [n * blocks * Q8_0_BLOCK_BYTES]u8 = undefined;
-        var tile: [n * blocks * Q8_0_BLOCK_BYTES]u8 = undefined;
+        var tile: [order.wholeGroups(n) * blocks * Q8_0_BLOCK_BYTES]u8 = @splat(0);
         for (0..n * blocks) |bi| {
             std.mem.writeInt(u16, b_rows[bi * 34 ..][0..2], @bitCast(@as(f16, @floatFromInt(1 + bi % 3)) * 0.01), .little);
             for (b_rows[bi * 34 + 2 ..][0..32], 0..) |*q, t| q.* = @truncate(bi *% 29 +% t *% 7);
@@ -623,7 +625,7 @@ test "matmul_nt_q: grouped kernels match the reference at every width" {
                         const blk = b_rows[(col * blocks + kb) * 34 ..];
                         const b_scale: f64 = @as(f16, @bitCast(std.mem.readInt(u16, blk[0..2], .little)));
                         var aq: [32]i8 = undefined;
-                        const a_scale = matmul_q_i8.quantizeABlock(a[r * k + kb * 32 ..].ptr, &aq);
+                        const a_scale = q8_dot.quantizeABlock(a[r * k + kb * 32 ..].ptr, &aq);
                         for (0..32) |t| {
                             const x: f64 = @as(f64, a_scale) * @as(f64, @floatFromInt(aq[t]));
                             want += x * b_scale * @as(f64, @floatFromInt(@as(i8, @bitCast(blk[2 + t]))));

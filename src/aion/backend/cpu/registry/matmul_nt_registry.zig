@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const types = @import("../../types.zig");
 const matmul_nt = @import("../kernels/matmul_nt.zig");
 const matmul_nt_q = @import("../kernels/matmul_nt_q.zig");
-const matmul_q_i8 = @import("../kernels/matmul_q_i8.zig");
+const q8_dot = @import("../kernels/q8_dot.zig");
 const cpuid = @import("../tuning/cpuid.zig");
 const cpu_target = @import("cpu_target.zig");
 
@@ -68,7 +68,7 @@ fn q8Kernels(comptime Q8_0: type) std.EnumArray(types.QuantBlockOrder, MatMulNtQ
     return out;
 }
 
-fn candidateFor(comptime id: VariantId, comptime dot_enc: matmul_q_i8.DotEnc) Candidate {
+fn candidateFor(comptime id: VariantId, comptime dot_enc: q8_dot.DotEnc) Candidate {
     const lanes = id.f32Lanes();
     return .{ .id = id, .kernels = kernelsFor(.{ .lanes = lanes, .nr = 2 * lanes, .dot_enc = dot_enc }) };
 }

@@ -20,7 +20,6 @@
 const matmul_registry = @import("../registry/matmul_registry.zig");
 const std = @import("std");
 const types = @import("../../types.zig");
-const matmul_q_registry = @import("../registry/matmul_q_registry.zig");
 const matmul_nt_registry = @import("../registry/matmul_nt_registry.zig");
 const matvec_registry = @import("../registry/matvec_registry.zig");
 const attention_registry = @import("../registry/attention_registry.zig");
@@ -29,7 +28,7 @@ const fft_registry = @import("../registry/fft_registry.zig");
 const cpu_target = @import("../registry/cpu_target.zig");
 
 /// Bumped whenever the `DispatchTable` layout or any kernel-struct ABI changes.
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 /// Ordering of the tiled (packed-GEMM) kernel arrays below.
 pub const TILE_SMALL = 0;
@@ -39,14 +38,13 @@ pub const TILE_LARGE = 2;
 /// The full set of CPU kernels for a single ISA tier.
 ///
 /// Reuses the existing per-family registry kernel structs verbatim — no separate
-/// C ABI is introduced. The packed-GEMM families (`matmul`, `matmul_q`) keep
+/// C ABI is introduced. The packed GEMM (`matmul`) keeps
 /// all three cache-blocking variants so the main module can still pick a tile by
 /// runtime L2 size; every other family selects purely on lane width, so one entry
 /// per tier suffices.
 /// The kernels that read a quantized weight. A backend takes all of them together,
 /// so no family multiplies differently.
 pub const Quantized = struct {
-    gemm: matmul_q_registry.Set,
     matvec: matvec_registry.Kernels,
     nt: matmul_nt_registry.Kernels,
 };
@@ -55,7 +53,6 @@ pub const Quantized = struct {
 /// take theirs from here, so they select alike.
 pub fn quantizedFor(comptime t: cpu_target.Target) Quantized {
     return .{
-        .gemm = if (t.int8_mm) matmul_q_registry.mmSet(.smmla) else matmul_q_registry.setForTarget(t),
         .matvec = matvec_registry.selectForTarget(t).kernels,
         .nt = matmul_nt_registry.selectForTarget(t).kernels,
     };

@@ -92,42 +92,27 @@ fn i8x4f(w: u32) -> vec4<f32> {
     );
 }
 
-// Device-side gather from a q8_0 single-buffer table:
-//   o[r, :] = dequant(table[idx[r], :]).
-// Same dequant math and 17-word block-pair layout as dequant.wgsl
-// `q8_row_to_f32`; requires D % 64 == 0. `p.wpr` = u32 words per table row
-// ( = (D/64)*17 ); `p.total` = block pairs across all output rows. One work item
-// = one 64-element block pair of one output row.
+// Device-side gather from a q8_0 table: o[r, :] = dequant(table[idx[r], :]). One work
+// item = one block of one output row. A 34-byte block starts mid-word every other
+// time (see the pair layout in dequant.wgsl).
 @compute @workgroup_size(64)
 fn gather_q8_rows_f32(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let stride = nwg.x * WG;
-    let pairs_per_row = p.d / 64u;
+    let blocks = p.d / 32u;
     for (var i = gid.x; i < p.total; i += stride) {
-        let r = i / pairs_per_row;
-        let pi = i % pairs_per_row;
+        let r = i / blocks;
+        let kb = i % blocks;
         let src_row = u32(clamp(gather_wrap(idx[r], p.v), 0, i32(p.v) - 1));
         if (src_row < p.p0 || src_row >= p.p1) { continue; } // row lives in another chunk
-        let base = (src_row - p.p0) * p.wpr + pi * 17u;
-        let e0 = r * p.d + pi * 64u;
-
-        let w0 = table[base];
-        let d0 = unpack2x16float(w0).x;
-        let d1 = unpack2x16float(table[base + 8u]).y;
-
-        var prev = w0;
+        let b = (src_row - p.p0) * blocks + kb;
+        let base = b / 2u * 17u;
+        let second = b % 2u == 1u;
+        let d = select(unpack2x16float(table[base]).x, unpack2x16float(table[base + 8u]).y, second);
         for (var j = 0u; j < 8u; j += 1u) {
-            let cur = table[base + 1u + j];
-            let q = i8x4f((prev >> 16u) | (cur << 16u)) * d0;
-            let e = e0 + j * 4u;
-            o[e] = q.x;
-            o[e + 1u] = q.y;
-            o[e + 2u] = q.z;
-            o[e + 3u] = q.w;
-            prev = cur;
-        }
-        for (var j = 0u; j < 8u; j += 1u) {
-            let q = i8x4f(table[base + 9u + j]) * d1;
-            let e = e0 + 32u + j * 4u;
+            var w: u32;
+            if (second) { w = table[base + 9u + j]; } else { w = (table[base + j] >> 16u) | (table[base + 1u + j] << 16u); }
+            let q = i8x4f(w) * d;
+            let e = i * 32u + j * 4u;
             o[e] = q.x;
             o[e + 1u] = q.y;
             o[e + 2u] = q.z;

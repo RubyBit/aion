@@ -25,10 +25,12 @@ const StorageError = storage.StorageError;
 const DeviceRef = storage.DeviceRef;
 const TensorId = u32;
 
-/// How a source's blocks are arranged inside the derived tensor: the result is
-/// `[cols, blocks]` blocks — row `c` holds all `blocks` blocks of output column `c` —
-/// laid out in `order`.
+/// How a source's blocks are arranged inside the derived tensor: each of the result's
+/// matrices is `[cols, blocks]` blocks — row `c` holds all `blocks` blocks of output
+/// column `c` — laid out in `order`.
 pub const View = struct {
+    /// Matrices, one after another on both sides.
+    matrices: usize = 1,
     /// Blocks per row of the result (the reduction length in blocks).
     blocks: usize,
     /// Rows of the result (output columns).
@@ -39,13 +41,28 @@ pub const View = struct {
     transposed: bool,
     order: types.QuantBlockOrder,
 
-    /// Bytes of the source, and equally of the result: a relayout moves blocks, it
-    /// never adds any.
-    pub fn bytes(self: View) usize {
+    /// Bytes of one matrix of the source.
+    pub fn matrixBytes(self: View) usize {
         return self.blocks * self.cols * self.block_bytes;
     }
 
-    /// Source block index of column `c`'s block `kb`.
+    /// Bytes of one matrix of the result: the source's blocks, and zeros filling up the
+    /// last group.
+    pub fn resultMatrixBytes(self: View) usize {
+        return self.blocks * self.order.wholeGroups(self.cols) * self.block_bytes;
+    }
+
+    /// Bytes of the source.
+    pub fn bytes(self: View) usize {
+        return self.matrices * self.matrixBytes();
+    }
+
+    /// Bytes of the result.
+    pub fn resultBytes(self: View) usize {
+        return self.matrices * self.resultMatrixBytes();
+    }
+
+    /// Index of column `c`'s block `kb` within a matrix of the source.
     pub fn sourceAt(self: View, c: usize, kb: usize) usize {
         return if (self.transposed) kb * self.cols + c else c * self.blocks + kb;
     }

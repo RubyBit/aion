@@ -12,9 +12,10 @@ const types = @import("../backend/types.zig");
 const utils = @import("../backend/utils.zig");
 const max_rank = @import("../runtime/tensor_store.zig").max_rank;
 
-/// Rows of dim 0 a chunk holds a multiple of: a whole quantization block when
-/// dim 0 is the block axis, and a whole row group of the grouped block orders
-/// (`types.QuantBlockOrder`, up to 32 rows) otherwise.
+/// A tensor is only cut between groups of this many rows: the GPU's grouped q8
+/// order (`types.QuantBlockOrder`) interleaves 32 rows, and a cut inside a group
+/// would split it across two buffers. It is also a whole block of the rarer q8
+/// weight blocked along dim 0. Other tensors follow the same rule.
 pub const CHUNK_GRANULE: usize = 32;
 
 /// Rows of dim 0 in each chunk of a `dtype` tensor of `shape` (blocked along

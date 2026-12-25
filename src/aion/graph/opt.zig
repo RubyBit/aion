@@ -2,8 +2,9 @@
 //! Optional rewrite passes, at both IR levels.
 //!
 //! `graphPasses` rewrites the Graph before lowering; `stepPasses` rewrites the
-//! lowered schedule after placement. Everything here is optional by construction:
-//! dropping a pass from the `Policy` must only cost speed, never change results.
+//! lowered schedule after placement. A `Pass` is optional by construction: dropping one
+//! from the `Policy` must only cost speed, never change results. One rewrite is not a
+//! `Pass`: `weight_layout`, whose order is the only one the quantized kernels read.
 //! Mandatory lowering stages live in `program/`.
 //!
 //! Which level a rewrite belongs to: a rewrite that changes what the model MEANS
@@ -50,8 +51,6 @@ pub const Pass = enum {
     gate,
     /// Drop view steps that copy between byte-identical layouts.
     alias_views,
-    /// q8 matmul weights -> the target's `[n, k]` block order, read through a transpose.
-    weight_layout,
 };
 
 pub const Policy = std.EnumSet(Pass);
@@ -80,15 +79,14 @@ pub fn graphPasses(ctx: Ctx, g: *Graph) Error!void {
     if (ctx.target.passes.contains(.pointwise_conv)) {
         try rewriter_mod.rewrite(ctx.gpa, g, pointwise_conv.Rule{});
     }
-    if (ctx.target.passes.contains(.weight_layout)) {
-        var sources = try matmul_folds.transposeSources(ctx.gpa, g);
-        defer sources.deinit(ctx.gpa);
-        try rewriter_mod.rewrite(ctx.gpa, g, weight_layout.Rule{
-            .mgr = ctx.mgr,
-            .target = ctx.target,
-            .sources = &sources,
-        });
-    }
+    // Always: q8 weights run in the target's block order and no other.
+    var sources = try matmul_folds.transposeSources(ctx.gpa, g);
+    defer sources.deinit(ctx.gpa);
+    try rewriter_mod.rewrite(ctx.gpa, g, weight_layout.Rule{
+        .mgr = ctx.mgr,
+        .target = ctx.target,
+        .sources = &sources,
+    });
 }
 
 /// Program -> Program, after placement (targets and host-operand masks are known)

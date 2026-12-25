@@ -20,7 +20,6 @@ const dt = @import("table.zig");
 const cpu_target = @import("../registry/cpu_target.zig");
 const matmul_shapes = @import("../registry/matmul_shapes.zig");
 const matmul_registry = @import("../registry/matmul_registry.zig");
-const matmul_q_registry = @import("../registry/matmul_q_registry.zig");
 const matmul_nt_registry = @import("../registry/matmul_nt_registry.zig");
 const matvec_registry = @import("../registry/matvec_registry.zig");
 const attention_registry = @import("../registry/attention_registry.zig");
@@ -56,10 +55,9 @@ fn tierTarget() cpu_target.Target {
             .avx_vnni => .vex,
             .avx512_vnni => .evex,
             .avx2 => .avx2,
-            .dotprod, .i8mm => .sdot,
+            .dotprod => .sdot,
             .portable => .portable,
         },
-        .int8_mm = quant_gemm == .i8mm,
         .caches = .{},
     };
 }

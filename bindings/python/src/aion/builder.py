@@ -104,7 +104,6 @@ if TYPE_CHECKING:
 # numbers. See `Builder.param`.
 type WeightData = ArrayLike
 
-_QUANTIZED = (AionDType.AION_DTYPE_Q8_0, AionDType.AION_DTYPE_Q4_0)
 # Which input axes are dynamic (vary at runtime): a sequence of axis indices
 # (auto-named symbols) or a {axis: symbol_name} mapping (reuse a name to tie axes
 # across inputs to the same runtime size). The declared int at each axis is the
@@ -449,7 +448,7 @@ class Builder:
         builder, or a model compiled from it, is alive.
         """
         dt = None if dtype is None else _as_dtype(dtype)
-        view = host_view(data, AionDType.AION_DTYPE_F32 if dt in _QUANTIZED else dt)
+        view = host_view(data, AionDType.AION_DTYPE_F32 if dt == AionDType.AION_DTYPE_Q8_0 else dt)
         if shape is not None:
             view = view.fit(shape, reshape=True)
         return TensorRef(self, builder_param(self.ptr, view, dtype=dt, name=name))

@@ -29,36 +29,19 @@ const MatmulConfig = codegen.MatmulConfig;
 const Generated = codegen.Generated;
 const StepMatMul = executable.StepMatMul;
 
-/// Shared dequant module (also used by the MatMulNT executor). We use its
-/// `q8_to_f32` entry to materialize a q8_0 B as f32 for the plain GEMM.
-const dequant_kernel: pipelines.KernelDesc = .{ .name = "dequant", .wgsl = @embedFile("../kernels/dequant.wgsl") };
-/// Fused q8_0 (K-major) matvec for M==1 (decode): folds the dequant into the dot
-/// so B is read once, no f32 scratch. See kernels/matmul_gemv.wgsl.
-const gemv_kernel: pipelines.KernelDesc = .{ .name = "matmul_gemv", .wgsl = @embedFile("../kernels/matmul_gemv.wgsl") };
 /// The matvecs over a float B, for operands of either type.
 const float_gemv: pipelines.FloatKernel = .init("matmul_gemv", @embedFile("../kernels/matmul_float_gemv.wgsl"));
 /// C's columns per workgroup of `gemv_columns` (its `QUADS` vec4s) and of `gemv_rows`
 /// (its `RPW`).
 const GEMV_COLUMNS_N: u32 = 32 * 4;
 const GEMV_ROWS_N: u32 = 8;
-/// Column-pairs per GEMV workgroup (matches `COLS` in matmul_gemv.wgsl).
-const GEMV_COLS: u32 = 32;
-/// Same for the narrow variant (`COLS_N`), and the group count below which it wins.
-/// Tuned on a 58-SM 4080 Laptop: fewer groups than this and whole SMs sit idle.
-const GEMV_COLS_NARROW: u32 = 8;
-const GEMV_MIN_GROUPS: u32 = 64;
-const Q8_BLOCK_ELEMS: u32 = 32;
-const Q8_BLOCK_BYTES: u32 = 34;
-const DEQUANT_WG: u32 = 64;
 
 /// Uniform params for the GEMVs; field order matches `struct Params` in
-/// matmul_float_gemv.wgsl, and in matmul_gemv.wgsl, which has no offsets.
+/// matmul_float_gemv.wgsl.
 const GemvParams = extern struct { k: u32, n: u32, a_off: u32 = 0, c_off: u32 = 0, alpha: f32, beta: f32 };
-/// Field order matches `struct Params` in dequant.wgsl.
-const DequantParams = extern struct { n: u32, k: u32, src_wpr: u32, dst_row: u32, count: u32, _p0: u32 = 0, _p1: u32 = 0, _p2: u32 = 0 };
 
 /// Uniform params for the GEMM kernel; field order matches the WGSL
-/// `struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, periods: vec4<u32> }`.
+/// `struct Params { dims: vec4<u32>, strides: vec4<u32>, ab: vec4<f32>, batches: vec4<u32> }`.
 const MatMulParams = extern struct {
     m: u32,
     n: u32,
@@ -75,13 +58,13 @@ const MatMulParams = extern struct {
     /// Element offset of C's first output: an NT weight chunked along N writes
     /// its columns of one C.
     c_off: u32 = 0,
-    _a3: u32 = 0,
-    /// Batches A and B have: batch `z` of C reads batch `z % period` of each.
-    a_period: u32 = 1,
-    b_period: u32 = 1,
     /// Element of B's buffer where B starts.
     b_off: u32 = 0,
-    _p1: u32 = 0,
+    /// Which batch of A and of B batch `z` of C reads (`Batches`).
+    a_count: u32 = 1,
+    b_count: u32 = 1,
+    a_repeat: u32 = 1,
+    b_repeat: u32 = 1,
 };
 
 /// A config is eligible only when it fits this device's limits, the device has
@@ -97,8 +80,7 @@ pub fn eligibleConfig(cfg: MatmulConfig, limits: wgpu.Limits, strides: []const u
 }
 
 /// One GEMM over whole tensors: `batch` independent `[m, k] @ [k, n]` products.
-/// Batch `z` of C reads batch `z % a_period` of A, starting that many `a_batch`
-/// elements in, and likewise of B; A's rows are `a_row` apart.
+/// A's batches start `a_batch` elements apart, and its rows `a_row`.
 pub const Gemm = struct {
     m: usize,
     n: usize,
@@ -107,50 +89,59 @@ pub const Gemm = struct {
     a_batch: usize = 0,
     b_batch: usize = 0,
     a_row: usize,
-    a_period: usize = 1,
-    b_period: usize = 1,
+    a_from: Batches = .{},
+    b_from: Batches = .{},
 };
 
-/// How many batches an operand has against C's batch dims `cd`, when C's batch
-/// `z` reads its batch `z % period`: its batch dims, right-aligned (an axis it
-/// lacks counts as 1), must be C's innermost ones after a run of 1s, so it is
-/// shared across C's leading axes. Null when it broadcasts over an inner axis.
-fn batchPeriod(od: []const usize, cd: []const usize) ?usize {
-    if (od.len > cd.len) return null;
-    const off = cd.len - od.len;
-    var period: usize = 1;
-    var axis = cd.len;
-    while (axis > off and od[axis - 1 - off] == cd[axis - 1]) : (axis -= 1) period *= cd[axis - 1];
-    for (od[0 .. axis - off]) |d| if (d != 1) return null;
-    return period;
-}
+/// An operand's `count` batches, each read by `repeat` batches of C in a row: batch
+/// `z` of C reads batch `z / repeat % count`.
+pub const Batches = struct {
+    count: usize = 1,
+    repeat: usize = 1,
 
-/// The GEMM a `C[.., M, N] = A[.., M, K] @ B[.., K, N]` step is. B's batch dims are
-/// right-aligned, and each operand either has C's batch dims or shares its batches
-/// across C's leading axes (`batchPeriod`). A B shared by every batch folds A's
+    /// An operand with batch dims `od` against C's `cd`, right-aligned (an axis it lacks
+    /// counts as 1). The axes it has must sit together: null when it broadcasts between
+    /// two of them.
+    fn of(od: []const usize, cd: []const usize) ?Batches {
+        if (od.len > cd.len) return null;
+        const own = cd[cd.len - od.len ..];
+        var b: Batches = .{};
+        var axis = od.len;
+        while (axis > 0 and od[axis - 1] == 1) : (axis -= 1) b.repeat *= own[axis - 1];
+        while (axis > 0 and od[axis - 1] == own[axis - 1]) : (axis -= 1) b.count *= own[axis - 1];
+        for (od[0..axis]) |d| if (d != 1) return null;
+        return b;
+    }
+};
+
+/// The GEMM a `C[.., M, N] = A[.., M, K] @ B[.., K, N]` step is, or with `b_rows` one
+/// over the `[.., N, K]` a `MatMulNT` holds. B's batch dims are
+/// right-aligned, and each operand has C's batch dims or is shared across some of them
+/// (`Batches`). A B shared by every batch folds A's
 /// batches into M, so the common activations-times-weight case is one plain 2-D
 /// GEMM. A strided A (`a_strides`) has C's batch.
-fn gemmShape(c_meta: TensorMeta, a_meta: TensorMeta, b_meta: TensorMeta, a_strides: ?StepMatMul.AStrides) ExecuteProgramError!Gemm {
+pub fn gemmShape(c_meta: TensorMeta, a_meta: TensorMeta, b_meta: TensorMeta, a_strides: ?StepMatMul.AStrides, b_rows: bool) ExecuteProgramError!Gemm {
     const r: usize = c_meta.rank;
     const br: usize = b_meta.rank;
     if (r < 2 or a_meta.rank != r or br < 2 or br > r) return error.Unsupported;
     const m = c_meta.shape[r - 2];
     const n = c_meta.shape[r - 1];
     const k = a_meta.shape[r - 1];
-    if (b_meta.dtype.info().wholeBlocks(b_meta.shape[br - 2]) != k or b_meta.shape[br - 1] != n) return error.Unsupported;
+    const bk, const bn = if (b_rows) .{ br - 1, br - 2 } else .{ br - 2, br - 1 };
+    if (b_meta.dtype.info().wholeBlocks(b_meta.shape[bk]) != k or b_meta.shape[bn] != n) return error.Unsupported;
     if (a_strides == null and a_meta.shape[r - 2] != m) return error.Unsupported;
 
     const c_batch = c_meta.shape[0 .. r - 2];
     var batch: usize = 1;
     for (c_batch) |d| batch *= d;
-    const a_period: usize = if (a_strides != null) batch else batchPeriod(a_meta.shape[0 .. r - 2], c_batch) orelse return error.Unsupported;
-    const b_period: usize = batchPeriod(b_meta.shape[0 .. br - 2], c_batch) orelse return error.Unsupported;
+    const a_from: Batches = if (a_strides != null) .{ .count = batch } else Batches.of(a_meta.shape[0 .. r - 2], c_batch) orelse return error.Unsupported;
+    const b_from = Batches.of(b_meta.shape[0 .. br - 2], c_batch) orelse return error.Unsupported;
     const a_row: usize = if (a_strides) |st| st.row else k;
     const a_batch: usize = if (a_strides) |st| st.batch else m * k;
 
     // A's batches fold into M when its rows run on evenly from one batch to the next.
-    if (batch == 1 or (b_period == 1 and a_period == batch and a_batch == m * a_row)) return .{ .m = batch * m, .n = n, .k = k, .a_row = a_row };
-    return .{ .m = m, .n = n, .k = k, .batch = batch, .a_batch = a_batch, .b_batch = k * n, .a_row = a_row, .a_period = a_period, .b_period = b_period };
+    if (batch == 1 or (b_from.count == 1 and a_from.count == batch and a_batch == m * a_row)) return .{ .m = batch * m, .n = n, .k = k, .a_row = a_row };
+    return .{ .m = m, .n = n, .k = k, .batch = batch, .a_batch = a_batch, .b_batch = k * n, .a_row = a_row, .a_from = a_from, .b_from = b_from };
 }
 
 /// One float GEMM on bound buffers, all of f32 or (`half`) all of f16. B is `[k, n]`,
@@ -278,9 +269,11 @@ fn recordGemm(ctx: Ctx, frame: *Frame, gen: Generated, op: Product) ExecuteProgr
         .alpha = op.alpha,
         .beta = op.beta,
         .c_off = try castU32(op.c_off),
-        .a_period = try castU32(g.a_period),
-        .b_period = try castU32(g.b_period),
         .b_off = b_off,
+        .a_count = try castU32(g.a_from.count),
+        .b_count = try castU32(g.b_from.count),
+        .a_repeat = try castU32(g.a_from.repeat),
+        .b_repeat = try castU32(g.b_from.repeat),
     };
     try frame.recordCompute(try ctx.pipes.get(gen.desc, gen.entry), &bufs, &sizes, std.mem.asBytes(&params), .{ gx, gy, gz });
 }
@@ -415,11 +408,11 @@ pub const Matmul = struct {
         const a_meta = hs.meta(s.a) catch return error.ExecutionFailed;
         const b_meta = hs.meta(s.b) catch return error.ExecutionFailed;
         const float: DType = if (b_meta.dtype == .f16) .f16 else .f32;
-        if (c_meta.dtype != float or a_meta.dtype != float) return error.Unsupported;
+        if (c_meta.dtype != float or a_meta.dtype != float or b_meta.dtype != float) return error.Unsupported;
         // Every operand is one device buffer; a tensor past the binding limit is
         // chunked, which this kernel does not address.
         inline for (.{ c_meta, a_meta, b_meta }) |m| if (m.chunks != 1) return error.Unsupported;
-        const g = try gemmShape(c_meta, a_meta, b_meta, s.a_strides);
+        const g = try gemmShape(c_meta, a_meta, b_meta, s.a_strides, false);
         if (g.m == 0 or g.n == 0) return;
 
         const da = hs.acquireConst(s.a) catch return error.ExecutionFailed;
@@ -442,8 +435,6 @@ pub const Matmul = struct {
             .beta = s.beta,
             .half = float == .f16,
         };
-        if (b_meta.dtype == .q8_0) return self.execQuantB(ctx, frame, op);
-        if (b_meta.dtype != float) return error.Unsupported;
         return self.run(ctx, frame, op);
     }
 
@@ -466,64 +457,5 @@ pub const Matmul = struct {
         const idx = untimedConfig(self.generated, ctx.gpu.limits, op) orelse return error.Unsupported;
         self.last_choice.store(idx, .monotonic);
         return recordGemm(ctx, frame, self.generated[idx], op);
-    }
-
-    /// `op` with a q8_0 B (normal [K, N] layout, blocks along K). M == 1 (decode)
-    /// fuses the dequant into the dot product; otherwise B is dequantized to an f32
-    /// scratch once and the plain GEMM runs. B is a weight, so batches of A fold
-    /// into M; a batched quantized B is not supported.
-    fn execQuantB(self: *Matmul, ctx: Ctx, frame: *Frame, op: Product) ExecuteProgramError!void {
-        if (op.g.batch != 1) return error.Unsupported;
-        const n_dim = try castU32(op.g.n);
-        const k_dim = try castU32(op.g.k);
-        if (k_dim % Q8_BLOCK_ELEMS != 0) return error.Unsupported;
-
-        if (op.g.m == 1) {
-            const params: GemvParams = .{ .k = k_dim, .n = n_dim, .alpha = op.alpha, .beta = op.beta };
-            const bufs = [_]c.WGPUBuffer{ op.a, op.b, op.c };
-            const sizes = [_]u64{ op.a_len, op.b_len, op.c_len };
-            // Even N uses the coalesced column-PAIR kernel; odd N the per-column one.
-            if (n_dim % 2 == 0) {
-                // The group count is pairs/COLS, so a small N leaves most of the GPU
-                // idle at the wide kernel's COLS=32. Below the occupancy threshold the
-                // narrow kernel quarters COLS for 4x the groups at the same total
-                // threads and the same B traffic.
-                const pairs = n_dim / 2;
-                const wide_groups = @max(1, context.ceilDiv(pairs, GEMV_COLS));
-                if (wide_groups < GEMV_MIN_GROUPS) {
-                    const gemv_built = try ctx.pipes.get(gemv_kernel, "gemv_q8_kmajor_narrow");
-                    const groups = @max(1, context.ceilDiv(pairs, GEMV_COLS_NARROW));
-                    try frame.recordCompute(gemv_built, &bufs, &sizes, std.mem.asBytes(&params), .{ groups, 1, 1 });
-                } else {
-                    const gemv_built = try ctx.pipes.get(gemv_kernel, "gemv_q8_kmajor");
-                    try frame.recordCompute(gemv_built, &bufs, &sizes, std.mem.asBytes(&params), .{ wide_groups, 1, 1 });
-                }
-            } else {
-                const gemv_built = try ctx.pipes.get(gemv_kernel, "gemv_q8_kmajor_odd");
-                const groups = @max(1, context.ceilDiv(n_dim, 256));
-                try frame.recordCompute(gemv_built, &bufs, &sizes, std.mem.asBytes(&params), .{ groups, 1, 1 });
-            }
-            return;
-        }
-        // The dequant kernel works on column pairs.
-        if (n_dim % 2 != 0) return error.Unsupported;
-
-        const scratch_bytes = @as(u64, k_dim) * n_dim * 4;
-        if (!context.storageBindingFits(ctx, scratch_bytes)) return error.Unsupported;
-        if (@as(u64, k_dim / Q8_BLOCK_ELEMS) * n_dim * Q8_BLOCK_BYTES > op.b_len) return error.Unsupported;
-        const scratch = try ctx.dq_scratch.ensure(ctx.gpu, scratch_bytes);
-
-        const count: u32 = (k_dim / Q8_BLOCK_ELEMS) * (n_dim / 2);
-        const dq_built = try ctx.pipes.get(dequant_kernel, "q8_kmajor_to_f32");
-        const dq_bufs = [_]c.WGPUBuffer{ op.b, scratch };
-        const dq_sizes = [_]u64{ op.b_len, scratch_bytes };
-        const dq_params: DequantParams = .{ .n = n_dim, .k = k_dim, .src_wpr = 0, .dst_row = n_dim, .count = count };
-        const dq_groups = @max(1, @min(context.ceilDiv(count, DEQUANT_WG), context.MAX_GROUPS_1D));
-        try frame.recordCompute(dq_built, &dq_bufs, &dq_sizes, std.mem.asBytes(&dq_params), .{ dq_groups, 1, 1 });
-
-        var dense = op;
-        dense.b = scratch;
-        dense.b_len = scratch_bytes;
-        return self.runUntimed(ctx, frame, dense);
     }
 };

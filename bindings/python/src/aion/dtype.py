@@ -33,7 +33,6 @@ _TABLE: dict[AionDType, DTypeInfo] = {
     AionDType.AION_DTYPE_I8:   DTypeInfo(AionDType.AION_DTYPE_I8,   "int8",    False),
     AionDType.AION_DTYPE_I32:  DTypeInfo(AionDType.AION_DTYPE_I32,  "int32",   False),
     AionDType.AION_DTYPE_Q8_0: DTypeInfo(AionDType.AION_DTYPE_Q8_0, None,      True),
-    AionDType.AION_DTYPE_Q4_0: DTypeInfo(AionDType.AION_DTYPE_Q4_0, None,      True),
 }
 
 _DISPLAY_NAMES: dict[AionDType, str] = {
@@ -42,7 +41,6 @@ _DISPLAY_NAMES: dict[AionDType, str] = {
     AionDType.AION_DTYPE_I8: "int8",
     AionDType.AION_DTYPE_I32: "int32",
     AionDType.AION_DTYPE_Q8_0: "q8_0",
-    AionDType.AION_DTYPE_Q4_0: "q4_0",
 }
 
 # numpy dtype name -> enum, derived from the table (scalar dtypes only).
@@ -121,7 +119,6 @@ float16 = AionDType.AION_DTYPE_F16
 int8 = AionDType.AION_DTYPE_I8
 int32 = AionDType.AION_DTYPE_I32
 q8_0 = AionDType.AION_DTYPE_Q8_0
-q4_0 = AionDType.AION_DTYPE_Q4_0
 
 __all__ = [
     "DTypeInfo",
@@ -135,5 +132,4 @@ __all__ = [
     "int8",
     "int32",
     "q8_0",
-    "q4_0",
 ]

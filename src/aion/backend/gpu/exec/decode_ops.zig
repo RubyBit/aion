@@ -32,7 +32,6 @@ const KernelDesc = pipelines.KernelDesc;
 const TensorMeta = tensor_store_mod.TensorMeta;
 
 const rope_kernel: KernelDesc = .{ .name = "rope", .wgsl = @embedFile("../kernels/rope.wgsl") };
-const dequant_kernel: KernelDesc = .{ .name = "dequant", .wgsl = @embedFile("../kernels/dequant.wgsl") };
 const gather_kernel: KernelDesc = .{ .name = "gather", .wgsl = @embedFile("../kernels/gather.wgsl") };
 
 const Q8_BLOCK_ELEMS: usize = 32;
@@ -43,14 +42,10 @@ const Q8_BLOCK_BYTES: usize = 34;
 /// real bytes per dispatch, so they want workgroups, not wider ones.
 const WG_1D: u32 = 64;
 
-/// Matches dequant.wgsl `Params`; the q8_row entry reuses the fields as
-/// {src word offset, dst element offset, pair count}.
-const Q8RowParams = extern struct { n: u32 = 0, k: u32 = 0, src_wpr: u32, dst_row: u32, count: u32, _p0: u32 = 0, _p1: u32 = 0, _p2: u32 = 0 };
 /// Matches rope.wgsl `Params`.
 const RopeParams = extern struct { count: u32, th: u32, tn: u32, pairs_total: u32, rope_pairs: u32, freq_step: f32, scale_factor: f32, _pad: u32 = 0 };
 /// Matches gather.wgsl `Params`, shared by every entry point there.
-/// `wpr` = u32 words per row-major q8_0 table row (unused by the other gathers).
-/// `total` = work items: output words (copying gathers), block pairs (q8
+/// `total` = work items: output words (copying gathers), blocks (q8
 /// gather), or words per row (scatter). See each entry point for the mapping.
 const GatherParams = extern struct {
     rows: u32,
@@ -84,14 +79,8 @@ pub fn gatherRowsOnDevice(out_meta: TensorMeta, table_meta: TensorMeta, idx_meta
 
     // The q8_0 gather dequantizes, so it interprets bits and emits f32. Every
     // other dtype is a pure word copy and needs only whole 4-byte words per row.
-    // Row-major reads 64-element block pairs; the GPU's own grouping (the only one
-    // a weight is laid out in here) reads single blocks.
     if (table_meta.dtype == .q8_0) {
-        return out_meta.dtype == .f32 and switch (table_meta.block_order) {
-            .row_major => d_total % 64 == 0,
-            matmul_nt.block_order => d_total % 32 == 0,
-            else => false,
-        };
+        return out_meta.dtype == .f32 and (table_meta.block_order == .row_major or table_meta.block_order == matmul_nt.block_order);
     }
     if (out_meta.dtype != table_meta.dtype) return false;
     return rowAddressable(out_meta.dtype, d_total);
@@ -153,10 +142,6 @@ pub fn execGatherRows(ctx: Ctx, frame: *Frame, s: executable.StepGatherRows) Exe
         defer hs.releaseConst(di.token);
         if (di.len < b_total * l_total * @sizeOf(i32)) return error.Unsupported;
 
-        // u32 words per row-major q8_0 row (unused by the grouped kernel).
-        const wpr = (d_total / 64) * 17;
-        // The copying kernel addresses words so it serves any non-quantized
-        // dtype; the q8 kernel addresses elements because it dequantizes.
         // The q8 kernel addresses elements because it dequantizes; the copying
         // kernels address words, except an ODD f16 row which has no word offset
         // and takes the element-addressed twin.
@@ -182,10 +167,8 @@ pub fn execGatherRows(ctx: Ctx, frame: *Frame, s: executable.StepGatherRows) Exe
         const rows = b_total * l_total;
         if (dout.len < rows * d_total * out_elem_bytes) return error.Unsupported;
 
-        const work = if (grouped)
+        const work = if (table_is_quant)
             rows * (d_total / 32)
-        else if (table_is_quant)
-            rows * (d_total / 64)
         else
             rows * row_unit;
         const total = std.math.cast(u32, work) orelse return error.Unsupported;
@@ -201,10 +184,8 @@ pub fn execGatherRows(ctx: Ctx, frame: *Frame, s: executable.StepGatherRows) Exe
             const table_rows = dt.rows;
             const row_end = row_begin + table_rows;
 
-            const need: usize = if (grouped)
+            const need: usize = if (table_is_quant)
                 table_rows * (d_total / 32) * Q8_BLOCK_BYTES
-            else if (table_is_quant)
-                table_rows * wpr * @sizeOf(u32)
             else
                 table_rows * d_total * out_elem_bytes;
             if (dt.len < need) return error.Unsupported;
@@ -213,7 +194,6 @@ pub fn execGatherRows(ctx: Ctx, frame: *Frame, s: executable.StepGatherRows) Exe
                 .rows = @intCast(rows),
                 .d = @intCast(row_unit),
                 .v = @intCast(v_total),
-                .wpr = @intCast(wpr),
                 .total = total,
                 .p0 = @intCast(row_begin),
                 .p1 = @intCast(row_end),

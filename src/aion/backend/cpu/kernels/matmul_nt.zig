@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const types = @import("../../types.zig");
 const simd = @import("simd.zig");
-const matmul_q_i8 = @import("matmul_q_i8.zig");
+const q8_dot = @import("q8_dot.zig");
 
 const BackendError = types.BackendError;
 const MatMulParams = types.MatMulParams;
@@ -16,7 +16,7 @@ pub const Tuning = struct {
     nr: usize,
 
     /// The q8 kernel's byte dot.
-    dot_enc: matmul_q_i8.DotEnc,
+    dot_enc: q8_dot.DotEnc,
 };
 
 /// One N tile of a q8 NT matmul, with A prepared by `matmul_nt_q.prepareActivation`;

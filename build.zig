@@ -71,8 +71,8 @@ pub fn build(b: *std.Build) void {
 
     const want_x86_multiversion: bool = multiversion and target.result.cpu.arch == .x86_64;
     // aarch64: NEON f32 is fixed 4-wide, so the non-registry kernels don't vary by
-    // width — multiversioning here is purely the int8 path: baseline (f32 accumulate),
-    // FEAT_DotProd (`sdot`), and FEAT_I8MM (`smmla` matrix-multiply).
+    // width — multiversioning here is purely the int8 path: baseline (portable dot)
+    // and FEAT_DotProd (`sdot`), plus an SME f32 GEMM.
     const want_arm_multiversion: bool = multiversion and target.result.cpu.arch == .aarch64;
     const want_multiversion: bool = want_x86_multiversion or want_arm_multiversion;
 

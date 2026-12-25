@@ -10,12 +10,14 @@
 //! (kernels/split_k_reduce.wgsl).
 
 const std = @import("std");
+const types = @import("../../types.zig");
 const wgpu = @import("../wgpu.zig");
 const pipelines = @import("../pipelines.zig");
 const context = @import("../context.zig");
 const template = @import("../wgsl_template.zig");
 const autotune = @import("../autotune.zig");
 const backend_mod = @import("../../backend.zig");
+const Params = @import("matmul_nt.zig").Params;
 
 const c = wgpu.c;
 const Ctx = context.Ctx;
@@ -24,6 +26,7 @@ const ExecuteProgramError = backend_mod.ExecuteProgramError;
 
 const TILE: u32 = 16;
 const BK: u32 = 32;
+const block_order: types.QuantBlockOrder = .lanes32x16;
 
 /// One block shape: `bm x bn` of C per workgroup, `sgm x sgn` of it per SIMD
 /// group, `kb` q8 blocks of K staged per barrier, staged rows padded by `pad`
@@ -78,26 +81,6 @@ pub const configs = [_]Config{
     .{ .bm = 16, .bn = 64, .sgm = 16, .sgn = 32, .kb = 2 },
 };
 
-/// The product: `C[m, c_off + n] = alpha * A[m, k] @ B[n, k]^T + beta * C`, C
-/// rows `c_row` apart.
-pub const Params = struct { m: u32, n: u32, k: u32, c_row: u32, c_off: u32, alpha: f32 = 1.0, beta: f32 = 0.0 };
-
-/// Field order matches `struct Params` in matmul_q8_mx16.wgsl.
-const GemmParams = extern struct {
-    m: u32,
-    n: u32,
-    k: u32,
-    c_row: u32,
-    c_off: u32,
-    alpha: f32,
-    beta: f32,
-    kb_split: u32,
-    c_split: u32,
-    _p0: u32 = 0,
-    _p1: u32 = 0,
-    _p2: u32 = 0,
-};
-
 /// Field order matches `struct Params` in split_k_reduce.wgsl.
 const ReduceParams = extern struct { m: u32, n: u32, splits: u32, c_row: u32, c_off: u32, alpha: f32, beta: f32, _p0: u32 = 0 };
 
@@ -117,9 +100,10 @@ const SPLIT_TARGET_GROUPS: u32 = 256;
 const SPLIT_MIN_BLOCKS: u32 = 8;
 const MAX_SPLITS: u32 = 16;
 
-/// How `cfg` splits K for `p`: q8 blocks per split, and the number of splits.
-fn splitFor(cfg: Config, p: Params) struct { kb: u32, count: u32 } {
-    const groups = context.ceilDiv(p.n, cfg.bn) * context.ceilDiv(p.m, cfg.bm);
+/// How `cfg` splits K for `batch` products `p`: q8 blocks per split, and the number of
+/// splits.
+fn splitFor(cfg: Config, p: Params, batch: u32) struct { kb: u32, count: u32 } {
+    const groups = context.ceilDiv(p.n, cfg.bn) * context.ceilDiv(p.m, cfg.bm) * batch;
     const blocks = p.k / BK;
     var s: u32 = 1;
     while (s < MAX_SPLITS and groups * s < SPLIT_TARGET_GROUPS and blocks / (s * 2) >= SPLIT_MIN_BLOCKS) s *= 2;
@@ -136,37 +120,38 @@ fn splitFor(cfg: Config, p: Params) struct { kb: u32, count: u32 } {
 /// short block takes what the tall ones cannot: fewer than `TALL` rows, or such
 /// a C.
 fn configFits(cfg: Config, limits: wgpu.Limits, p: Params) bool {
-    if (p.n < cfg.bn or cfg.sharedBytes() > limits.max_shared_bytes or cfg.threads() > limits.max_invocations) return false;
-    const direct = p.c_row % 4 == 0 and p.c_off % 4 == 0 and p.alpha == 1.0 and p.beta == 0.0;
+    if (block_order.wholeGroups(p.n) < cfg.bn or cfg.sharedBytes() > limits.max_shared_bytes or cfg.threads() > limits.max_invocations) return false;
+    const direct = p.n % block_order.groupRows() == 0 and p.c_row % 4 == 0 and p.c_off % 4 == 0 and p.alpha == 1.0 and p.beta == 0.0;
     if (!cfg.staged()) return direct and p.m >= cfg.bm;
     return p.m < TALL or !direct;
 }
 
 /// Whether some config takes `C = alpha * A @ B^T + beta * C` here: K in whole q8
-/// blocks and B in whole `lanes32x16` groups.
+/// blocks.
 pub fn fits(limits: wgpu.Limits, p: Params) bool {
-    if (p.m == 0 or p.n % 32 != 0 or p.k % BK != 0) return false;
+    if (p.m == 0 or p.k % BK != 0) return false;
     for (configs) |cfg| if (configFits(cfg, limits, p)) return true;
     return false;
 }
 
-/// Record the product on the config fastest for its shape, timed on the device
+/// Record `batch` products on the config fastest for their shape, timed on the device
 /// the first time the shape is seen. `bufs`/`sizes` are A, B, C.
-pub fn record(ctx: Ctx, frame: *Frame, bufs: [3]c.WGPUBuffer, sizes: [3]u64, params: Params) ExecuteProgramError!void {
+pub fn record(ctx: Ctx, frame: *Frame, bufs: [3]c.WGPUBuffer, sizes: [3]u64, params: Params, batch: u32) ExecuteProgramError!void {
     const Cand = struct {
         ctx: Ctx,
         bufs: [3]c.WGPUBuffer,
         sizes: [3]u64,
         params: Params,
+        batch: u32,
 
         pub fn eligible(t: @This(), idx: usize) bool {
             return configFits(configs[idx], t.ctx.gpu.limits, t.params);
         }
         pub fn record(t: @This(), idx: usize, f: *Frame) ExecuteProgramError!void {
-            return recordConfig(t.ctx, f, idx, t.bufs, t.sizes, t.params);
+            return recordConfig(t.ctx, f, idx, t.bufs, t.sizes, t.params, t.batch);
         }
     };
-    const cand: Cand = .{ .ctx = ctx, .bufs = bufs, .sizes = sizes, .params = params };
+    const cand: Cand = .{ .ctx = ctx, .bufs = bufs, .sizes = sizes, .params = params, .batch = batch };
     // A trial reruns the product on the real C, which beta != 0 would accumulate
     // into: that takes the first config that fits, untimed.
     const idx = if (params.beta != 0.0)
@@ -174,31 +159,40 @@ pub fn record(ctx: Ctx, frame: *Frame, bufs: [3]c.WGPUBuffer, sizes: [3]u64, par
             if (cand.eligible(i)) break i;
         } else null
     else
-        try ctx.tune.pick(ctx, frame, .of(.gemm_q8, .{ autotune.sizeClass(params.m), params.n, params.k }), configs.len, cand);
-    return recordConfig(ctx, frame, idx orelse return error.Unsupported, bufs, sizes, params);
+        try ctx.tune.pick(ctx, frame, .of(.gemm_q8, .{ autotune.sizeClass(params.m), params.n, params.k, autotune.sizeClass(batch) }), configs.len, cand);
+    return recordConfig(ctx, frame, idx orelse return error.Unsupported, bufs, sizes, params, batch);
 }
 
-/// Record config `idx`: straight into C, or with K split, each split's [M, N]
-/// partial into scratch and a reduce of them into C.
-fn recordConfig(ctx: Ctx, frame: *Frame, idx: usize, bufs: [3]c.WGPUBuffer, sizes: [3]u64, p: Params) ExecuteProgramError!void {
+/// Record config `idx`: straight into C, or with K split, each split's partial of every
+/// batch into scratch and a reduce of them into C.
+fn recordConfig(ctx: Ctx, frame: *Frame, idx: usize, bufs: [3]c.WGPUBuffer, sizes: [3]u64, p: Params, batch: u32) ExecuteProgramError!void {
     const cfg = configs[idx];
     const built = try ctx.pipes.get(kernels[idx], "gemm_q8");
-    var split = splitFor(cfg, p);
-    const part_bytes = @as(u64, split.count) * p.m * p.n * @sizeOf(f32);
-    if (split.count > 1 and !context.storageBindingFits(ctx, part_bytes)) split = .{ .kb = p.k / BK, .count = 1 };
-    const groups: [3]u32 = .{ context.ceilDiv(p.n, cfg.bn), context.ceilDiv(p.m, cfg.bm), split.count };
+    var split = splitFor(cfg, p, batch);
+    // C's batches run on row after row, so the partials and their sum are of this many.
+    const rows = batch * p.m;
+    const part_bytes = @as(u64, split.count) * rows * p.n * @sizeOf(f32);
+    // The reduce sums whole vec4s of a row.
+    if (split.count > 1 and (p.n % 4 != 0 or !context.storageBindingFits(ctx, part_bytes))) split = .{ .kb = p.k / BK, .count = 1 };
+    const groups: [3]u32 = .{ context.ceilDiv(p.n, cfg.bn), context.ceilDiv(p.m, cfg.bm), split.count * batch };
 
+    var gp = p;
     if (split.count == 1) {
-        const gp: GemmParams = .{ .m = p.m, .n = p.n, .k = p.k, .c_row = p.c_row, .c_off = p.c_off, .alpha = p.alpha, .beta = p.beta, .kb_split = split.kb, .c_split = 0 };
+        gp.kb_split = split.kb;
         return frame.recordCompute(built, &bufs, &sizes, std.mem.asBytes(&gp), groups);
     }
     const part = try ctx.scratch.ensure(ctx.gpu, part_bytes);
-    const gp: GemmParams = .{ .m = p.m, .n = p.n, .k = p.k, .c_row = p.n, .c_off = 0, .alpha = 1.0, .beta = 0.0, .kb_split = split.kb, .c_split = p.m * p.n };
+    gp.c_row = p.n;
+    gp.c_off = 0;
+    gp.alpha = 1.0;
+    gp.beta = 0.0;
+    gp.kb_split = split.kb;
+    gp.c_split = rows * p.n;
     try frame.recordCompute(built, &.{ bufs[0], bufs[1], part }, &.{ sizes[0], sizes[1], part_bytes }, std.mem.asBytes(&gp), groups);
 
-    const rp: ReduceParams = .{ .m = p.m, .n = p.n, .splits = split.count, .c_row = p.c_row, .c_off = p.c_off, .alpha = p.alpha, .beta = p.beta };
+    const rp: ReduceParams = .{ .m = rows, .n = p.n, .splits = split.count, .c_row = p.c_row, .c_off = p.c_off, .alpha = p.alpha, .beta = p.beta };
     const reduce = try ctx.pipes.get(reduce_kernel, "split_k_reduce");
-    const reduce_groups = @max(1, @min(context.ceilDiv(p.m * p.n / 4, REDUCE_WG), context.MAX_GROUPS_1D));
+    const reduce_groups = @max(1, @min(context.ceilDiv(rows * p.n / 4, REDUCE_WG), context.MAX_GROUPS_1D));
     try frame.recordCompute(reduce, &.{ part, bufs[2] }, &.{ part_bytes, sizes[2] }, std.mem.asBytes(&rp), .{ reduce_groups, 1, 1 });
 }
 
@@ -223,7 +217,7 @@ const staged_out = [_][]const u8{
     "for (var e = t; e < BM * BN; e += THREADS) {",
     "    let mm = m0 + e / BN;",
     "    let nn = n0 + e % BN;",
-    "    if (mm >= own_m && mm < p.m && nn >= own_n) {",
+    "    if (mm >= own_m && mm < p.m && nn >= own_n && nn < p.n) {",
     "        let i = mm * c_row + c_off + nn;",
     "        let v = p.alpha * sc[e];",
     "        if (p.beta == 0.0) {",

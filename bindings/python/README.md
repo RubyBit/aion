@@ -80,7 +80,7 @@ you can compile twice, and `print(y)` / `y.numpy()` evaluates just that value's
 cone while you keep building.
 
 `dtype` takes Aion constants (`aion.float32`, `float16`, `int8`, `int32`,
-`q8_0`, `q4_0`) or NumPy dtypes — not strings.
+`q8_0`) or NumPy dtypes — not strings.
 
 ## GPU
 

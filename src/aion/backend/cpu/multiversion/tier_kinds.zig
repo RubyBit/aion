@@ -20,8 +20,6 @@ pub const QuantGemm = enum(u8) {
     avx512_vnni = 2,
     /// aarch64 FEAT_DotProd (`sdot`, grouped-by-4 dot).
     dotprod = 3,
-    /// aarch64 FEAT_I8MM (`smmla`, int8 2x2 matrix multiply).
-    i8mm = 4,
     /// x86 AVX2 byte multiplies (`vpmaddubsw` + `vpmaddwd`), below VNNI.
     avx2 = 5,
 };
@@ -45,7 +43,6 @@ pub const Feature = enum {
     avxvnni,
     avx512vnni,
     dotprod,
-    i8mm,
     sme,
     sme2,
 };
@@ -73,10 +70,9 @@ pub const x86_tiers = [_]Tier{
 };
 
 /// Best first, over the ARMv8.2-A floor. The SME f32 GEMM loads with SME2's
-/// multi-vector `ld1w`, so the tier needs both; it keeps `smmla` for int8.
+/// multi-vector `ld1w`, so the tier needs both.
 pub const arm_tiers = [_]Tier{
-    .{ .name = "arm_sme", .requires = &.{ .dotprod, .i8mm, .sme, .sme2 }, .lanes = 4, .quant = .i8mm, .f32_gemm = .sme },
-    .{ .name = "arm_i8mm", .requires = &.{ .dotprod, .i8mm }, .lanes = 4, .quant = .i8mm },
+    .{ .name = "arm_sme", .requires = &.{ .dotprod, .sme, .sme2 }, .lanes = 4, .quant = .dotprod, .f32_gemm = .sme },
     .{ .name = "arm_dotprod", .requires = &.{.dotprod}, .lanes = 4, .quant = .dotprod },
     .{ .name = "arm_baseline", .requires = &.{}, .lanes = 4, .quant = .portable },
 };

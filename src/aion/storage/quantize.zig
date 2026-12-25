@@ -8,8 +8,8 @@
 //! block (the last one filled up with zeros when the axis ends inside it), and `packed_bytes` is row-major over the resulting block-space shape.
 //!
 //! One entry point, `quantizeBlocks`, packs any range of blocks, so a large tensor
-//! is quantized a chunk at a time (see `Context.quantize`). Only q8_0 is implemented
-//! today (2B f16 scale + 32×i8); it is dtype-parameterized so q4_0 slots in one place.
+//! is quantized a chunk at a time (see `Context.quantize`). Only q8_0 exists
+//! today (2B f16 scale + 32×i8).
 
 const std = @import("std");
 const types = @import("../backend/types.zig");
@@ -38,7 +38,7 @@ pub fn quantizeBlocks(
 ) QuantizeError!void {
     const di = dtype.info();
     if (!di.is_quantized) return QuantizeError.Unsupported;
-    if (dtype != .q8_0) return QuantizeError.Unsupported; // q4_0 slots in here later.
+    if (dtype != .q8_0) return QuantizeError.Unsupported;
     const rank = shape.len;
     if (rank == 0 or rank > max_rank or quant_axis >= rank) return QuantizeError.InvalidArgument;
     const block_elems = di.block_elems; // 32 for q8_0

@@ -487,16 +487,37 @@ pub const Op = union(OpTag) {
     /// Inputs: cond (i32), a, b (one dtype).
     Where: void,
 
-    /// A matrix transposed: the permutation `[1, 0]`, which matmuls fold away.
-    pub const transpose2d: Op = .{ .ViewPermute = .{ .perm = &.{ 1, 0 } } };
+    /// Each matrix of a rank-`rank` value transposed: its last two axes swapped, which
+    /// matmuls fold away.
+    pub fn transpose(rank: usize) Op {
+        const perms = comptime blk: {
+            var out: [Graph.MAX_RANK + 1][]const usize = @splat(&.{});
+            for (2..out.len) |r| {
+                var perm: [r]usize = undefined;
+                for (&perm, 0..) |*p, axis| p.* = axis;
+                std.mem.swap(usize, &perm[r - 2], &perm[r - 1]);
+                const fixed = perm;
+                out[r] = &fixed;
+            }
+            break :blk out;
+        };
+        return .{ .ViewPermute = .{ .perm = perms[rank] } };
+    }
 
-    pub fn isTranspose2D(self: Op) bool {
+    pub fn isTranspose(self: Op) bool {
         return switch (self) {
-            .ViewPermute => |p| p.perm.len == 2 and p.perm[0] == 1 and p.perm[1] == 0,
+            .ViewPermute => |p| p.perm.len >= 2 and p.perm.len <= Graph.MAX_RANK and
+                std.mem.eql(usize, p.perm, transpose(p.perm.len).ViewPermute.perm),
             else => false,
         };
     }
 };
+
+/// Whether a matmul operand of `shape` is a stack of matrices rather than one.
+pub fn isBatched(shape: []const usize) bool {
+    for (shape[0 .. shape.len - 2]) |d| if (d != 1) return true;
+    return false;
+}
 
 pub const InputArity = union(enum) {
     exact: usize,

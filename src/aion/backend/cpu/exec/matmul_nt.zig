@@ -21,10 +21,14 @@ const DType = types.DType;
 const Q8_0_BLOCK_ELEMS: usize = 32;
 const Q8_0_BLOCK_BYTES: usize = 34;
 
-/// Least weight a worker's column run should stream, over all the rows of A, to be
-/// worth handing out. In bytes, not columns: a column is 17x more weight at K=8192
-/// than at K=512.
+/// Least weight a worker's column run should stream to be worth handing out. In bytes,
+/// not columns: a column is 17x more weight at K=8192 than at K=512.
 const MIN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Rows of A that count as one stream of B against `MIN_CHUNK_BYTES`. Counting each row
+/// wakes every thread for a product of a few, which costs more than it saves: streaming
+/// ASR (M = 2) ran 1.4x slower on 32 threads. Counting none starves a tall one of tasks.
+const ROWS_PER_STREAM: usize = 32;
 
 pub const MatMulNtExecCtx = struct {
     matmul_nt: matmul_nt_registry.Kernels,
@@ -245,7 +249,8 @@ const Runner = struct {
         // the last wave idles the rest: prefill gained up to 16. Never one so short its
         // stream of B is not worth handing out.
         const per_thread: usize = if (self.rows > 1) 16 else 4;
-        const by_work = @max(@as(usize, 1), (self.n * self.b_row_bytes *| self.rows) / MIN_CHUNK_BYTES);
+        const streams = batches * @max(1, self.rows / batches / ROWS_PER_STREAM);
+        const by_work = @max(@as(usize, 1), (self.n * self.b_row_bytes *| streams) / MIN_CHUNK_BYTES);
         const tasks = @min(thread_count * per_thread, by_work);
         // A batch is cut into runs only when there are fewer of them than tasks. Whole
         // ones prepare their own rows; runs share them, so those are prepared ahead,

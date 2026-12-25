@@ -1354,7 +1354,8 @@ test "gpu backend: matmul NT over a chunked weight matches CPU" {
 /// `A @ B` on the GPU against `f32 A . dequant(B)` worked out on the host, B a q8_0
 /// weight of `b_dims` matrices, given as its rows `[n, k]` or its columns `[k, n]`. With
 /// `heads_last` A arrives as `[.., m, heads, k]` and a permute puts its heads in front.
-fn expectQ8Product(gb: *gpu.GpuBackend, a_dims: []const usize, b_dims: []const usize, m: usize, k: usize, n: usize, by_rows: bool, heads_last: bool) !void {
+/// Each element is within `tolerance`.
+fn expectQ8Product(gb: *gpu.GpuBackend, a_dims: []const usize, b_dims: []const usize, m: usize, k: usize, n: usize, by_rows: bool, heads_last: bool, tolerance: f32) !void {
     const alloc = std.testing.allocator;
     var a_count: usize = 1;
     for (a_dims) |d| a_count *= d;
@@ -1447,7 +1448,7 @@ fn expectQ8Product(gb: *gpu.GpuBackend, a_dims: []const usize, b_dims: []const u
                 const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
                 for (block[2..], a[(ai * m + row) * k + kb * 32 ..][0..32]) |q, x| want += x * scale * @as(f32, @floatFromInt(@as(i8, @bitCast(q))));
             }
-            std.testing.expectApproxEqAbs(want, out[(z * m + row) * n + col], 2e-3) catch |e| {
+            std.testing.expectApproxEqAbs(want, out[(z * m + row) * n + col], tolerance) catch |e| {
                 std.debug.print("a {any} b {any} m {d} n {d}: batch {d} [{d}, {d}]\n", .{ a_dims, b_dims, m, n, z, row, col });
                 return e;
             };
@@ -1480,10 +1481,12 @@ test "gpu backend: q8_0 products match a host reference, batched and not" {
         device.limits.matrix_f32 = tiles and units.matrix_f32;
         device.limits.matrix_f16 = tiles and units.matrix_f16;
         gb.tune.pinned = i % matmul_q8_mx.configs.len;
-        try expectQ8Product(&gb, case.a, case.b, mn[0], 96, mn[1], i % 2 == 0, case.heads_last);
+        // f16 tiles round A and the dequantized B to f16: up to 5e-3 over these sums.
+        const tolerance: f32 = if (device.limits.matrix_f16) 1e-2 else 2e-3;
+        try expectQ8Product(&gb, case.a, case.b, mn[0], 96, mn[1], i % 2 == 0, case.heads_last, tolerance);
     };
     // The RNNT joint's vocab + blank projection, the blank alone in its last group.
-    try expectQ8Product(&gb, &.{}, &.{}, 1, 640, 1025, false, false);
+    try expectQ8Product(&gb, &.{}, &.{}, 1, 640, 1025, false, false, 2e-3);
 }
 
 // ---- decode ops: gather / rope / kv-append -----------------------------------

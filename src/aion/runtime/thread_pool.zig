@@ -94,11 +94,15 @@ pub const ThreadPool = struct {
         /// line hand its ownership around seven times per join, where seven lines
         /// each stay with their own worker.
         done_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        /// The last sequence taken, by whichever side got to it first: the worker, to
+        /// run the job, or the submitter, to call it off (see `callOff`). A worker reads
+        /// the job only once it has taken it.
+        taken_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         /// Mirror of `sleeping` for the other direction: set while the submitter
         /// is parked on `done_seq`, so a finishing worker skips the wake syscall
         /// in the overwhelmingly common case where the submitter is still spinning.
         submit_sleeping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        _padding: [worker_slot_padding_bytes - 2 * @sizeOf(std.atomic.Value(bool)) - @sizeOf(std.atomic.Value(u32))]u8 = @splat(0),
+        _padding: [worker_slot_padding_bytes - 2 * @sizeOf(std.atomic.Value(bool)) - 2 * @sizeOf(std.atomic.Value(u32))]u8 = @splat(0),
     };
 
     comptime {
@@ -327,7 +331,7 @@ pub const ThreadPool = struct {
         // Only use as many threads as there are work items.
         // This avoids waking many workers that would get empty ranges.
         const threads_job_total: usize = @min(self.thread_count_total, n);
-        const workers_job: usize = if (threads_job_total > 0) (threads_job_total - 1) else 0;
+        const workers_max: usize = if (threads_job_total > 0) (threads_job_total - 1) else 0;
 
         // Prepare job
         shared.ctx = ctx;
@@ -340,8 +344,13 @@ pub const ThreadPool = struct {
         if (dynamic) shared.next_index.store(0, .release);
 
         // Publish job to selected workers by incrementing their per-worker sequence.
-        var w: usize = 0;
-        while (w < workers_job) : (w += 1) publishTo(shared, w);
+        // Waking a parked one is a syscall, so once the workers already up have claimed
+        // all of a dynamic job, the rest are left asleep.
+        var workers_job: usize = 0;
+        while (workers_job < workers_max) : (workers_job += 1) {
+            if (dynamic and shared.next_index.load(.monotonic) >= n) break;
+            publishTo(shared, workers_job);
+        }
 
         // Run main thread work (tid=0)
         {
@@ -354,7 +363,10 @@ pub const ThreadPool = struct {
             }
         }
 
-        // Wait for workers to finish: each publishes the sequence it completed.
+        // Wait for workers to finish: each publishes the sequence it completed. A worker
+        // still waking has nothing left to claim of a dynamic job, so it is called off
+        // instead: a small job would otherwise wait out the slowest wake-up, tens of
+        // microseconds with many threads.
         // `submit_sleeping` and `done_seq` are a store-then-load pair on each side
         // (see `publishTo`), so both go `seq_cst`: with release/acquire the worker
         // could miss the flag while this side misses the store, and sleep forever
@@ -363,6 +375,7 @@ pub const ThreadPool = struct {
         while (w2 < workers_job) : (w2 += 1) {
             const slot = &shared.worker_slots[w2];
             const want = slot.job_seq.load(.acquire);
+            if (dynamic and callOff(slot, want)) continue;
             var spin: Spin = .{ .budget_ns = SUBMIT_SPIN_NS };
             while (slot.done_seq.load(.acquire) != want) {
                 if (spin.again()) continue;
@@ -409,6 +422,7 @@ pub const ThreadPool = struct {
             if (shared.stop.load(.acquire)) return;
 
             last_seq = seq;
+            if (!take(&shared.worker_slots[idx], seq)) continue; // called off
 
             // Execute
             const tc: usize = shared.job_thread_count_total;
@@ -457,6 +471,19 @@ pub const ThreadPool = struct {
 
     fn workerJobSeq(shared: *Shared, idx: usize) *std.atomic.Value(u32) {
         return &shared.worker_slots[idx].job_seq;
+    }
+
+    /// Take job `seq` of a worker's slot; false if the other side already did. Every
+    /// sequence is taken once, in order, before the next is published, so a worker that
+    /// slept through a called-off job cannot take it late.
+    fn take(slot: *WorkerSlot, seq: u32) bool {
+        return slot.taken_seq.cmpxchgStrong(seq -% 1, seq, .acq_rel, .acquire) == null;
+    }
+
+    /// Take job `seq` back from a worker that has not started it. Only for a job whose
+    /// work is all claimed: true means the worker will never touch it.
+    fn callOff(slot: *WorkerSlot, seq: u32) bool {
+        return take(slot, seq);
     }
 
     /// Publish a new sequence to one worker, waking it only if it went to sleep.
@@ -998,4 +1025,75 @@ test "fallible parallel jobs join and return worker failures" {
     try std.testing.expectEqual(@as(usize, 12), task.completed.load(.acquire));
     // The previous failure must not leak into the next invocation.
     try pool.parallelForFallible(E, &task, 2, 1, Task.run);
+}
+
+/// A pause too short for a sleep, which can round up to milliseconds.
+fn spinFor(us: u64) void {
+    const deadline = nowNs() + us * std.time.ns_per_us;
+    while (nowNs() < deadline) std.atomic.spinLoopHint();
+}
+
+test "thread pool: a worker skips a job called off before it woke" {
+    var pool = try ThreadPool.init(std.testing.allocator, .{ .thread_count = 4 });
+    defer pool.deinit();
+    const shared = pool.shared.?;
+
+    const Job = struct {
+        runs: [4]std.atomic.Value(u32) = @splat(.init(0)),
+        fn run(raw: *anyopaque, _: usize, _: usize, tid: usize) void {
+            const job: *@This() = @ptrCast(@alignCast(raw));
+            _ = job.runs[tid].fetchAdd(1, .monotonic);
+        }
+    };
+    var called_off: Job = .{};
+    var kept: Job = .{};
+    for (0..200) |round| {
+        // What `runParallel` does to a worker that wakes too late, with the call-off
+        // certain to win: it comes before the worker can see the job.
+        shared.ctx = &called_off;
+        shared.func = Job.run;
+        shared.n = 4;
+        shared.grain = 1;
+        shared.job_thread_count_total = 4;
+        shared.dynamic = false;
+        for (shared.worker_slots, 0..) |*slot, i| {
+            try std.testing.expect(ThreadPool.callOff(slot, slot.job_seq.load(.acquire) +% 1));
+            ThreadPool.publishTo(shared, i);
+        }
+        // Half the rounds the workers see it on its own, half with the next on top.
+        if (round % 2 == 0) spinFor(200);
+        pool.parallelForAny(&kept, 4, 1, Job.run);
+    }
+    for (&called_off.runs) |*runs| try std.testing.expectEqual(0, runs.load(.acquire));
+    // A fixed split still needs every worker, the ones just called off included.
+    for (&kept.runs) |*runs| try std.testing.expectEqual(200, runs.load(.acquire));
+}
+
+test "thread pool: small dynamic jobs do not outlive their submission" {
+    var pool = try ThreadPool.init(std.testing.allocator, .{ .thread_count = 8 });
+    defer pool.deinit();
+
+    const Job = struct {
+        live: bool = true,
+        hits: [8]std.atomic.Value(u32) = @splat(.init(0)),
+        stale: *std.atomic.Value(u32),
+        fn run(raw: *anyopaque, start: usize, end: usize, _: usize) void {
+            const job: *@This() = @ptrCast(@alignCast(raw));
+            if (!job.live) _ = job.stale.fetchAdd(1, .monotonic);
+            for (start..end) |i| _ = job.hits[i].fetchAdd(1, .monotonic);
+        }
+    };
+    var stale: std.atomic.Value(u32) = .init(0);
+    for (0..5000) |round| {
+        // Pauses about as long as a worker spins, so some are up, some parked and some
+        // on their way down when the next job comes.
+        if (round % 8 == 0) spinFor(20 + round % 90);
+        const n = 1 + round % 8;
+        var job: Job = .{ .stale = &stale };
+        if (round % 5 == 4) pool.parallelForAny(&job, n, 1, Job.run) else pool.parallelForDynamic(&job, n, 1, Job.run);
+        // Not atomic: under ThreadSanitizer a worker still in the job is a race here.
+        job.live = false;
+        for (&job.hits, 0..) |*hits, i| try std.testing.expectEqual(@intFromBool(i < n), hits.load(.acquire));
+    }
+    try std.testing.expectEqual(0, stale.load(.acquire));
 }

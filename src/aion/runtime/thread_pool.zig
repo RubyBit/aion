@@ -213,7 +213,7 @@ pub const ThreadPool = struct {
             // Unconditional here: shutdown must not race a worker into sleeping.
             const seq = workerJobSeq(shared, idx);
             const v = seq.load(.acquire);
-            seq.store(v + 1, .release);
+            seq.store(v +% 1, .release);
             futexIo().futexWake(u32, &seq.raw, 1);
         }
 
@@ -496,7 +496,7 @@ pub const ThreadPool = struct {
     fn publishTo(shared: *Shared, idx: usize) void {
         const slot = &shared.worker_slots[idx];
         const seq = slot.job_seq.load(.acquire);
-        slot.job_seq.store(seq + 1, .seq_cst);
+        slot.job_seq.store(seq +% 1, .seq_cst);
         if (slot.sleeping.load(.seq_cst)) {
             futexIo().futexWake(u32, &slot.job_seq.raw, 1);
         }

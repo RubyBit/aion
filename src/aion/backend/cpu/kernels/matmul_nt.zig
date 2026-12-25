@@ -19,14 +19,18 @@ pub const Tuning = struct {
     dot_enc: q8_dot.DotEnc,
 };
 
-/// One N tile of a q8 NT matmul, with A prepared by `matmul_nt_q.prepareActivation`;
-/// see `matmul_nt_q.matmulNtQ8_0Impl`.
-pub const MatMulNtQ8_0Fn = *const fn (
-    params: MatMulParams,
-    c_bytes: []u8,
-    a_bytes: []const u8,
-    b_bytes: []const u8,
-) BackendError!void;
+/// A q8 NT kernel, and the activation it reads. A is quantized once into the kernel's
+/// own form, `matmul_nt_q.preparedBytes` a row, and shared by every N tile.
+pub const Q8Kernel = struct {
+    /// Rows of A one `prepare` turns together: `run` calls split rows only between tiles.
+    row_tile: usize = 1,
+    /// Columns of C that fill the kernel's vectors, in whole groups of B's rows.
+    col_tile: usize,
+    /// Prepare up to `row_tile` rows of A, `lda` elements apart.
+    prepare: *const fn (out: []u8, a_bytes: []const u8, lda: usize, rows: usize, k: usize) BackendError!void,
+    /// One N tile, over whole row tiles (the last may be short).
+    run: *const fn (params: MatMulParams, c_bytes: []u8, a_bytes: []const u8, b_bytes: []const u8) BackendError!void,
+};
 
 /// Compute `C = alpha * A @ B^T + beta * C` for one N tile, where A is `[m, k]`
 /// (row-major over K) and B is `[n, k]` (row-major over K, i.e. already transposed

@@ -148,11 +148,11 @@ fn normWhole(
         .eps = eps,
         .dtype = dtype,
         .cols = cols,
-        .out = out_view.bufferView().bytes,
-        .x = x_view.bufferView().bytes,
-        .gamma = g_view.bufferView().bytes,
-        .beta = b_view.bufferView().bytes,
-        .residual = if (res_view) |t| t.bufferView().bytes else null,
+        .out = out_view.bytes,
+        .x = x_view.bytes,
+        .gamma = g_view.bytes,
+        .beta = b_view.bytes,
+        .residual = if (res_view) |t| t.bytes else null,
     };
     // Two passes over x and one over out: a row is three of its own size in traffic.
     return exec_utils.parallelRange(BackendError, pool, thread_count, rows, 3 * cols * dtype.info().block_bytes, ctx, Ctx.run);

@@ -11,7 +11,7 @@ pub fn exportInitializer(
 ) !package_file.Initializer {
     const tensor = try store.getConst(tid);
     // The writer reads the bytes from the store as it reaches them.
-    const data: package_file.TensorData = .{ .source = .{ .len = try tensor.byteLen(), .ctx = store, .id = tid, .read = readTensor } };
+    const data: package_file.TensorData = .{ .source = .{ .len = tensor.byte_len, .ctx = store, .id = tid, .read = readTensor } };
 
     if (tensor.dtype.info().is_quantized) {
         const scheme = try allocator.dupe(u8, @tagName(tensor.dtype));
@@ -44,5 +44,5 @@ fn readTensor(ctx: *anyopaque, id: u32, offset: usize, out: []u8) package_file.P
 fn readWeight(store: *types_mod.StorageManager, id: types_mod.TensorId, offset: usize, out: []u8) !void {
     try store.unfoldTensor(id);
     try store.readAtPlacement(id, offset, out);
-    if (offset + out.len == try (try store.getConst(id)).byteLen()) store.collectDerived();
+    if (offset + out.len == (try store.getConst(id)).byte_len) store.collectDerived();
 }

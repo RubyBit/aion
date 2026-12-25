@@ -203,9 +203,9 @@ pub fn execTopK(
     const idx_view = try store.acquireMut(s.indices);
     defer store.releaseMut(idx_view.token);
 
-    const in_bytes = in_view.bufferView().bytes;
-    const val_bytes = val_view.bufferView().bytes;
-    const idx_bytes = idx_view.bufferView().bytes;
+    const in_bytes = in_view.bytes;
+    const val_bytes = val_view.bytes;
+    const idx_bytes = idx_view.bytes;
 
     return switch (in_meta.dtype) {
         .f32 => runRows(f32, pool, thread_count, allocator, in_bytes, val_bytes, idx_bytes, outer, n, k, s.largest),

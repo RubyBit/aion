@@ -113,5 +113,5 @@ fn requireSourceLayout(mgr: *const StorageManager, at: derived_mod.Located, othe
     const result = try mgr.getConst(at.result);
     const t = try mgr.getConst(other);
     if (t.dtype != result.dtype) return StorageError.InvalidArgument;
-    if (try t.byteLen() != at.view.bytes()) return StorageError.InvalidArgument;
+    if (t.byte_len != at.view.bytes()) return StorageError.InvalidArgument;
 }

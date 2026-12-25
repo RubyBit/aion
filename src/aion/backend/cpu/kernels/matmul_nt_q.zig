@@ -209,7 +209,9 @@ inline fn sweepLanes(
             var sum: VI_W = sums[r][0] - bias;
             inline for (1..CH) |c| sum += sums[r][c];
             const a_scale: f32 = slotScale(a_rows + r * a_stride + kb * PREP_BLOCK_BYTES);
-            acc[r] += @as(VF_W, @floatFromInt(sum)) * b_scale * @as(VF_W, @splat(a_scale));
+            // One product of the scales, then one fused add: the rounding of
+            // `matmul_q8_sme`, so a row comes out the same from either kernel.
+            acc[r] = @mulAdd(VF_W, @floatFromInt(sum), b_scale * @as(VF_W, @splat(a_scale)), acc[r]);
         }
     }
     return acc;
@@ -355,11 +357,16 @@ inline fn storeLanes(
     col0: usize,
     vals: [rows]@Vector(W, f32),
 ) void {
+    const V = @Vector(W, f32);
     inline for (0..rows) |r| {
-        const lanes: [W]f32 = vals[r];
-        for (lanes[0..cols], 0..) |lane, l| {
-            const idx = (row0 + r) * ldc + col0 + l;
-            c[idx] = if (params.beta == 0.0) params.alpha * lane else params.alpha * lane + params.beta * c[idx];
+        const out = c[(row0 + r) * ldc + col0 ..][0..cols];
+        var sum = vals[r] * @as(V, @splat(params.alpha));
+        if (cols == W) {
+            if (params.beta != 0.0) sum += @as(V, out[0..W].*) * @as(V, @splat(params.beta));
+            out[0..W].* = sum;
+        } else {
+            const lanes: [W]f32 = sum;
+            for (out, lanes[0..cols]) |*x, lane| x.* = if (params.beta == 0.0) lane else lane + params.beta * x.*;
         }
     }
 }
@@ -506,13 +513,13 @@ fn matmulNtQ8_0Foreign(
 }
 
 /// The checked shape of one NT call; null when there is nothing to compute.
-const Geometry = struct {
+pub const Geometry = struct {
     blocks: usize,
     a_stride: usize,
     ldc: usize,
     c: []align(1) f32,
 
-    fn of(order: types.QuantBlockOrder, params: MatMulParams, c_bytes: []u8, a_bytes: []const u8, b_bytes: []const u8) BackendError!?Geometry {
+    pub fn of(order: types.QuantBlockOrder, params: MatMulParams, c_bytes: []u8, a_bytes: []const u8, b_bytes: []const u8) BackendError!?Geometry {
         const m = params.m;
         const n = params.n;
         const ldc: usize = if (params.ldc == 0) n else params.ldc;
@@ -535,13 +542,14 @@ pub fn preparedBytes(m: usize, k: usize) usize {
     return m * (k / Q8_0_BLOCK_ELEMS) * PREP_BLOCK_BYTES;
 }
 
-/// Quantize `m` rows of A once, for every N tile of the same matmul to share, into
-/// `PREP_BLOCK_BYTES` slots.
-pub fn prepareActivation(out: []u8, a_bytes: []const u8, m: usize, k: usize) BackendError!void {
+/// Quantize `m` rows of A, `lda` elements apart, once for every N tile of the same
+/// matmul to share, into `PREP_BLOCK_BYTES` slots.
+pub fn prepareActivation(out: []u8, a_bytes: []const u8, lda: usize, m: usize, k: usize) BackendError!void {
+    if (m == 0) return;
     const blocks: usize = k / Q8_0_BLOCK_ELEMS;
     const a: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, a_bytes);
-    if (a.len < m * k or out.len < preparedBytes(m, k)) return BackendError.InvalidArgument;
-    for (0..m) |r| q8_dot.prepareARow(out[r * blocks * PREP_BLOCK_BYTES ..].ptr, a.ptr + r * k, blocks);
+    if (a.len < (m - 1) * lda + k or out.len < preparedBytes(m, k)) return BackendError.InvalidArgument;
+    for (0..m) |r| q8_dot.prepareARow(out[r * blocks * PREP_BLOCK_BYTES ..].ptr, a.ptr + r * lda, blocks);
 }
 
 /// The block order a tier's kernel reads fastest, which is the order weights are
@@ -568,14 +576,14 @@ pub fn Kernel(comptime t: matmul_nt.Tuning) type {
         /// The kernel for B stored in `order`: the unrolled sweep for row-major and
         /// this tier's own `block_order`, the gathering fallback for a weight laid
         /// out for another device.
-        pub fn matmulNtQ8_0(comptime order: types.QuantBlockOrder) matmul_nt.MatMulNtQ8_0Fn {
+        pub fn matmulNtQ8_0(comptime order: types.QuantBlockOrder) matmul_nt.Q8Kernel {
             const fast = comptime order == .row_major or order == block_order;
-            return struct {
+            return .{ .col_tile = order.groupRows(), .prepare = prepareActivation, .run = struct {
                 fn run(params: MatMulParams, c_bytes: []u8, a_bytes: []const u8, b_bytes: []const u8) BackendError!void {
                     if (fast) return matmulNtQ8_0Impl(enc, order, params, c_bytes, a_bytes, b_bytes);
                     return matmulNtQ8_0Foreign(enc, order, params, c_bytes, a_bytes, b_bytes);
                 }
-            }.run;
+            }.run };
         }
     };
 }
@@ -607,7 +615,7 @@ test "matmul_nt_q: grouped kernels match the reference at every width" {
             var a: [(R + 3) * k]f32 = undefined;
             for (a[0 .. m * k], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.03;
             var prepared: [(R + 3) * blocks * PREP_BLOCK_BYTES]u8 align(32) = undefined;
-            try prepareActivation(&prepared, std.mem.sliceAsBytes(a[0 .. m * k]), m, k);
+            try prepareActivation(&prepared, std.mem.sliceAsBytes(a[0 .. m * k]), k, m, k);
             const a_bytes: []const u8 = prepared[0 .. m * blocks * PREP_BLOCK_BYTES];
 
             for ([_]bool{ true, false }) |fast| {

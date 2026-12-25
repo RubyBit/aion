@@ -72,30 +72,6 @@ pub fn parallelRange(
 /// Chunks per thread `parallelRange` cuts work into when every thread has some.
 const CLAIM_CHUNKS_PER_THREAD: usize = 4;
 
-/// `v` restricted to `[lo, hi)` along `axis`; its shape is written into `shape`, which
-/// must outlive the result. Works for const and mutable buffer views alike.
-pub fn sliceAxis(v: anytype, axis: usize, lo: usize, hi: usize, shape: *[8]usize) @TypeOf(v) {
-    const r: usize = v.layout.rank;
-    @memcpy(shape[0..r], v.layout.shape);
-    shape[axis] = hi - lo;
-    const stride: usize = @intCast(v.layout.strides_bytes[axis]);
-    var sub = v;
-    sub.bytes = v.bytes[lo * stride ..];
-    sub.layout.shape = shape[0..r];
-    return sub;
-}
-
-pub fn elemCountFromView(view: anytype) usize {
-    // view.layout.rank is u8; shape slice length matches rank.
-    if (view.layout.rank == 0) return 1;
-    var acc: usize = 1;
-    var d: usize = 0;
-    while (d < @as(usize, view.layout.rank)) : (d += 1) {
-        acc *= view.layout.shape[d];
-    }
-    return acc;
-}
-
 fn scalarElemBytes(dtype: DType) ExecuteProgramError!usize {
     return switch (dtype) {
         .f32 => 4,

@@ -35,6 +35,12 @@ const have_sme = builtin.cpu.arch.isAarch64() and
 
 var svl_cache: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
+/// Everything `smstart` and `smstop` invalidate (the whole vector register file: v0-v31
+/// alias z0-z31), and the scalars the kernels' loops use. Without the vectors named,
+/// the compiler happily keeps a float live across a block: `beta` did, and every
+/// accumulating call silently overwrote.
+pub const streaming_clobbers: std.builtin.assembly.Clobbers = .{ .memory = true, .nzcv = true, .x8 = true, .x9 = true, .x10 = true, .x11 = true, .x12 = true, .x13 = true, .x14 = true, .x15 = true, .x16 = true, .x17 = true, .v0 = true, .v1 = true, .v2 = true, .v3 = true, .v4 = true, .v5 = true, .v6 = true, .v7 = true, .v8 = true, .v9 = true, .v10 = true, .v11 = true, .v12 = true, .v13 = true, .v14 = true, .v15 = true, .v16 = true, .v17 = true, .v18 = true, .v19 = true, .v20 = true, .v21 = true, .v22 = true, .v23 = true, .v24 = true, .v25 = true, .v26 = true, .v27 = true, .v28 = true, .v29 = true, .v30 = true, .v31 = true };
+
 /// Streaming vector length in bytes, read once inside streaming mode.
 fn streamingSvlBytes() usize {
     if (!have_sme) return 0;
@@ -47,7 +53,7 @@ fn streamingSvlBytes() usize {
         \\ smstop
         : [out] "=r" (svl),
         :
-        : .{ .memory = true, .v0 = true, .v1 = true, .v2 = true, .v3 = true, .v4 = true, .v5 = true, .v6 = true, .v7 = true, .v8 = true, .v9 = true, .v10 = true, .v11 = true, .v12 = true, .v13 = true, .v14 = true, .v15 = true, .v16 = true, .v17 = true, .v18 = true, .v19 = true, .v20 = true, .v21 = true, .v22 = true, .v23 = true, .v24 = true, .v25 = true, .v26 = true, .v27 = true, .v28 = true, .v29 = true, .v30 = true, .v31 = true });
+        : streaming_clobbers);
     svl_cache.store(svl + 1, .monotonic);
     return svl;
 }
@@ -180,11 +186,7 @@ fn kernel32x32(comptime src: ASource, comptime ep: Epilogue, at: anytype, b: [*]
           [k] "r" (k),
           [c] "r" (c),
           [ldc] "r" (ldc),
-          // `smstart` invalidates the whole vector register file, and the loop
-          // writes z0-z7 and p0 on top of that. Without naming v0-v31 (which
-          // alias z0-z31) the compiler happily keeps a float live across this
-          // block — `beta` did, and every accumulating call silently overwrote.
-        : .{ .memory = true, .x9 = true, .x10 = true, .x11 = true, .x12 = true, .x13 = true, .x14 = true, .x15 = true, .v0 = true, .v1 = true, .v2 = true, .v3 = true, .v4 = true, .v5 = true, .v6 = true, .v7 = true, .v8 = true, .v9 = true, .v10 = true, .v11 = true, .v12 = true, .v13 = true, .v14 = true, .v15 = true, .v16 = true, .v17 = true, .v18 = true, .v19 = true, .v20 = true, .v21 = true, .v22 = true, .v23 = true, .v24 = true, .v25 = true, .v26 = true, .v27 = true, .v28 = true, .v29 = true, .v30 = true, .v31 = true });
+        : streaming_clobbers);
 }
 
 pub const Tuning = struct { kc: usize, mc: usize, nc: usize };

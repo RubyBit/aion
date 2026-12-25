@@ -56,6 +56,11 @@ fn panelRows(l2_bytes: usize, room_bytes: usize, row_bytes: usize) usize {
     return @max(@as(usize, 1), @min(budget, room_bytes) / row_bytes);
 }
 
+/// `rows` cut to whole tiles, one at least.
+fn wholeTiles(rows: usize, row_tile: usize) usize {
+    return @max(row_tile, rows - rows % row_tile);
+}
+
 /// C[m, n] = alpha * sum_k A[m, k] * B[n, k]  +  beta * C[m, n], over each batch.
 /// Shapes and types are `StepMatMulNT`'s, which the compiler checked; a float B is one
 /// matrix.
@@ -109,35 +114,35 @@ pub fn execMatMulNT(
     const batched: Batched = .init(c_meta, a_meta, b_meta, b_matrix, s.a_strides, c_view.bytes, a_view.bytes, b_view.bytes);
 
     var runner: Runner = .{
-        .batched = batched,
+        .batched = &batched,
         .m = m,
         .n = n,
         .k = k,
         .b_row_bytes = b_row_bytes,
-        .block_order = b_meta.block_order,
         .alpha = s.alpha,
         .beta = s.beta,
         .float_bytes = eb,
     };
-    const m_total = m * batched.count();
-
     if (b_meta.dtype != .q8_0) {
-        runner.rows = m_total;
+        runner.rows = m * batched.count();
         runner.a = .{ .float = if (float == .f16) ctx.matmul_nt.matmul_f16 else ctx.matmul_nt.matmul_f32 };
         return runner.run(pool, thread_count);
     }
 
     // A panel at a time, each quantized once for every run of B to share — they all
     // read the same activation. Decode is a single panel.
+    const kernel = ctx.matmul_nt.q8Kernel(b_meta.block_order, m, n, m * n * k * batched.count() / @max(thread_count, 1));
     const a_row_bytes: usize = matmul_nt_q.preparedBytes(1, k);
-    if (ctx.scratch.len < a_row_bytes) return BackendError.Unsupported;
-    runner.block_rows = blockRows(ctx.l1d_bytes, a_row_bytes);
-    const per_panel: usize = panelRows(ctx.l2_bytes, ctx.scratch.len, a_row_bytes);
+    if (ctx.scratch.len < kernel.row_tile * a_row_bytes) return BackendError.Unsupported;
+    runner.row_tile = kernel.row_tile;
+    runner.block_rows = wholeTiles(blockRows(ctx.l1d_bytes, a_row_bytes), runner.row_tile);
+    const per_panel: usize = wholeTiles(panelRows(ctx.l2_bytes, ctx.scratch.len, a_row_bytes), runner.row_tile);
+    const rows_total = runner.batchRows() * batched.count();
     var row0: usize = 0;
-    while (row0 < m_total) : (row0 += per_panel) {
+    while (row0 < rows_total) : (row0 += per_panel) {
         runner.row0 = row0;
-        runner.rows = @min(per_panel, m_total - row0);
-        runner.a = .{ .q8_0 = .{ .rows = ctx.scratch[0 .. runner.rows * a_row_bytes], .row_bytes = a_row_bytes, .kernel = ctx.matmul_nt.matmul_q8_0.get(b_meta.block_order) } };
+        runner.rows = @min(per_panel, rows_total - row0);
+        runner.a = .{ .q8_0 = .{ .rows = ctx.scratch[0 .. runner.rows * a_row_bytes], .row_bytes = a_row_bytes, .kernel = kernel } };
         try runner.run(pool, thread_count);
     }
 }
@@ -146,19 +151,21 @@ pub fn execMatMulNT(
 const PREPARE_COST: usize = 4;
 
 const Runner = struct {
-    batched: Batched,
+    batched: *const Batched,
     /// One batch's product.
     m: usize,
     n: usize,
     k: usize,
     b_row_bytes: usize,
-    block_order: types.QuantBlockOrder,
     alpha: f32,
     beta: f32,
     /// Bytes per element of A and C.
     float_bytes: usize,
+    /// Rows of A the kernel takes prepared together (`Q8Kernel.row_tile`). A batch
+    /// starts a tile, so its rows count as whole ones (`batchRows`).
+    row_tile: usize = 1,
     /// The panel this pass computes: rows `[row0, row0 + rows)` of C, counted through
-    /// its batches.
+    /// its batches, in whole tiles.
     row0: usize = 0,
     rows: usize = 0,
     /// Rows a kernel call takes at once (see `blockRows`).
@@ -166,19 +173,24 @@ const Runner = struct {
     a: union(enum) {
         /// A as it is, all of it.
         float: matmul_nt_registry.MatMulNtFn,
-        /// The panel's rows prepared for the q8 kernel (`matmul_nt_q.prepareActivation`),
-        /// for the kernel of B's block order.
-        q8_0: struct { rows: []u8, row_bytes: usize, kernel: matmul_nt_registry.MatMulNtQ8_0Fn },
+        /// The panel's rows, prepared for the kernel.
+        q8_0: struct { rows: []u8, row_bytes: usize, kernel: matmul_nt_registry.Q8Kernel },
     } = undefined,
 
-    /// Quantize rows `[lo, hi)` of the panel.
+    /// Rows a batch takes up in a panel.
+    fn batchRows(self: *const Runner) usize {
+        return std.mem.alignForward(usize, self.m, self.row_tile);
+    }
+
+    /// Prepare row tiles `[lo, hi)` of the panel.
     fn prepare(self: *const Runner, lo: usize, hi: usize, _: usize) BackendError!void {
         const q = self.a.q8_0;
-        const lda = self.batched.lda * @sizeOf(f32);
-        for (lo..hi) |row| {
-            const at = self.row0 + row;
-            const a = self.batched.a[self.batched.offsets(at / self.m).a + (at % self.m) * lda ..];
-            try matmul_nt_q.prepareActivation(q.rows[row * q.row_bytes ..], a, 1, self.k);
+        const lda = self.batched.lda;
+        for (lo..hi) |tile| {
+            const at = self.row0 + tile * self.row_tile;
+            const row = at % self.batchRows();
+            const a = self.batched.a[self.batched.offsets(at / self.batchRows()).a + row * lda * @sizeOf(f32) ..];
+            try q.kernel.prepare(q.rows[tile * self.row_tile * q.row_bytes ..], a, lda, @min(self.row_tile, self.m - row), self.k);
         }
     }
 
@@ -188,19 +200,20 @@ const Runner = struct {
     /// address the wrong ones. With `prepares` a unit, then the only one to read its
     /// rows of A, quantizes them first.
     fn runUnits(self: *const Runner, runs: usize, prepares: bool, start: usize, end: usize) ExecuteProgramError!void {
-        const group: usize = self.block_order.groupRows();
+        const group: usize = if (self.a == .q8_0) self.a.q8_0.kernel.col_tile else 1;
         const run_cols = std.mem.alignForward(usize, std.math.divCeil(usize, self.n, runs) catch unreachable, group);
         for (start..end) |unit| {
-            const z = self.row0 / self.m + unit / runs;
+            const z = self.row0 / self.batchRows() + unit / runs;
             const col_lo = (unit % runs) * run_cols;
             if (col_lo >= self.n) continue;
             const cols: usize = @min(run_cols, self.n - col_lo);
-            const row_lo = @max(self.row0, z * self.m);
-            const row_hi = @min(self.row0 + self.rows, (z + 1) * self.m);
-            if (prepares) try self.prepare(row_lo - self.row0, row_hi - self.row0, 0);
+            const batch_row = z * self.batchRows();
+            const row_lo = @max(self.row0, batch_row);
+            const row_hi = @min(self.row0 + self.rows, batch_row + self.m);
+            if (prepares) try self.prepare((row_lo - self.row0) / self.row_tile, std.math.divCeil(usize, row_hi - self.row0, self.row_tile) catch unreachable, 0);
             const at = self.batched.offsets(z);
             const b_run = self.batched.b[at.b + col_lo * self.b_row_bytes ..];
-            const c_run = self.batched.c[at.c + ((row_lo - z * self.m) * self.n + col_lo) * self.float_bytes ..];
+            const c_run = self.batched.c[at.c + ((row_lo - batch_row) * self.n + col_lo) * self.float_bytes ..];
 
             // Rows go in blocks that fit L1: a kernel sweeps every column for each
             // row it holds, so a block re-reads this run of B from L2 once, where
@@ -218,7 +231,7 @@ const Runner = struct {
                 };
                 const c_block = c_run[r0 * self.n * self.float_bytes ..];
                 switch (self.a) {
-                    .q8_0 => |q| try q.kernel(params, c_block, q.rows[(row_lo - self.row0 + r0) * q.row_bytes ..], b_run),
+                    .q8_0 => |q| try q.kernel.run(params, c_block, q.rows[(row_lo - self.row0 + r0) * q.row_bytes ..], b_run),
                     .float => |kernel| try kernel(params, c_block, self.batched.a[at.a + r0 * self.k * self.float_bytes ..], b_run),
                 }
             }
@@ -226,7 +239,7 @@ const Runner = struct {
     }
 
     fn run(self: *const Runner, pool: ?*thread_pool.ThreadPool, thread_count: usize) ExecuteProgramError!void {
-        const batches = (self.row0 + self.rows - 1) / self.m - self.row0 / self.m + 1;
+        const batches = (self.row0 + self.rows - 1) / self.batchRows() - self.row0 / self.batchRows() + 1;
         // Tasks per thread, for claiming to even out cores of unequal speed. At decode a
         // task is its stream of B and a few suffice; with rows to sweep it is heavy, and
         // the last wave idles the rest: prefill gained up to 16. Never one so short its
@@ -236,11 +249,11 @@ const Runner = struct {
         const tasks = @min(thread_count * per_thread, by_work);
         // A batch is cut into runs only when there are fewer of them than tasks. Whole
         // ones prepare their own rows; runs share them, so those are prepared ahead,
-        // split by row: at prefill the whole activation would wait on one thread.
+        // split by row tile: at prefill the whole activation would wait on one thread.
         const forks = pool != null and thread_count > 1 and tasks >= 2;
         const runs = if (forks) std.math.divCeil(usize, tasks, batches) catch unreachable else 1;
         const prepares = self.a == .q8_0 and forks and runs == 1;
-        if (self.a == .q8_0 and !prepares) try exec_utils.parallelRange(BackendError, pool, thread_count, self.rows, self.k * PREPARE_COST, self, prepare);
+        if (self.a == .q8_0 and !prepares) try exec_utils.parallelRange(BackendError, pool, thread_count, self.rows / self.row_tile, self.row_tile * self.k * PREPARE_COST, self, prepare);
         if (!forks) return self.runUnits(1, false, 0, batches);
 
         const Task = struct {
@@ -268,41 +281,62 @@ const Runner = struct {
     }
 };
 
-// Rows are independent — each is quantized and swept on its own — so how many
-// share a panel may change speed but never a result.
+// Rows are independent: how many share a panel, and which kernel takes them, may
+// change speed but never a bit of the result.
 test "matmul_nt: results do not depend on how A is split into panels" {
     const manager_mod = @import("../../../storage/manager.zig");
     const cpu_target = @import("../registry/cpu_target.zig");
     const testing = std.testing;
 
-    const m: usize = 7;
-    const k: usize = 128;
-    const n: usize = 16;
-    var sm = manager_mod.StorageManager.init(testing.allocator);
-    defer sm.deinit();
-
-    var a_vals: [m * k]f32 = undefined;
-    for (&a_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.03;
-    const a = try sm.createTensor(.f32, &.{ m, k }, .{});
-    try sm.writeFromPackedScalar(a, std.mem.sliceAsBytes(&a_vals));
-
-    var b_bytes: [n * (k / 32) * 34]u8 = undefined;
-    for (0..n * (k / 32)) |bi| {
-        std.mem.writeInt(u16, b_bytes[bi * 34 ..][0..2], @bitCast(@as(f16, 0.01)), .little);
-        for (b_bytes[bi * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @truncate(bi *% 13 +% i *% 7);
-    }
-    const b = try sm.createTensor(.q8_0, &.{ n, k }, .{ .quant_axis = 1 });
-    try sm.writeFromPackedQuant(b, &b_bytes);
-
+    const batches: usize = 3;
+    const k: usize = 512;
+    const n: usize = 32;
     const kernels = comptime matmul_nt_registry.selectForTarget(cpu_target.compiled).kernels;
-    var scratch: [4096]u8 align(32) = undefined;
-    var out: [2][m * n]f32 = undefined;
-    // All seven rows in one panel, then a scratch that holds only two at a time.
-    for ([_]usize{ scratch.len, 2 * matmul_nt_q.preparedBytes(1, k) }, 0..) |room, i| {
-        const c = try sm.createTensor(.f32, &.{ m, n }, .{});
-        const ctx: MatMulNtExecCtx = .{ .matmul_nt = kernels, .scratch = scratch[0..room] };
-        try execMatMulNT(&ctx, null, 1, .{ .c = c, .a = a, .b = b, .alpha = 1.0, .beta = 0.0 }, sm.tensorStore());
-        try sm.readToPackedScalar(c, std.mem.sliceAsBytes(&out[i]));
+    var without_sme = kernels;
+    without_sme.matmul_q8_0_sme = null;
+    const order = comptime matmul_nt_q.blockOrderFor(kernels.tuning);
+
+    // Rows too few for a tile, then whole tiles and a rest.
+    for ([_]usize{ 7, 37 }) |m| {
+        var sm = manager_mod.StorageManager.init(testing.allocator);
+        defer sm.deinit();
+
+        var a_vals: [batches * 37 * k]f32 = undefined;
+        for (&a_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.03;
+        const a = try sm.createTensor(.f32, &.{ batches, m, k }, .{});
+        try sm.writeFromPackedScalar(a, std.mem.sliceAsBytes(a_vals[0 .. batches * m * k]));
+
+        // n is whole groups of any order, so the batches' rows follow on.
+        comptime std.debug.assert(order.wholeGroups(n) == n);
+        var b_bytes: [batches * n * (k / 32) * 34]u8 = undefined;
+        for (0..batches * n) |row| for (0..k / 32) |kb| {
+            const bi = row * (k / 32) + kb;
+            var block: [34]u8 = undefined;
+            std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, 0.01)), .little);
+            for (block[2..], 0..) |*q, i| q.* = @truncate(bi *% 13 +% i *% 7);
+            order.storeBlock(&b_bytes, k / 32, row, kb, &block);
+        };
+        const b = try sm.createTensor(.q8_0, &.{ batches, n, k }, .{ .quant_axis = 2, .block_order = order });
+        try sm.writeFromPackedQuant(b, &b_bytes);
+
+        const row_bytes = comptime matmul_nt_q.preparedBytes(1, k);
+        const kernel = kernels.q8Kernel(order, m, n, batches * m * n * k);
+        // The longer A is enough work for the SME kernel, where there is one.
+        if (kernels.matmul_q8_0_sme) |sme| try testing.expectEqual(m == 37, kernel.run == sme.run);
+        var scratch: [batches * 48 * row_bytes]u8 align(32) = undefined;
+        var out: [3][batches * 37 * n]f32 = undefined;
+        // Every row in one panel, then as few as a panel can hold, then the plain kernel.
+        const Case = struct { room: usize, kernels: matmul_nt_registry.Kernels };
+        for ([_]Case{
+            .{ .room = scratch.len, .kernels = kernels },
+            .{ .room = 2 * kernel.row_tile * row_bytes, .kernels = kernels },
+            .{ .room = scratch.len, .kernels = without_sme },
+        }, &out) |case, *result| {
+            const c = try sm.createTensor(.f32, &.{ batches, m, n }, .{});
+            const ctx: MatMulNtExecCtx = .{ .matmul_nt = case.kernels, .scratch = scratch[0..case.room] };
+            try execMatMulNT(&ctx, null, 1, .{ .c = c, .a = a, .b = b, .alpha = 1.0, .beta = 0.0 }, sm.tensorStore());
+            try sm.readToPackedScalar(c, std.mem.sliceAsBytes(result[0 .. batches * m * n]));
+        }
+        for (out[1..]) |other| try testing.expectEqualSlices(f32, out[0][0 .. batches * m * n], other[0 .. batches * m * n]);
     }
-    try testing.expectEqualSlices(f32, &out[0], &out[1]);
 }

@@ -66,9 +66,7 @@ fn growAxisOnDevice(mgr: *StorageManager, id: TensorId, axis: usize, new_size: u
     dev.free(t.chunk_handles[0]);
     t.chunk_handles[0] = handle;
     t.backing_bytes = total;
-    t.shape_storage.slice()[axis] = new_size;
-    t.shape = t.shape_storage.constSlice();
-    t.chunk_rows = t.shape[0];
+    t.setAxis(axis, new_size);
     return true;
 }
 
@@ -109,7 +107,7 @@ pub fn ensureRollingCacheCapacity(
     const old_capacity = before.shape[1];
     if (old_capacity >= min_size) return;
 
-    const old_bytes_len = try before.byteLen();
+    const old_bytes_len = before.byte_len;
     const old_bytes = mgr.allocator.alloc(u8, old_bytes_len) catch return StorageError.OutOfMemory;
     defer mgr.allocator.free(old_bytes);
     try mgr.readPackedAtPlacement(id, old_bytes);
@@ -117,7 +115,7 @@ pub fn ensureRollingCacheCapacity(
     try ensureTensorAxisCapacity(mgr, id, 1, min_size);
     const after = try mgr.getConst(id);
     const new_capacity = after.shape[1];
-    const new_bytes_len = try after.byteLen();
+    const new_bytes_len = after.byte_len;
     const new_bytes = mgr.allocator.alloc(u8, new_bytes_len) catch return StorageError.OutOfMemory;
     defer mgr.allocator.free(new_bytes);
     @memset(new_bytes, 0);

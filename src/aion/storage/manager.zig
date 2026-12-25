@@ -406,11 +406,11 @@ pub const StorageManager = struct {
     /// (a session does, for the length of one run, through its hold on what it
     /// bound). `dst` must have `src`'s byte length and no bytes of its own.
     pub fn lendHostBytes(self: *Self, dst_id: TensorId, src_id: TensorId) StorageError!void {
-        const len = try (try self.getConst(src_id)).byteLen();
+        const len = (try self.getConst(src_id)).byte_len;
         const src = try self.backingConst(src_id);
         const dst = try self.getMut(dst_id);
         if (src.device.kind != .cpu or src.data.len < len) return StorageError.InvalidArgument;
-        if (dst.backing_owner != null or dst.device.kind != .cpu or try dst.byteLen() != len) return StorageError.InvalidArgument;
+        if (dst.backing_owner != null or dst.device.kind != .cpu or dst.byte_len != len) return StorageError.InvalidArgument;
         dst.releaseData();
         dst.data = @constCast(src.data[0..len]);
         dst.owns_data = false;
@@ -423,7 +423,7 @@ pub const StorageManager = struct {
     /// it takes back before returning. Never written through.
     pub fn lendExternalBytes(self: *Self, id: TensorId, bytes: []u8) StorageError!void {
         const dst = try self.getMut(id);
-        if (dst.backing_owner != null or dst.device.kind != .cpu or try dst.byteLen() != bytes.len) return StorageError.InvalidArgument;
+        if (dst.backing_owner != null or dst.device.kind != .cpu or dst.byte_len != bytes.len) return StorageError.InvalidArgument;
         dst.releaseData();
         dst.data = bytes;
         dst.owns_data = false;
@@ -532,18 +532,9 @@ pub const StorageManager = struct {
         return self.tensors.get(idx);
     }
 
-    fn backingId(self: *const Self, id: TensorId) StorageError!TensorId {
-        var cur = id;
-        var depth: usize = 0;
-        while (true) : (depth += 1) {
-            if (depth > 1) return StorageError.InvalidArgument;
-            const t = try self.getConst(cur);
-            cur = t.backing_owner orelse return cur;
-        }
-    }
-
+    /// The id of the tensor holding `id`'s bytes.
     pub fn physicalBackingId(self: *const Self, id: TensorId) StorageError!TensorId {
-        return self.backingId(id);
+        return (try self.getConst(id)).backing_owner orelse id;
     }
 
     pub fn markWorkspaceTensor(self: *Self, id: TensorId) StorageError!void {
@@ -554,21 +545,25 @@ pub const StorageManager = struct {
         return (try self.getConst(id)).workspace_owned;
     }
 
-    /// The tensor holding `id`'s bytes: itself, or the workspace slot it aliases.
-    /// Public for `manager/store_view.zig`, which resolves every tensor through it.
+    /// The tensor holding `t`'s bytes: itself, or the workspace slot it aliases, which
+    /// is never an alias itself (see `aliasTensorBacking`).
+    pub fn backingOf(self: *Self, t: *Tensor) StorageError!*Tensor {
+        return if (t.backing_owner) |owner| self.getMut(owner) else t;
+    }
+
     pub fn backingConst(self: *const Self, id: TensorId) StorageError!*const Tensor {
-        return self.getConst(try self.backingId(id));
+        return self.getConst(try self.physicalBackingId(id));
     }
 
     pub fn backingMut(self: *Self, id: TensorId) StorageError!*Tensor {
-        return self.getMut(try self.backingId(id));
+        return self.backingOf(try self.getMut(id));
     }
 
     /// The host bytes `id` reads (its backing's, for a workspace alias) and a
     /// reference that keeps them valid whatever later happens to the tensor, which
     /// the caller releases. See `Tensor.shareBytes`.
     pub fn shareHostBytes(self: *Self, id: TensorId) StorageError!struct { shared: *storage_mod.SharedBytes, bytes: []const u8 } {
-        const len = try (try self.getConst(id)).byteLen();
+        const len = (try self.getConst(id)).byte_len;
         const t = try self.backingMut(id);
         const shared = try t.shareBytes();
         if (t.data.len < len) {
@@ -582,8 +577,7 @@ pub const StorageManager = struct {
     /// Aliases are deliberately one level deep and never own backing bytes.
     pub fn aliasTensorBacking(self: *Self, id: TensorId, owner: TensorId) StorageError!void {
         if (id == owner) return;
-        const canonical = try self.backingId(owner);
-        if (canonical != owner) return StorageError.InvalidArgument;
+        if (try self.physicalBackingId(owner) != owner) return StorageError.InvalidArgument;
         const t = try self.getMut(id);
         t.releaseData();
         t.backing_owner = owner;
@@ -626,7 +620,7 @@ pub const StorageManager = struct {
     /// Bytes of this tensor's packed layout, independent of whether it currently
     /// owns or aliases a physical backing.
     pub fn tensorLogicalBackingBytes(self: *const Self, id: TensorId) StorageError!usize {
-        return (try self.getConst(id)).byteLen();
+        return (try self.getConst(id)).byte_len;
     }
 
     pub fn tensorHasBacking(self: *const Self, id: TensorId) StorageError!bool {
@@ -685,14 +679,14 @@ pub const StorageManager = struct {
             if (self.derivedLocate(id)) |at| return fold.readDerivedPacked(self, at, out);
         }
         const t: *const Tensor = try self.getConst(id);
-        return self.readBytesAtPlacement(t, 0, out[0..try t.byteLen()]);
+        return self.readBytesAtPlacement(t, 0, out[0..t.byte_len]);
     }
 
     /// Write device-independent packed bytes into `id` at its actual placement,
     /// staging H2D when it is device-resident. See `readPackedAtPlacement`.
     pub fn writePackedAtPlacement(self: *Self, id: TensorId, packed_bytes: []const u8) StorageError!void {
         const t: *Tensor = try self.getMut(id);
-        const len = try t.byteLen();
+        const len = t.byte_len;
         if (packed_bytes.len < len) return StorageError.InvalidArgument;
         return writeBytesAtPlacement(t, 0, packed_bytes[0..len]);
     }
@@ -711,7 +705,7 @@ pub const StorageManager = struct {
     /// Bytes `[offset, offset + out.len)` of `t`'s packed layout. On a device each
     /// spanned chunk is one region of a single batched readback.
     fn readBytesAtPlacement(self: *Self, t: *const Tensor, offset: usize, out: []u8) StorageError!void {
-        const total = try t.byteLen();
+        const total = t.byte_len;
         if (offset + out.len > total) return StorageError.InvalidArgument;
         if (t.device.kind == .cpu) {
             if (t.data.len < total) return StorageError.InvalidArgument;
@@ -731,7 +725,7 @@ pub const StorageManager = struct {
     }
 
     fn writeBytesAtPlacement(t: *Tensor, offset: usize, bytes: []const u8) StorageError!void {
-        const total = try t.byteLen();
+        const total = t.byte_len;
         if (offset + bytes.len > total) return StorageError.InvalidArgument;
         if (t.device.kind == .cpu) {
             try t.ensureWritable();
@@ -784,7 +778,7 @@ pub const StorageManager = struct {
         // A workspace alias reads its owner's bytes, a prefix of them.
         const src: *const Tensor = try self.backingConst(src_id);
 
-        const len: usize = try logical.byteLen();
+        const len: usize = logical.byte_len;
         if (src.device.kind == .cpu) return writeBytesAtPlacement(dst, 0, src.data[0..len]);
         if (try copyOnDevice(dst, src, len)) return;
         const buf: []u8 = self.allocator.alloc(u8, len) catch return StorageError.OutOfMemory;
@@ -880,7 +874,7 @@ pub const StorageManager = struct {
     pub fn moveTensor(self: *Self, id: TensorId, target: DeviceRef, dev: ?dm.DeviceMemory) StorageError!void {
         const t: *Tensor = try self.getMut(id);
         if (t.device.eql(target)) return; // idempotent
-        const len: usize = try t.byteLen();
+        const len: usize = t.byte_len;
 
         // The packed bytes on the host: `t`'s own buffer, or a D2H of its chunks.
         var staged: ?[]align(64) u8 = null;

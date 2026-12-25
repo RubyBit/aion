@@ -111,7 +111,7 @@ pub const Tensor = struct {
     }
 
     pub fn packedByteLen(self: Self) StorageError!usize {
-        return (try self.store.getConst(self.id)).byteLen();
+        return (try self.store.getConst(self.id)).byte_len;
     }
 
     /// Copy a host view of the same shape in, converting its elements to this

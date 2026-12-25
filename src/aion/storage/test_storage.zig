@@ -920,7 +920,7 @@ test "storage: device-created tensor takes packed bytes and moves back to host" 
 
         const opts: storage.Tensor.InitOptions = .{ .quant_axis = case.quant_axis };
         const t = try sm.createDeviceTensor(case.dtype, &case.shape, opts, gpu);
-        const len = try (try sm.getConst(t)).byteLen();
+        const len = (try sm.getConst(t)).byte_len;
         const bytes = try allocator.alloc(u8, len);
         defer allocator.free(bytes);
         for (bytes, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);

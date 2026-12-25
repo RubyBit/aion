@@ -7,22 +7,15 @@ const BackendError = types.BackendError;
 const MatMulParams = types.MatMulParams;
 const Tuning = matvec_registry.Tuning;
 
-/// A parameterized matvec kernel generator.
-///
-/// This targets transformer-style GEMV: M == 1.
-/// We keep it fully comptime-specialized so the hot loop remains vectorized.
-/// Widest column block the shared accumulator below serves. One block that
+/// Widest column block a kernel accumulates at once. One block that
 /// covers the whole row keeps the walk of B perfectly sequential, which is worth
 /// far more than any blocking: 72 GB/s against 11 GB/s for a 256-wide block.
 pub const NC_MAX: usize = 4096;
 
-/// Shared by every kernel instantiation — one 16 KiB block per worker rather
-/// than one per tuning, and too large to leave on the stack.
-threadlocal var acc_buf: [NC_MAX]f32 align(64) = undefined;
-
-
-
-
+/// A parameterized matvec kernel generator.
+///
+/// This targets transformer-style GEMV: M == 1.
+/// We keep it fully comptime-specialized so the hot loop remains vectorized.
 pub fn Kernel(comptime t: Tuning) type {
     return struct {
         pub const LANES: usize = t.lanes;
@@ -105,7 +98,10 @@ pub fn Kernel(comptime t: Tuning) type {
             // per pass, and B's rows are `n_total` apart: that touches a fresh
             // cache line per k and uses a fraction of it, which measured ~21 GB/s
             // against the 80 GB/s one core can stream.
-            const acc = acc_buf[0..NC];
+            // On the stack, not thread-local: LLVM looks a thread-local up again for
+            // every vector of the loop below, a sixth of Silero's time.
+            var acc_buf: [NC]f32 align(64) = undefined;
+            const acc: []f32 = &acc_buf;
 
             var jc: usize = 0;
             while (jc < col_count) : (jc += NC) {
@@ -160,7 +156,8 @@ pub fn Kernel(comptime t: Tuning) type {
             const alpha_v: VecF = @splat(alpha);
             const beta_v: VecF = @splat(beta);
 
-            const acc = acc_buf[0..NC];
+            var acc_buf: [NC]f32 align(64) = undefined; // see `matvecF32Range`
+            const acc: []f32 = &acc_buf;
 
             var jc: usize = 0;
             while (jc < col_count) : (jc += NC) {

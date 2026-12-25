@@ -4768,7 +4768,7 @@ test "api: a quantized weight's axis may end inside a block" {
                 // The weight keeps its real shape; only its bytes are whole blocks.
                 const stored = try ctx.store.getConst(@intCast(bld.innerGraph().values.items[@intCast(w.value)].external.?));
                 try std.testing.expectEqualSlices(usize, &w_shape, stored.shape);
-                try std.testing.expectEqual(n * whole / 32 * 34, try stored.byteLen());
+                try std.testing.expectEqual(n * whole / 32 * 34, stored.byte_len);
             }
 
             for ([_]bool{ false, true }) |from_file| {

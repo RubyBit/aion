@@ -70,7 +70,7 @@ pub fn execSoftmax(
             }
         }
     };
-    const ctx: Ctx = .{ .dtype = out_meta.dtype, .cols = cols, .out = out_view.bufferView().bytes, .a = a_view.bufferView().bytes };
+    const ctx: Ctx = .{ .dtype = out_meta.dtype, .cols = cols, .out = out_view.bytes, .a = a_view.bytes };
     // Three passes over the row: two reads and a read-write.
     const row_bytes = cols * out_meta.dtype.info().block_bytes;
     return exec_utils.parallelRange(BackendError, pool, thread_count, rows, 3 * row_bytes, ctx, Ctx.run);

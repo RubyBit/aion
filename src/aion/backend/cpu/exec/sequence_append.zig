@@ -49,15 +49,9 @@ pub fn execSequenceAppend(
 
     const row_bytes: usize = std.math.mul(usize, head_dim, elem_bytes) catch return BackendError.InvalidArgument;
 
-    var idx_v: tensor_store.ViewConst = try store.acquireConst(s.end_index);
-    defer store.releaseConst(idx_v.token);
-    const idx_view = idx_v.bufferView();
-    if (idx_view.layout.rank != 1) return BackendError.InvalidArgument;
-    if (idx_view.layout.shape[0] < batch) return BackendError.InvalidArgument;
-    if (idx_view.bytes.len < batch * @sizeOf(i32)) return BackendError.InvalidArgument;
-
-    const end_idx_ptr: [*]align(1) const i32 = @ptrCast(idx_view.bytes.ptr);
-    const end_indices: []align(1) const i32 = end_idx_ptr[0..batch];
+    const idx_view = try store.acquireConst(s.end_index);
+    defer store.releaseConst(idx_view.token);
+    const end_indices: []align(1) const i32 = @ptrCast(idx_view.bytes);
 
     var b_check: usize = 0;
     while (b_check < batch) : (b_check += 1) {

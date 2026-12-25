@@ -11,6 +11,7 @@ const rope_k = @import("../kernels/rope.zig");
 const BackendError = types.BackendError;
 const ExecuteProgramError = backend_mod.ExecuteProgramError;
 
+/// `x [B, T, H, D]` turned by `positions [B, T]`, split across the pool by position.
 pub fn execRoPE1D(
     pool: ?*thread_pool.ThreadPool,
     thread_count: usize,
@@ -49,63 +50,58 @@ pub fn execRoPE1D(
     const head_dim_f32: f32 = @floatFromInt(head_dim);
     const freq_step: f32 = @floatCast(std.math.pow(f64, @as(f64, s.base_frequency), @as(f64, -2.0 / head_dim_f32)));
 
-    return ropeWhole(pool, thread_count, s, store, pairs_total, rope_pairs, freq_step);
-}
-
-/// `x [B, T, H, D]` and `positions [B, T]` split together along the outermost of
-/// B and T longer than one.
-fn ropeWhole(
-    pool: ?*thread_pool.ThreadPool,
-    thread_count: usize,
-    s: executable.StepRoPE1D,
-    store: tensor_store.TensorStore,
-    pairs_total: usize,
-    rope_pairs: usize,
-    freq_step: f32,
-) ExecuteProgramError!void {
-    const out_view = try store.acquireMut(s.out);
-    defer store.releaseMut(out_view.token);
-    const x_view = try store.acquireConst(s.x);
-    defer store.releaseConst(x_view.token);
-    const pos_view = try store.acquireConst(s.positions);
-    defer store.releaseConst(pos_view.token);
+    const out = try store.acquireMut(s.out);
+    defer store.releaseMut(out.token);
+    const x = try store.acquireConst(s.x);
+    defer store.releaseConst(x.token);
+    const positions = try store.acquireConst(s.positions);
+    defer store.releaseConst(positions.token);
     const Ctx = struct {
-        out: types.BufferViewMut,
-        x: types.BufferViewConst,
-        pos: types.BufferViewConst,
-        ax: usize,
-        pairs_total: usize,
+        out: []u8,
+        x: []const u8,
+        positions: []align(1) const i32,
+        dtype: types.DType,
+        head_dim: usize,
         rope_pairs: usize,
         freq_step: f32,
         scale_factor: f32,
 
+        /// Bytes of one position's run, `[heads, head_dim]`.
+        fn runBytes(c: @This()) usize {
+            return c.out.len / c.positions.len;
+        }
+
         fn run(c: @This(), lo: usize, hi: usize, _: usize) BackendError!void {
-            var so: [8]usize = undefined;
-            var sx: [8]usize = undefined;
-            var sp: [8]usize = undefined;
-            const out = exec_utils.sliceAxis(c.out, c.ax, lo, hi, &so);
-            const x = exec_utils.sliceAxis(c.x, c.ax, lo, hi, &sx);
-            const pos = exec_utils.sliceAxis(c.pos, c.ax, lo, hi, &sp);
-            return switch (out.dtype) {
-                .f32 => rope_k.runF32(out, x, pos, c.pairs_total, c.rope_pairs, c.freq_step, c.scale_factor),
-                .f16 => rope_k.runF16(out, x, pos, c.pairs_total, c.rope_pairs, c.freq_step, c.scale_factor),
+            return switch (c.dtype) {
+                .f32 => c.runAs(f32, lo, hi),
+                .f16 => c.runAs(f16, lo, hi),
                 else => BackendError.InvalidArgument,
             };
         }
+
+        fn runAs(c: @This(), comptime T: type, lo: usize, hi: usize) void {
+            const run_bytes = c.runBytes();
+            rope_k.run(
+                T,
+                @ptrCast(c.out[lo * run_bytes .. hi * run_bytes]),
+                @ptrCast(c.x[lo * run_bytes .. hi * run_bytes]),
+                c.positions[lo..hi],
+                c.head_dim,
+                c.rope_pairs,
+                c.freq_step,
+                c.scale_factor,
+            );
+        }
     };
-    const out = out_view.bufferView();
-    const shape = out.layout.shape;
-    const ax: usize = if (shape[0] > 1) 0 else 1;
     const ctx: Ctx = .{
-        .out = out,
-        .x = x_view.bufferView(),
-        .pos = pos_view.bufferView(),
-        .ax = ax,
-        .pairs_total = pairs_total,
+        .out = out.bytes,
+        .x = x.bytes,
+        .positions = @ptrCast(positions.bytes),
+        .dtype = out.dtype,
+        .head_dim = head_dim,
         .rope_pairs = rope_pairs,
         .freq_step = freq_step,
         .scale_factor = s.scale_factor,
     };
-    const row_bytes = @as(usize, @intCast(out.layout.strides_bytes[ax]));
-    return exec_utils.parallelRange(BackendError, pool, thread_count, shape[ax], row_bytes, ctx, Ctx.run);
+    return exec_utils.parallelRange(BackendError, pool, thread_count, ctx.positions.len, ctx.runBytes(), ctx, Ctx.run);
 }

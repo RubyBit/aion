@@ -36,8 +36,8 @@ pub fn execArgMax(
     const out_view = try store.acquireMut(s.out);
     defer store.releaseMut(out_view.token);
 
-    const in_bytes = in_view.bufferView().bytes;
-    const out_bytes = out_view.bufferView().bytes;
+    const in_bytes = in_view.bytes;
+    const out_bytes = out_view.bytes;
     if (out_bytes.len < outer * 4) return BackendError.InvalidArgument;
     const out_buf: []align(1) i32 = simd.bytesAsSliceMutUnaligned(i32, out_bytes);
 

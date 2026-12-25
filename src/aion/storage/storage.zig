@@ -187,6 +187,9 @@ pub const Tensor = struct {
     block_order: types.QuantBlockOrder = .row_major,
     shape: []const usize,
     shape_storage: SmallVec(usize, INLINE_RANK),
+    /// Bytes of the packed layout (row-major; block space for quant). Kept with
+    /// `shape`, because every step asks it of every operand.
+    byte_len: usize = 0,
     /// Rows of dim 0 in each device chunk: `shape[0]` for a tensor in one buffer,
     /// which is every host tensor.
     chunk_rows: usize,
@@ -269,10 +272,10 @@ pub const Tensor = struct {
         self.shape = self.shape_storage.constSlice();
         errdefer self.deinit();
 
-        const bytes = try self.byteLen();
+        self.byte_len = try self.rowsByteLen(self.shape[0]);
         if (!opts.host_data) return;
         // Allocate backing buffer aligned for SIMD-friendly accesses.
-        const data: []align(64) u8 = allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(64), bytes) catch return StorageError.OutOfMemory;
+        const data: []align(64) u8 = allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(64), self.byte_len) catch return StorageError.OutOfMemory;
         if (opts.zero_fill) @memset(data, 0);
         self.data = data;
         self.backing_bytes = data.len;
@@ -287,7 +290,7 @@ pub const Tensor = struct {
         no_bytes.chunk_rows = null;
         try self.init(allocator, dtype, shape_in, no_bytes);
         errdefer self.deinit();
-        if (bytes.len != try self.byteLen() or !std.mem.isAligned(@intFromPtr(bytes.ptr), sharedAlignment(dtype))) return StorageError.InvalidArgument;
+        if (bytes.len != self.byte_len or !std.mem.isAligned(@intFromPtr(bytes.ptr), sharedAlignment(dtype))) return StorageError.InvalidArgument;
         self.data = @constCast(bytes);
         self.owns_data = false;
         self.backing_bytes = bytes.len;
@@ -299,7 +302,7 @@ pub const Tensor = struct {
     /// geometry unchanged, zero copy. Same contract as `initShared`.
     pub fn viewShared(self: *Self, bytes: []const u8, shared: *SharedBytes) StorageError!void {
         if (self.backing_owner != null) return StorageError.InvalidArgument;
-        if (bytes.len != try self.byteLen() or !std.mem.isAligned(@intFromPtr(bytes.ptr), sharedAlignment(self.dtype))) return StorageError.InvalidArgument;
+        if (bytes.len != self.byte_len or !std.mem.isAligned(@intFromPtr(bytes.ptr), sharedAlignment(self.dtype))) return StorageError.InvalidArgument;
         shared.retain();
         self.releaseData();
         self.data = @constCast(bytes);
@@ -404,9 +407,13 @@ pub const Tensor = struct {
         return n;
     }
 
-    /// Bytes of the packed layout (row-major; block space for quant).
-    pub fn byteLen(self: *const Self) StorageError!usize {
-        return self.rowsByteLen(self.shape[0]);
+    /// Make axis `axis` hold `size` elements, for a tensor whose bytes already do (so
+    /// their count cannot overflow).
+    pub fn setAxis(self: *Self, axis: usize, size: usize) void {
+        self.shape_storage.slice()[axis] = size;
+        self.shape = self.shape_storage.constSlice();
+        self.chunk_rows = self.shape[0];
+        self.byte_len = self.rowsByteLen(self.shape[0]) catch unreachable;
     }
 
     /// Bytes of the packed layout's first `rows` rows of dim 0. A chunk holds whole
@@ -429,7 +436,7 @@ pub const Tensor = struct {
     pub fn chunk(self: *const Self, i: usize) Chunk {
         const first = i * self.chunk_rows;
         const rows = @min(self.chunk_rows, self.shape[0] - first);
-        // Never more than `byteLen`, which `init` checked.
+        // Never more than `byte_len`, which `init` checked.
         const offset = self.rowsByteLen(first) catch unreachable;
         const len = self.rowsByteLen(rows) catch unreachable;
         return .{ .offset = offset, .len = len, .rows = rows };
@@ -480,9 +487,7 @@ pub const Tensor = struct {
         self.data = data;
         self.owns_data = true;
         self.backing_bytes = new_bytes;
-        self.shape_storage.slice()[axis] = new_size;
-        self.shape = self.shape_storage.constSlice();
-        self.chunk_rows = self.shape[0];
+        self.setAxis(axis, new_size);
     }
 
     /// The host bytes, as `data` names them: the whole packed layout.
@@ -536,7 +541,7 @@ pub const Tensor = struct {
     /// Copy `src` into the packed layout at byte `at`. `whole` takes exactly the
     /// tensor's bytes from the front of `src` (which may be longer).
     fn writeBytes(self: *Self, at: usize, src: []const u8, whole: bool) StorageError!void {
-        const total = try self.byteLen();
+        const total = self.byte_len;
         try self.ensureWritable();
         const bytes = try self.hostBytes(total);
         const n = if (whole) total else src.len;
@@ -545,7 +550,7 @@ pub const Tensor = struct {
     }
 
     fn readBytes(self: *const Self, at: usize, out: []u8, whole: bool) StorageError!void {
-        const total = try self.byteLen();
+        const total = self.byte_len;
         const bytes = try self.hostBytes(total);
         const n = if (whole) total else out.len;
         if (out.len < n or at + n > total) return StorageError.InvalidArgument;

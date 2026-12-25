@@ -24,7 +24,7 @@ pub fn layoutsIdentical(mgr: *const StorageManager, a_id: TensorId, b_id: Tensor
     const a = mgr.getConst(a_id) catch return false;
     const b = mgr.getConst(b_id) catch return false;
     if (a.dtype != b.dtype or a.chunkCount() != 1 or b.chunkCount() != 1) return false;
-    return (a.byteLen() catch return false) == (b.byteLen() catch return false);
+    return a.byte_len == b.byte_len;
 }
 
 fn viewPair(step: *const PlacedStep) ?struct { src: TensorId, dst: TensorId } {

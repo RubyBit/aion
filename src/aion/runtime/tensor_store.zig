@@ -30,52 +30,10 @@ pub const TensorMeta = struct {
     block_order: QuantBlockOrder = .row_major,
 };
 
-pub const INLINE_RANK: usize = 8;
+/// A tensor's host bytes: the whole packed row-major layout. Its shape is `TensorMeta`'s.
+pub const ViewConst = struct { bytes: []const u8, dtype: types.DType, token: usize = 0 };
 
-/// A tensor's host bytes (the whole packed row-major layout) and its layout.
-pub const ViewConst = struct {
-    bytes: []const u8,
-    dtype: types.DType,
-    rank: u8,
-    shape_mem: [INLINE_RANK]usize,
-    strides_mem: [INLINE_RANK]isize,
-    token: usize = 0,
-
-    pub fn bufferView(self: *const ViewConst) types.BufferViewConst {
-        const r: usize = @as(usize, self.rank);
-        return .{
-            .bytes = self.bytes,
-            .dtype = self.dtype,
-            .layout = .{
-                .rank = self.rank,
-                .shape = self.shape_mem[0..r],
-                .strides_bytes = self.strides_mem[0..r],
-            },
-        };
-    }
-};
-
-pub const ViewMut = struct {
-    bytes: []u8,
-    dtype: types.DType,
-    rank: u8,
-    shape_mem: [INLINE_RANK]usize,
-    strides_mem: [INLINE_RANK]isize,
-    token: usize = 0,
-
-    pub fn bufferView(self: *const ViewMut) types.BufferViewMut {
-        const r: usize = @as(usize, self.rank);
-        return .{
-            .bytes = self.bytes,
-            .dtype = self.dtype,
-            .layout = .{
-                .rank = self.rank,
-                .shape = self.shape_mem[0..r],
-                .strides_bytes = self.strides_mem[0..r],
-            },
-        };
-    }
-};
+pub const ViewMut = struct { bytes: []u8, dtype: types.DType, token: usize = 0 };
 
 /// One device buffer of a device-resident tensor (a tensor migrated via `moveTensor`
 /// under move semantics). `handle` is a `DeviceMemory.DeviceHandle`, kept as `u64` so
@@ -86,19 +44,6 @@ pub const DeviceChunkRef = struct {
     /// Rows of dim 0 this chunk holds.
     rows: usize,
 };
-
-/// Packed row-major byte strides of `shape` (zero for a quantized dtype, whose
-/// elements are not individually addressable).
-pub fn packedStrides(dtype: types.DType, shape: []const usize, out: []isize) void {
-    const info = dtype.info();
-    var stride: usize = if (info.is_quantized) 0 else info.block_bytes;
-    var d: usize = shape.len;
-    while (d > 0) {
-        d -= 1;
-        out[d] = @intCast(stride);
-        stride *= shape[d];
-    }
-}
 
 /// Backend-facing storage interface.
 ///

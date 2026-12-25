@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 const fast_math = @import("fast_math.zig");
-const simd = @import("simd.zig");
-const types = @import("../../types.zig");
-
-const BackendError = types.BackendError;
 
 /// One position's rotation pairs, held while every head reuses them.
 ///
@@ -29,134 +25,42 @@ const Rotation = struct {
     }
 };
 
-pub fn runF32(
-    out_view: types.BufferViewMut,
-    x_view: types.BufferViewConst,
-    pos_view: types.BufferViewConst,
-    pairs_total: usize,
+/// Rotate each position's run of `x`, `[heads, head_dim]`, into `out`: the first
+/// `rope_pairs` pairs `(i, head_dim / 2 + i)` by the position's angles, the rest copied.
+pub fn run(
+    comptime T: type,
+    out: []align(1) T,
+    x: []align(1) const T,
+    positions: []align(1) const i32,
+    head_dim: usize,
     rope_pairs: usize,
     freq_step: f32,
     scale_factor: f32,
-) BackendError!void {
-    if ((out_view.bytes.len % @sizeOf(f32)) != 0 or (x_view.bytes.len % @sizeOf(f32)) != 0) return BackendError.InvalidArgument;
-    if ((pos_view.bytes.len % @sizeOf(i32)) != 0) return BackendError.InvalidArgument;
+) void {
+    const pairs_total = head_dim / 2;
+    const run_len = out.len / positions.len;
+    for (positions, 0..) |position, p| {
+        const out_run = out[p * run_len ..][0..run_len];
+        const x_run = x[p * run_len ..][0..run_len];
+        @memcpy(out_run, x_run);
 
-    var out_vals: []align(1) f32 = simd.bytesAsSliceMutUnaligned(f32, out_view.bytes);
-    const x_vals: []align(1) const f32 = simd.bytesAsSliceConstUnaligned(f32, x_view.bytes);
-    const pos_vals: []align(1) const i32 = simd.bytesAsSliceConstUnaligned(i32, pos_view.bytes);
+        const pos: f32 = @floatFromInt(position);
+        var rot: Rotation = .{};
+        var freq: f32 = scale_factor;
+        var pair0: usize = 0;
+        while (pair0 < rope_pairs) : (pair0 += TABLE_PAIRS) {
+            const n: usize = @min(TABLE_PAIRS, rope_pairs - pair0);
+            freq = rot.fill(pos, freq, freq_step, n);
 
-    if (x_vals.len != out_vals.len) return BackendError.InvalidArgument;
-
-    const tb: usize = out_view.layout.shape[0];
-    const tl: usize = out_view.layout.shape[1];
-    const tn: usize = out_view.layout.shape[2];
-    const th: usize = out_view.layout.shape[3];
-
-    const pb: usize = pos_view.layout.shape[0];
-    const pl: usize = pos_view.layout.shape[1];
-    if (pb != tb or pl != tl) return BackendError.InvalidArgument;
-    if (pos_vals.len < pb * pl) return BackendError.InvalidArgument;
-
-    var lb: usize = 0;
-    while (lb < tb) : (lb += 1) {
-        var ll: usize = 0;
-        while (ll < tl) : (ll += 1) {
-            const pos: f32 = @floatFromInt(pos_vals[lb * pl + ll]);
-            const base: usize = ((lb * tl + ll) * tn) * th;
-
-            var ln: usize = 0;
-            while (ln < tn) : (ln += 1) {
-                const row_off: usize = base + ln * th;
-                @memcpy(out_vals[row_off .. row_off + th], x_vals[row_off .. row_off + th]);
-            }
-
-            if (rope_pairs == 0) continue;
-
-            var rot: Rotation = .{};
-            var freq: f32 = scale_factor;
-            var pair0: usize = 0;
-            while (pair0 < rope_pairs) : (pair0 += TABLE_PAIRS) {
-                const n: usize = @min(TABLE_PAIRS, rope_pairs - pair0);
-                freq = rot.fill(pos, freq, freq_step, n);
-
-                ln = 0;
-                while (ln < tn) : (ln += 1) {
-                    const row_off: usize = base + ln * th;
-                    const x_row = x_vals[row_off .. row_off + th];
-                    const out_row = out_vals[row_off .. row_off + th];
-                    for (0..n) |i| {
-                        const xl: f32 = @as(f32, x_row[pair0 + i]);
-                        const xr: f32 = @as(f32, x_row[pairs_total + pair0 + i]);
-                        out_row[pair0 + i] = @as(f32, xl * rot.cos[i] - xr * rot.sin[i]);
-                        out_row[pairs_total + pair0 + i] = @as(f32, xl * rot.sin[i] + xr * rot.cos[i]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn runF16(
-    out_view: types.BufferViewMut,
-    x_view: types.BufferViewConst,
-    pos_view: types.BufferViewConst,
-    pairs_total: usize,
-    rope_pairs: usize,
-    freq_step: f32,
-    scale_factor: f32,
-) BackendError!void {
-    if ((out_view.bytes.len % @sizeOf(f16)) != 0 or (x_view.bytes.len % @sizeOf(f16)) != 0) return BackendError.InvalidArgument;
-    if ((pos_view.bytes.len % @sizeOf(i32)) != 0) return BackendError.InvalidArgument;
-
-    var out_vals: []align(1) f16 = simd.bytesAsSliceMutUnaligned(f16, out_view.bytes);
-    const x_vals: []align(1) const f16 = simd.bytesAsSliceConstUnaligned(f16, x_view.bytes);
-    const pos_vals: []align(1) const i32 = simd.bytesAsSliceConstUnaligned(i32, pos_view.bytes);
-
-    if (x_vals.len != out_vals.len) return BackendError.InvalidArgument;
-
-    const tb: usize = out_view.layout.shape[0];
-    const tl: usize = out_view.layout.shape[1];
-    const tn: usize = out_view.layout.shape[2];
-    const th: usize = out_view.layout.shape[3];
-
-    const pb: usize = pos_view.layout.shape[0];
-    const pl: usize = pos_view.layout.shape[1];
-    if (pb != tb or pl != tl) return BackendError.InvalidArgument;
-    if (pos_vals.len < pb * pl) return BackendError.InvalidArgument;
-
-    var lb: usize = 0;
-    while (lb < tb) : (lb += 1) {
-        var ll: usize = 0;
-        while (ll < tl) : (ll += 1) {
-            const pos: f32 = @floatFromInt(pos_vals[lb * pl + ll]);
-            const base: usize = ((lb * tl + ll) * tn) * th;
-
-            var ln: usize = 0;
-            while (ln < tn) : (ln += 1) {
-                const row_off: usize = base + ln * th;
-                @memcpy(out_vals[row_off .. row_off + th], x_vals[row_off .. row_off + th]);
-            }
-
-            if (rope_pairs == 0) continue;
-
-            var rot: Rotation = .{};
-            var freq: f32 = scale_factor;
-            var pair0: usize = 0;
-            while (pair0 < rope_pairs) : (pair0 += TABLE_PAIRS) {
-                const n: usize = @min(TABLE_PAIRS, rope_pairs - pair0);
-                freq = rot.fill(pos, freq, freq_step, n);
-
-                ln = 0;
-                while (ln < tn) : (ln += 1) {
-                    const row_off: usize = base + ln * th;
-                    const x_row = x_vals[row_off .. row_off + th];
-                    const out_row = out_vals[row_off .. row_off + th];
-                    for (0..n) |i| {
-                        const xl: f32 = @floatCast(x_row[pair0 + i]);
-                        const xr: f32 = @floatCast(x_row[pairs_total + pair0 + i]);
-                        out_row[pair0 + i] = @floatCast(xl * rot.cos[i] - xr * rot.sin[i]);
-                        out_row[pairs_total + pair0 + i] = @floatCast(xl * rot.sin[i] + xr * rot.cos[i]);
-                    }
+            var head: usize = 0;
+            while (head < run_len) : (head += head_dim) {
+                const x_row = x_run[head..][0..head_dim];
+                const out_row = out_run[head..][0..head_dim];
+                for (0..n) |i| {
+                    const xl: f32 = @floatCast(x_row[pair0 + i]);
+                    const xr: f32 = @floatCast(x_row[pairs_total + pair0 + i]);
+                    out_row[pair0 + i] = @floatCast(xl * rot.cos[i] - xr * rot.sin[i]);
+                    out_row[pairs_total + pair0 + i] = @floatCast(xl * rot.sin[i] + xr * rot.cos[i]);
                 }
             }
         }

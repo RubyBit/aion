@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const types = @import("../../types.zig");
 const matmul_nt = @import("../kernels/matmul_nt.zig");
 const matmul_nt_q = @import("../kernels/matmul_nt_q.zig");
+const matmul_q8_sme = @import("../kernels/matmul_q8_sme.zig");
 const q8_dot = @import("../kernels/q8_dot.zig");
 const cpuid = @import("../tuning/cpuid.zig");
 const cpu_target = @import("cpu_target.zig");
@@ -32,8 +33,8 @@ pub const MatMulNtFn = *const fn (
 ) types.BackendError!void;
 
 /// Same contract as `MatMulNtFn`, with B a `[n, k]` q8_0 weight and A already
-/// quantized (`matmul_nt_q.prepareActivation`), shared read-only across N tiles.
-pub const MatMulNtQ8_0Fn = matmul_nt.MatMulNtQ8_0Fn;
+/// prepared by the kernel, shared read-only across N tiles.
+pub const Q8Kernel = matmul_nt.Q8Kernel;
 
 pub const Kernels = struct {
     tuning: Tuning,
@@ -41,7 +42,18 @@ pub const Kernels = struct {
     matmul_f32: MatMulNtFn,
     matmul_f16: MatMulNtFn,
     /// One kernel per block order, since the order is a property of the weight.
-    matmul_q8_0: std.EnumArray(types.QuantBlockOrder, MatMulNtQ8_0Fn),
+    matmul_q8_0: std.EnumArray(types.QuantBlockOrder, Q8Kernel),
+    /// The outer-product kernel, on tiers that have one.
+    matmul_q8_0_sme: ?Q8Kernel,
+
+    /// The kernel for `m x n` products with a weight stored in `order`, of `work`
+    /// multiply-adds in all for each thread.
+    pub fn q8Kernel(self: *const Kernels, order: types.QuantBlockOrder, m: usize, n: usize, work: usize) Q8Kernel {
+        if (self.matmul_q8_0_sme) |sme| {
+            if (order == matmul_q8_sme.BLOCK_ORDER and matmul_q8_sme.pays(m, n, work)) return sme;
+        }
+        return self.matmul_q8_0.get(order);
+    }
 };
 
 pub const VariantId = cpu_target.SimdWidth;
@@ -59,11 +71,12 @@ fn kernelsFor(comptime t: Tuning) Kernels {
         .matmul_f32 = Float.matmulNtF32,
         .matmul_f16 = Float.matmulNtF16,
         .matmul_q8_0 = q8Kernels(Q8_0),
+        .matmul_q8_0_sme = if (matmul_q8_sme.compiledFor()) matmul_q8_sme.kernel(Q8_0.matmulNtQ8_0(matmul_q8_sme.BLOCK_ORDER)) else null,
     };
 }
 
-fn q8Kernels(comptime Q8_0: type) std.EnumArray(types.QuantBlockOrder, MatMulNtQ8_0Fn) {
-    var out: std.EnumArray(types.QuantBlockOrder, MatMulNtQ8_0Fn) = undefined;
+fn q8Kernels(comptime Q8_0: type) std.EnumArray(types.QuantBlockOrder, Q8Kernel) {
+    var out: std.EnumArray(types.QuantBlockOrder, Q8Kernel) = undefined;
     inline for (comptime std.enums.values(types.QuantBlockOrder)) |order| out.set(order, Q8_0.matmulNtQ8_0(order));
     return out;
 }

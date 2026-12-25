@@ -234,7 +234,7 @@ pub const Batched = struct {
         return x;
     }
 
-    pub fn count(x: Batched) usize {
+    pub fn count(x: *const Batched) usize {
         var n: usize = 1;
         for (x.shape[0..x.rank]) |d| n *= d;
         return n;
@@ -243,7 +243,7 @@ pub const Batched = struct {
     const Offsets = struct { a: usize = 0, b: usize = 0, c: usize = 0 };
 
     /// Batch `bi` of C, and the batch of A and of B it reads.
-    pub fn offsets(x: Batched, bi: usize) Offsets {
+    pub fn offsets(x: *const Batched, bi: usize) Offsets {
         var rem = bi;
         var off: Offsets = .{};
         var axis: usize = x.rank;

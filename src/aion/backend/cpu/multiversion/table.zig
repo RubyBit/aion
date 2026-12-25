@@ -28,7 +28,7 @@ const fft_registry = @import("../registry/fft_registry.zig");
 const cpu_target = @import("../registry/cpu_target.zig");
 
 /// Bumped whenever the `DispatchTable` layout or any kernel-struct ABI changes.
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 /// Ordering of the tiled (packed-GEMM) kernel arrays below.
 pub const TILE_SMALL = 0;

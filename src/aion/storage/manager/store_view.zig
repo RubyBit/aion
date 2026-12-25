@@ -45,39 +45,27 @@ pub fn of(mgr: *StorageManager) tensor_store.TensorStore {
 
         /// `t`'s bytes as `backing` holds them: `t` itself, or the workspace slot it aliases.
         fn hostBytes(t: *const Tensor, backing: *const Tensor) tensor_store.StoreError![]u8 {
-            const len = t.byteLen() catch return tensor_store.StoreError.InvalidArgument;
-            if (backing.data.len < len) return tensor_store.StoreError.InvalidArgument;
-            return backing.data[0..len];
-        }
-
-        fn layoutOf(t: *const Tensor, shape: *[tensor_store.INLINE_RANK]usize, strides: *[tensor_store.INLINE_RANK]isize) void {
-            shape.* = @splat(0);
-            strides.* = @splat(0);
-            @memcpy(shape[0..t.rank], t.shape);
-            tensor_store.packedStrides(t.dtype, t.shape, strides[0..t.rank]);
+            if (backing.data.len < t.byte_len) return tensor_store.StoreError.InvalidArgument;
+            return backing.data[0..t.byte_len];
         }
 
         fn acquireConst(ctx: *anyopaque, id: tensor_store.TensorId) tensor_store.StoreError!tensor_store.ViewConst {
             const sm: *StorageManager = @ptrCast(@alignCast(ctx));
-            const t: *const Tensor = sm.getConst(@intCast(id)) catch return tensor_store.StoreError.InvalidArgument;
-            const backing = sm.backingConst(@intCast(id)) catch return tensor_store.StoreError.InvalidArgument;
-            var v: tensor_store.ViewConst = .{ .bytes = try hostBytes(t, backing), .dtype = t.dtype, .rank = t.rank, .shape_mem = undefined, .strides_mem = undefined };
-            layoutOf(t, &v.shape_mem, &v.strides_mem);
-            return v;
+            const t: *Tensor = sm.getMut(@intCast(id)) catch return tensor_store.StoreError.InvalidArgument;
+            const backing = sm.backingOf(t) catch return tensor_store.StoreError.InvalidArgument;
+            return .{ .bytes = try hostBytes(t, backing), .dtype = t.dtype };
         }
 
         fn acquireMut(ctx: *anyopaque, id: tensor_store.TensorId) tensor_store.StoreError!tensor_store.ViewMut {
             const sm: *StorageManager = @ptrCast(@alignCast(ctx));
-            const t: *const Tensor = sm.getConst(@intCast(id)) catch return tensor_store.StoreError.InvalidArgument;
-            const backing = sm.backingMut(@intCast(id)) catch return tensor_store.StoreError.InvalidArgument;
+            const t: *Tensor = sm.getMut(@intCast(id)) catch return tensor_store.StoreError.InvalidArgument;
+            const backing = sm.backingOf(t) catch return tensor_store.StoreError.InvalidArgument;
             // Shared bytes are read-only (a mapping would fault): take them back or copy.
             backing.ensureWritable() catch |e| return switch (e) {
                 error.OutOfMemory => tensor_store.StoreError.OutOfMemory,
                 else => tensor_store.StoreError.InvalidArgument,
             };
-            var v: tensor_store.ViewMut = .{ .bytes = try hostBytes(t, backing), .dtype = t.dtype, .rank = t.rank, .shape_mem = undefined, .strides_mem = undefined };
-            layoutOf(t, &v.shape_mem, &v.strides_mem);
-            return v;
+            return .{ .bytes = try hostBytes(t, backing), .dtype = t.dtype };
         }
 
         // Host bytes live as long as their tensor, so a lease pins nothing.

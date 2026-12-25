@@ -69,8 +69,9 @@ pub const x86_tiers = [_]Tier{
     .{ .name = "v3", .requires = &.{}, .lanes = 8, .quant = .avx2 },
 };
 
-/// Best first, over the ARMv8.2-A floor. The SME f32 GEMM loads with SME2's
-/// multi-vector `ld1w`, so the tier needs both.
+/// Best first, over the ARMv8.2-A floor. The SME kernels, f32 and q8, use SME2's
+/// multi-vector instructions, so the tier needs both; `sdot` still takes the q8
+/// products too small for them.
 pub const arm_tiers = [_]Tier{
     .{ .name = "arm_sme", .requires = &.{ .dotprod, .sme, .sme2 }, .lanes = 4, .quant = .dotprod, .f32_gemm = .sme },
     .{ .name = "arm_dotprod", .requires = &.{.dotprod}, .lanes = 4, .quant = .dotprod },

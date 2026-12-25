@@ -118,21 +118,10 @@ pub fn execGatherRows(
     else
         table_meta.shape[1] * out_elem_bytes;
 
-    const b_total: usize = indices_meta.shape[0];
-    const l_total: usize = indices_meta.shape[1];
-    const v_total: usize = table_meta.shape[0];
+    const idx_view = try store.acquireConst(s.indices);
+    defer store.releaseConst(idx_view.token);
 
-    var idx_v: tensor_store.ViewConst = try store.acquireConst(s.indices);
-    defer store.releaseConst(idx_v.token);
-    const idx_view = idx_v.bufferView();
-    if (idx_view.layout.rank != 2) return BackendError.InvalidArgument;
-
-    if ((idx_view.bytes.len % @sizeOf(i32)) != 0) return BackendError.InvalidArgument;
-    const idx_ptr: [*]align(1) const i32 = @ptrCast(idx_view.bytes.ptr);
-    const idx_vals: []align(1) const i32 = idx_ptr[0 .. idx_view.bytes.len / @sizeOf(i32)];
-    if (idx_vals.len < b_total * l_total) return BackendError.InvalidArgument;
-
-    return gatherRowsWhole(pool, thread_count, s, store, idx_vals, l_total, v_total, table_row_bytes, table_is_quant, table_meta.block_order);
+    return gatherRowsWhole(pool, thread_count, s, store, @ptrCast(idx_view.bytes), out_meta.shape[2], table_meta.shape[0], table_row_bytes, table_is_quant, table_meta.block_order);
 }
 
 /// Whole tensors: the output's `B*L` rows split across the pool, each copied (or
@@ -143,18 +132,16 @@ fn gatherRowsWhole(
     s: executable.StepGatherRows,
     store: tensor_store.TensorStore,
     idx_vals: []align(1) const i32,
-    l_total: usize,
+    td: usize,
     v_total: usize,
     table_row_bytes: usize,
     table_is_quant: bool,
     block_order: types.QuantBlockOrder,
 ) ExecuteProgramError!void {
-    const out_view = try store.acquireMut(s.out);
-    defer store.releaseMut(out_view.token);
+    const out = try store.acquireMut(s.out);
+    defer store.releaseMut(out.token);
     const table_view = try store.acquireConst(s.table);
     defer store.releaseConst(table_view.token);
-    const out = out_view.bufferView();
-    const td: usize = out.layout.shape[2];
     const Ctx = struct {
         out: []u8,
         out_dtype: types.DType,
@@ -189,7 +176,7 @@ fn gatherRowsWhole(
     const ctx: Ctx = .{
         .out = out.bytes,
         .out_dtype = out.dtype,
-        .table = table_view.bufferView().bytes,
+        .table = table_view.bytes,
         .idx = idx_vals,
         .v_total = v_total,
         .td = td,
@@ -198,8 +185,7 @@ fn gatherRowsWhole(
         .table_is_quant = table_is_quant,
         .block_order = block_order,
     };
-    const rows = out.layout.shape[0] * l_total;
-    return exec_utils.parallelRange(BackendError, pool, thread_count, rows, out_row_bytes, ctx, Ctx.run);
+    return exec_utils.parallelRange(BackendError, pool, thread_count, idx_vals.len, out_row_bytes, ctx, Ctx.run);
 }
 
 /// Batched row gather (`axis == 1`, `batch_dims == 1`): the general gather covers it.
@@ -263,17 +249,17 @@ fn copyPicked(
 
     const idx_v = try store.acquireConst(indices_id);
     defer store.releaseConst(idx_v.token);
-    const idx_bytes = idx_v.bufferView().bytes;
+    const idx_bytes = idx_v.bytes;
     const idx_ptr: [*]align(1) const i32 = @ptrCast(idx_bytes.ptr);
     const idx_vals = idx_ptr[0 .. idx_bytes.len / @sizeOf(i32)];
     if (idx_vals.len < batch * picked) return BackendError.InvalidArgument;
 
     const src_view = try store.acquireConst(if (way == .gather) data_id else picked_id);
     defer store.releaseConst(src_view.token);
-    const src_bytes = src_view.bufferView().bytes;
+    const src_bytes = src_view.bytes;
     const dst_view = try store.acquireMut(if (way == .gather) picked_id else data_id);
     defer store.releaseMut(dst_view.token);
-    const dst_bytes = dst_view.bufferView().bytes;
+    const dst_bytes = dst_view.bytes;
 
     const run: usize = inner * elem;
     const data_len = (if (way == .gather) src_bytes else dst_bytes).len;
